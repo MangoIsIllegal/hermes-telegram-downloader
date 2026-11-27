@@ -1,1710 +1,1403 @@
 <!DOCTYPE html>
-<html lang="zh-CN">
+<html lang="zh-CN" data-theme="light" data-density="comfortable" data-accent="teal">
 <head>
-    <meta charset="utf-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-    <title>Telegram Media Downloader</title>
-    <meta name="theme-color" content="#2563eb">
-    <meta name="apple-mobile-web-app-capable" content="yes">
-    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
-    <meta name="apple-mobile-web-app-title" content="TG下载">
-    <link rel="apple-touch-icon" href="/static/icons/icon-180.png">
-    <link rel="manifest" href="/static/manifest.json">
-    <link rel="icon" href="/static/icons/icon-192.png" type="image/png">
-    <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><circle cx='50' cy='50' r='50' fill='%231e293b'/><path d='M50 22 L50 58 M36 48 L50 62 L64 48 M28 70 L72 70' stroke='white' stroke-width='7' stroke-linecap='round' stroke-linejoin='round' fill='none'/></svg>">
-    <script src="https://cdn.tailwindcss.com"></script>
-    <script defer src="https://cdn.jsdelivr.net/npm/alpinejs@3.x.x/dist/cdn.min.js"></script>
-    <script>
-        tailwind.config = {
-            theme: {
-                extend: {
-                    fontFamily: {
-                        sans: ['-apple-system', 'BlinkMacSystemFont', 'Segoe UI', 'Roboto', 'Oxygen', 'Ubuntu', 'Cantarell', 'sans-serif'],
-                    }
-                }
-            }
-        }
-    </script>
-    <style>
-        [x-cloak] { display: none !important; }
-        .tab-active { border-bottom: 2px solid #3b82f6; color: #1e40af; }
-        .tab-inactive { border-bottom: 2px solid transparent; color: #6b7280; }
-        .tab-inactive:hover { color: #374151; border-bottom-color: #93c5fd; }
-        .progress-bar { transition: width 0.5s ease-in-out; }
-        .fade-in { animation: fadeIn 0.3s ease-in; }
-        @keyframes fadeIn { from { opacity: 0; transform: translateY(4px); } to { opacity: 1; transform: translateY(0); } }
-        .card-hover { transition: all 0.15s ease-in-out; }
-        .card-hover:hover { box-shadow: 0 4px 12px rgba(0,0,0,0.08); }
-        .btn-action { transition: all 0.15s ease; }
-        .btn-action:active { transform: scale(0.95); }
-        .toast-enter { animation: slideIn 0.3s ease-out; }
-        @keyframes slideIn { from { transform: translateX(100%); opacity: 0; } to { transform: translateX(0); opacity: 1; } }
-        .checkbox-row { transition: background-color 0.15s ease; }
-        .checkbox-row.selected { background-color: #eff6ff; }
-        .batch-bar { animation: slideDown 0.2s ease-out; }
-        @keyframes slideDown { from { opacity: 0; transform: translateY(-8px); } to { opacity: 1; transform: translateY(0); } }
-        .pulse-badge { animation: pulse 2s ease-in-out infinite; }
-        @keyframes pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.6; } }
-        /* Mobile safe area & bottom nav */
-        @media (max-width: 639px) {
-            main { padding-bottom: calc(4rem + env(safe-area-inset-bottom)) !important; }
-            /* iOS Safari/PWA: header 顶部留出刘海/灵动岛空间 */
-            .sticky-header-top { top: env(safe-area-inset-top); }
-        }
-        .safe-bottom { padding-bottom: env(safe-area-inset-bottom); }
-        .safe-top { padding-top: env(safe-area-inset-top); }
-        .line-clamp-2 { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
-    </style>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="description" content="TG Down — Telegram 频道批量下载器：实时队列、断点续传、限速监控。">
+<meta name="theme-color" media="(prefers-color-scheme: dark)" content="#0E1116">
+<meta name="theme-color" media="(prefers-color-scheme: light)" content="#F4F5F7">
+<meta name="application-name" content="TG Down">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="TG下载">
+<link rel="manifest" href="/static/manifest.json">
+<link rel="icon" type="image/svg+xml" href="/static/icons/favicon.svg">
+<link rel="icon" type="image/png" sizes="192x192" href="/static/icons/icon-192.png">
+<link rel="apple-touch-icon" sizes="180x180" href="/static/icons/icon-180.png">
+<title>TG Down · Telegram Downloader</title>
+<style>
+/* ============ Design Tokens ============ */
+:root{
+  --bg:#F4F5F7; --panel:#FFFFFF; --panel2:#F1F3F6; --raised:#FFFFFF;
+  --line:rgba(16,22,35,.08); --line2:rgba(16,22,35,.16);
+  --ink:#141A24; --muted:#5D6878; --dim:#8B95A3;
+  --accent:#0FA99A; --accent-ink:#FFFFFF;
+  --green:#12A46B; --amber:#C98A12; --red:#D64545;
+  --shadow:0 12px 32px rgba(16,22,35,.12);
+  --r:10px; --r-sm:7px; --r-lg:14px;
+  --font:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;
+  --mono:ui-monospace,"SF Mono","Cascadia Mono",Consolas,monospace;
+  --row-py:12px; --row-gap:10px;
+}
+html[data-density="compact"]{ --row-py:8px; --row-gap:6px; }
+html[data-theme="dark"]{
+  --bg:#0E1116; --panel:#151A21; --panel2:#1B222B; --raised:#202834;
+  --line:rgba(255,255,255,.07); --line2:rgba(255,255,255,.13);
+  --ink:#E9EDF3; --muted:#8D97A5; --dim:#6E7887;
+  --accent:#3ECFC0; --accent-ink:#04211E;
+  --green:#37D399; --amber:#F0B445; --red:#F0716F;
+  --shadow:0 12px 40px rgba(0,0,0,.45);
+}
+html[data-accent="blue"]{ --accent:#3B82C4; --accent-ink:#FFFFFF; }
+html[data-theme="dark"][data-accent="blue"]{ --accent:#5AA7F0; --accent-ink:#071B2E; }
+html[data-accent="amber"]{ --accent:#B97C0A; --accent-ink:#FFFFFF; }
+html[data-theme="dark"][data-accent="amber"]{ --accent:#E3A63B; --accent-ink:#231603; }
+
+/* ============ Base ============ */
+*{ box-sizing:border-box; margin:0; padding:0; }
+html{ -webkit-text-size-adjust:100%; }
+body{
+  background:var(--bg); color:var(--ink); font-family:var(--font);
+  font-size:14px; line-height:1.45; min-height:100vh;
+  transition:background .2s ease,color .2s ease;
+}
+::selection{ background:color-mix(in srgb,var(--accent) 30%,transparent); }
+button{ font:inherit; color:inherit; background:none; border:0; cursor:pointer; }
+input,select{ font:inherit; color:inherit; }
+svg{ display:block; flex-shrink:0; }
+.num{ font-family:var(--mono); font-variant-numeric:tabular-nums; }
+.dim{ color:var(--dim); }
+:focus-visible{ outline:2px solid color-mix(in srgb,var(--accent) 70%,transparent); outline-offset:2px; border-radius:4px; }
+[hidden]{ display:none !important; }
+
+/* ============ App bar ============ */
+.appbar{
+  position:sticky; top:0; z-index:40;
+  background:color-mix(in srgb,var(--bg) 85%,transparent);
+  backdrop-filter:blur(14px); -webkit-backdrop-filter:blur(14px);
+  border-bottom:1px solid var(--line);
+  padding-top:env(safe-area-inset-top);
+}
+.appbar-in{
+  max-width:1160px; margin:0 auto; padding:10px 20px;
+  display:flex; align-items:center; gap:18px; min-height:56px;
+}
+.brand{ display:flex; align-items:center; gap:10px; min-width:0; }
+.brand-mark{
+  width:30px; height:30px; border-radius:8px; flex-shrink:0;
+  background:linear-gradient(145deg,#46E0CE,#1EA698);
+  display:grid; place-items:center; color:#062522;
+}
+.brand-name{ font-size:15px; font-weight:650; letter-spacing:.2px; white-space:nowrap; }
+.brand-sub{ font-size:11px; color:var(--dim); margin-top:-1px; }
+.version-chip{
+  font-family:var(--mono); font-size:10px; color:var(--dim);
+  border:1px solid var(--line); border-radius:99px; padding:1px 7px; margin-left:2px;
+  white-space:nowrap;
+}
+.statline{ display:flex; align-items:center; gap:16px; margin-left:auto; font-size:12px; color:var(--muted); }
+.stat{ display:flex; align-items:center; gap:6px; white-space:nowrap; }
+.stat .v{ font-family:var(--mono); font-variant-numeric:tabular-nums; font-size:13px; color:var(--ink); font-weight:600; }
+.stat .k{ font-size:11px; }
+.dot{ width:7px; height:7px; border-radius:50%; display:inline-block; }
+.dot.live{ background:var(--green); box-shadow:0 0 0 3px color-mix(in srgb,var(--green) 18%,transparent); }
+.appbar-actions{ display:flex; align-items:center; gap:6px; }
+.icon-btn{
+  width:34px; height:34px; border-radius:8px; display:grid; place-items:center;
+  color:var(--muted); border:1px solid transparent; transition:background .15s,color .15s;
+}
+.icon-btn:hover{ background:var(--panel2); color:var(--ink); }
+
+/* settings popover */
+.pop{
+  position:absolute; right:16px; top:calc(100% + 8px); z-index:60;
+  width:268px; background:var(--raised); border:1px solid var(--line2);
+  border-radius:var(--r-lg); box-shadow:var(--shadow); padding:14px;
+  display:none;
+}
+.pop.open{ display:block; animation:pop .14s ease; }
+@keyframes pop{ from{ opacity:0; transform:translateY(-4px);} to{ opacity:1; transform:none;} }
+.pop h4{ font-size:12px; color:var(--muted); font-weight:600; margin-bottom:10px; letter-spacing:.3px; }
+.field{ display:flex; align-items:center; justify-content:space-between; gap:12px; padding:7px 0; }
+.field label{ font-size:13px; }
+.select{
+  appearance:none; background:var(--panel2) url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='6'%3E%3Cpath d='M1 1l4 4 4-4' stroke='%238D97A5' fill='none' stroke-width='1.5' stroke-linecap='round'/%3E%3C/svg%3E") no-repeat right 10px center;
+  border:1px solid var(--line2); border-radius:var(--r-sm); color:var(--ink);
+  padding:6px 28px 6px 10px; font-family:var(--mono); font-size:13px;
+}
+.pop .hint{ font-size:11px; color:var(--dim); border-top:1px solid var(--line); margin-top:10px; padding-top:9px; }
+.seg{ display:flex; background:var(--panel2); border:1px solid var(--line); border-radius:8px; padding:2px; }
+.seg button{ flex:1; padding:4px 0; font-size:11.5px; border-radius:6px; color:var(--muted); transition:background .12s,color .12s; }
+.seg button.on{ background:var(--raised); color:var(--ink); box-shadow:0 1px 3px rgba(0,0,0,.12); }
+
+/* ============ Tabs ============ */
+.tabs-wrap{ max-width:1160px; margin:0 auto; padding:0 20px; }
+.tabs{ display:flex; gap:4px; padding:8px 0; overflow-x:auto; scrollbar-width:none; }
+.tabs::-webkit-scrollbar{ display:none; }
+.tab{
+  display:flex; align-items:center; gap:7px; padding:7px 13px;
+  border-radius:8px; font-size:13px; font-weight:550; color:var(--muted);
+  white-space:nowrap; transition:background .15s,color .15s; position:relative;
+}
+.tab:hover{ color:var(--ink); background:var(--panel2); }
+.tab.active{ color:var(--ink); background:var(--panel); box-shadow:inset 0 0 0 1px var(--line); }
+.tab .cnt{
+  font-family:var(--mono); font-size:11px; font-weight:600; line-height:1;
+  padding:2px 6px; border-radius:99px; background:var(--panel2); color:var(--muted);
+  border:1px solid var(--line);
+}
+.tab.active .cnt{ color:var(--accent); border-color:color-mix(in srgb,var(--accent) 35%,transparent); }
+.tab .cnt.warn{ color:var(--amber); }
+.tab .cnt.err{ color:var(--red); }
+
+/* ============ Main ============ */
+main{ max-width:1160px; margin:0 auto; padding:6px 20px 120px; }
+
+/* alerts */
+.alert{
+  display:flex; align-items:center; gap:12px; margin:10px 0 14px;
+  padding:10px 14px; border-radius:var(--r);
+  background:color-mix(in srgb,var(--amber) 9%,var(--panel));
+  border:1px solid color-mix(in srgb,var(--amber) 26%,transparent);
+}
+.alert .a-ico{ color:var(--amber); }
+.alert .a-body{ flex:1; min-width:0; }
+.alert .a-title{ font-size:13px; font-weight:600; }
+.alert .a-sub{ font-size:11.5px; color:var(--muted); margin-top:1px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.alert .a-time{ font-family:var(--mono); font-size:17px; font-weight:650; color:var(--amber); font-variant-numeric:tabular-nums; white-space:nowrap; }
+
+/* toolbar */
+.toolbar{ display:flex; align-items:center; gap:12px; padding:10px 2px; }
+.toolbar .grow{ flex:1; }
+.toolbar .count{ font-size:12px; color:var(--dim); }
+.check{
+  appearance:none; width:15px; height:15px; border-radius:4px; flex-shrink:0;
+  border:1.5px solid var(--line2); background:transparent; cursor:pointer;
+  display:inline-grid; place-items:center; transition:background .12s,border-color .12s;
+  vertical-align:middle;
+}
+.check:checked{ background:var(--accent); border-color:var(--accent); }
+.check:checked::after{ content:""; width:8px; height:5px; border-left:2px solid var(--accent-ink); border-bottom:2px solid var(--accent-ink); transform:rotate(-45deg) translateY(-1px); }
+.check-row{ display:flex; align-items:center; gap:8px; font-size:12px; color:var(--muted); cursor:pointer; user-select:none; }
+.check-row:hover{ color:var(--ink); }
+
+.btn{
+  display:inline-flex; align-items:center; gap:6px;
+  padding:7px 12px; border-radius:var(--r-sm); font-size:12.5px; font-weight:550;
+  border:1px solid var(--line2); color:var(--ink); background:transparent;
+  transition:background .15s,border-color .15s; white-space:nowrap;
+}
+.btn:hover{ background:var(--panel2); }
+.btn.primary{ background:var(--accent); border-color:var(--accent); color:var(--accent-ink); }
+.btn.primary:hover{ filter:brightness(1.06); }
+.btn.ghost-warn{ color:var(--amber); border-color:color-mix(in srgb,var(--amber) 40%,transparent); }
+.btn.ghost-warn:hover{ background:color-mix(in srgb,var(--amber) 10%,transparent); }
+.btn:disabled{ opacity:.5; cursor:default; }
+.btn-sm{ padding:5px 9px; font-size:12px; }
+
+/* ============ Task rows ============ */
+.list{ display:flex; flex-direction:column; }
+.row{
+  display:grid; grid-template-columns:auto minmax(0,1fr) auto auto;
+  align-items:center; gap:14px;
+  padding:var(--row-py) 12px; border-radius:var(--r);
+  border:1px solid transparent; border-bottom:1px solid var(--line);
+  transition:background .12s;
+}
+.row:last-child{ border-bottom-color:transparent; }
+.row:hover{ background:var(--panel); }
+.row.selected{ background:color-mix(in srgb,var(--accent) 7%,var(--panel)); }
+.row-main{ min-width:0; }
+.row-title{
+  font-size:13.5px; font-weight:560; color:var(--ink);
+  overflow:hidden; display:-webkit-box; -webkit-line-clamp:2; -webkit-box-orient:vertical;
+  word-break:break-all;
+}
+.row-meta{ display:flex; flex-wrap:wrap; align-items:center; gap:6px; margin-top:3px; font-size:12px; color:var(--dim); }
+.row-meta .sep{ color:var(--line2); }
+.badge{
+  display:inline-flex; align-items:center; gap:5px; font-size:11px; font-weight:600;
+  padding:1px 7px; border-radius:99px; line-height:1.6;
+  border:1px solid transparent; white-space:nowrap;
+}
+.badge.download{ color:var(--accent); background:color-mix(in srgb,var(--accent) 10%,transparent); border-color:color-mix(in srgb,var(--accent) 22%,transparent); }
+.badge.paused{ color:var(--amber); background:color-mix(in srgb,var(--amber) 10%,transparent); border-color:color-mix(in srgb,var(--amber) 22%,transparent); }
+.badge.fetch{ color:var(--muted); background:var(--panel2); border-color:var(--line); }
+.badge.waiting{ color:var(--muted); background:var(--panel2); border-color:var(--line); }
+.badge.done{ color:var(--green); background:color-mix(in srgb,var(--green) 10%,transparent); border-color:color-mix(in srgb,var(--green) 22%,transparent); }
+.badge.err{ color:var(--red); background:color-mix(in srgb,var(--red) 10%,transparent); border-color:color-mix(in srgb,var(--red) 22%,transparent); }
+.badge .bdot{ width:5px; height:5px; border-radius:50%; background:currentColor; }
+
+.progress{ margin-top:8px; display:flex; align-items:center; gap:10px; }
+.track{ flex:1; height:5px; border-radius:99px; background:var(--panel2); overflow:hidden; position:relative; }
+html[data-theme="light"] .track{ background:#E8EBF0; }
+.fill{ height:100%; border-radius:99px; background:var(--accent); transition:width .6s cubic-bezier(.3,.8,.4,1); }
+.fill.paused{ background:var(--amber); }
+.fill.done{ background:var(--green); }
+.fill.indet{ width:35% !important; animation:indet 1.3s ease-in-out infinite; background:var(--dim); }
+@keyframes indet{ 0%{ transform:translateX(-40%);} 60%{ transform:translateX(160%);} 100%{ transform:translateX(260%);} }
+.progress .pct{ font-family:var(--mono); font-size:11.5px; color:var(--muted); font-variant-numeric:tabular-nums; min-width:44px; text-align:right; }
+
+.row-nums{ text-align:right; min-width:88px; }
+.row-nums .spd{ font-family:var(--mono); font-size:12.5px; font-weight:600; font-variant-numeric:tabular-nums; }
+.row-nums .spd.active{ color:var(--accent); }
+.row-nums .spd.paused{ color:var(--amber); }
+.row-nums .spd.off{ color:var(--dim); }
+.row-nums .eta{ font-size:11px; color:var(--dim); margin-top:2px; font-family:var(--mono); }
+.row-act{ display:flex; gap:4px; }
+.row-act .icon-btn{ width:30px; height:30px; border:1px solid var(--line); color:var(--muted); }
+.row-act .icon-btn:hover{ color:var(--ink); background:var(--panel2); }
+.row-act .icon-btn.danger:hover{ color:var(--red); border-color:color-mix(in srgb,var(--red) 40%,transparent); background:color-mix(in srgb,var(--red) 8%,transparent); }
+
+/* error / source lines */
+.errline{ margin-top:6px; display:flex; align-items:flex-start; gap:6px; font-size:12px; color:var(--red); }
+.errline svg{ margin-top:1px; }
+.srcline{ margin-top:4px; font-size:11.5px; color:var(--dim); display:flex; align-items:center; gap:5px; min-width:0; }
+.srcline span{ overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.srcline a{ color:var(--muted); text-decoration:none; border-bottom:1px dashed var(--line2); overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.srcline a:hover{ color:var(--accent); }
+
+/* search */
+.search{
+  display:flex; align-items:center; gap:8px; flex:1; max-width:420px;
+  background:var(--panel); border:1px solid var(--line); border-radius:var(--r-sm);
+  padding:7px 11px; color:var(--dim); transition:border-color .15s;
+}
+.search:focus-within{ border-color:color-mix(in srgb,var(--accent) 45%,transparent); }
+.search input{ flex:1; background:none; border:0; outline:0; color:var(--ink); font-size:13px; min-width:0; }
+.search input::placeholder{ color:var(--dim); }
+
+.list-foot{ text-align:center; padding:16px 0 4px; font-size:12px; color:var(--dim); }
+
+.empty{ text-align:center; padding:64px 0 40px; }
+.empty .e-ico{ color:var(--dim); margin:0 auto 12px; opacity:.7; }
+.empty h3{ font-size:14px; font-weight:560; color:var(--muted); }
+.empty p{ font-size:12px; color:var(--dim); margin-top:3px; }
+
+/* loading spinner row */
+.spin-line{ display:flex; align-items:center; justify-content:center; gap:8px; padding:14px 0; font-size:12px; color:var(--dim); }
+.spinner{ width:15px; height:15px; border-radius:50%; border:2px solid var(--line2); border-top-color:var(--accent); animation:spin .8s linear infinite; }
+@keyframes spin{ to{ transform:rotate(360deg);} }
+
+/* ============ Batch bar ============ */
+.batchbar{
+  position:fixed; left:50%; transform:translateX(-50%);
+  bottom:calc(18px + env(safe-area-inset-bottom)); z-index:50;
+  display:none; align-items:center; gap:10px;
+  background:var(--raised); border:1px solid var(--line2);
+  box-shadow:var(--shadow); border-radius:var(--r-lg);
+  padding:8px 10px 8px 16px; font-size:12.5px;
+}
+.batchbar.show{ display:flex; animation:pop .16s ease; }
+.batchbar .n{ font-family:var(--mono); font-weight:650; color:var(--accent); }
+
+/* ============ Toast ============ */
+.toast{
+  position:fixed; top:calc(70px + env(safe-area-inset-top)); right:20px; z-index:80;
+  background:var(--raised); border:1px solid var(--line2); box-shadow:var(--shadow);
+  border-radius:var(--r); padding:10px 14px; font-size:12.5px; color:var(--ink);
+  display:flex; align-items:center; gap:8px; opacity:0; pointer-events:none;
+  transform:translateY(-6px); transition:opacity .18s,transform .18s;
+  max-width:min(90vw,420px);
+}
+.toast.show{ opacity:1; transform:none; }
+.toast .t-ico{ color:var(--accent); }
+.toast.err .t-ico{ color:var(--red); }
+.toast.ok .t-ico{ color:var(--green); }
+
+/* ============ Modal ============ */
+.overlay{
+  position:fixed; inset:0; z-index:90; display:none;
+  background:rgba(10,14,20,.45); backdrop-filter:blur(3px);
+  align-items:center; justify-content:center; padding:20px;
+}
+.overlay.open{ display:flex; }
+.modal{
+  width:100%; max-width:400px; background:var(--raised);
+  border:1px solid var(--line2); border-radius:var(--r-lg);
+  box-shadow:var(--shadow); padding:20px; animation:pop .15s ease;
+}
+.modal h3{ font-size:15px; font-weight:650; margin-bottom:4px; }
+.modal .m-sub{ font-size:12px; color:var(--muted); }
+.modal .m-file{
+  margin-top:12px; background:var(--panel2); border:1px solid var(--line);
+  border-radius:var(--r-sm); padding:10px 12px; font-size:12.5px;
+  word-break:break-all; line-height:1.5;
+}
+.modal .m-file .m-path{ color:var(--dim); font-size:11.5px; margin-top:3px; font-family:var(--mono); }
+.modal .m-warn{
+  margin-top:10px; display:flex; gap:8px; align-items:flex-start;
+  font-size:12px; color:var(--amber);
+  background:color-mix(in srgb,var(--amber) 8%,transparent);
+  border:1px solid color-mix(in srgb,var(--amber) 22%,transparent);
+  border-radius:var(--r-sm); padding:9px 11px;
+}
+.modal .m-ok{
+  margin-top:10px; display:flex; gap:8px; align-items:center;
+  font-size:12px; color:var(--muted);
+  background:var(--panel2); border:1px solid var(--line);
+  border-radius:var(--r-sm); padding:9px 11px;
+}
+.modal .m-opt{ margin-top:12px; }
+.modal .m-actions{ display:flex; justify-content:flex-end; gap:8px; margin-top:18px; }
+.btn.danger{ background:var(--red); border-color:var(--red); color:#fff; }
+.btn.danger:hover{ filter:brightness(1.07); }
+
+/* ============ Bottom nav (mobile) ============ */
+.bottomnav{
+  position:fixed; bottom:0; left:0; right:0; z-index:45; display:none;
+  background:color-mix(in srgb,var(--bg) 94%,transparent);
+  backdrop-filter:blur(14px); -webkit-backdrop-filter:blur(14px);
+  border-top:1px solid var(--line);
+  padding:6px 8px calc(6px + env(safe-area-inset-bottom));
+}
+.bottomnav .bn-in{ display:flex; justify-content:space-around; }
+.bn-item{
+  flex:1; max-width:90px; display:flex; flex-direction:column; align-items:center; gap:3px;
+  padding:5px 0 3px; border-radius:8px; color:var(--dim); font-size:10px; font-weight:550;
+  position:relative;
+}
+.bn-item.active{ color:var(--accent); }
+.bn-item .bnum{
+  position:absolute; top:1px; left:calc(50% + 8px);
+  font-family:var(--mono); font-size:9px; font-weight:700; line-height:1;
+  background:var(--accent); color:var(--accent-ink);
+  border-radius:99px; padding:1.5px 4.5px;
+}
+.bn-item.warn .bnum{ background:var(--amber); color:#231603; }
+.bn-item.err .bnum{ background:var(--red); color:#fff; }
+.bn-item .bnum:empty{ display:none; }
+
+/* ============ Responsive ============ */
+@media (max-width:760px){
+  .appbar-in{ padding:8px 14px; gap:10px; }
+  .brand-sub, .version-chip{ display:none; }
+  .statline .k{ display:none; }
+  .statline{ gap:12px; }
+  .tabs-wrap{ display:none; }
+  main{ padding:8px 12px 130px; }
+  .bottomnav{ display:block; }
+  .row{ grid-template-columns:auto minmax(0,1fr) auto; gap:10px; padding:calc(var(--row-py) + 2px) 6px; }
+  .row-nums{ display:none; }
+  .row-act{ display:flex; flex-direction:column; gap:3px; }
+  .row-act .icon-btn{ width:38px; height:38px; border:0; }
+  .tid-wrap{ display:none; }
+  .progress{ margin-top:7px; }
+  .toolbar{ flex-wrap:wrap; gap:8px; }
+  .search{ max-width:none; flex-basis:100%; }
+  .batchbar{ bottom:calc(74px + env(safe-area-inset-bottom)); }
+  .alert{ padding:9px 11px; gap:9px; }
+  .alert .a-time{ font-size:15px; }
+  .alert .a-sub{ white-space:normal; display:-webkit-box; -webkit-line-clamp:2; -webkit-box-orient:vertical; }
+}
+@media (prefers-reduced-motion:reduce){
+  *,*::before,*::after{ animation:none !important; transition:none !important; }
+}
+</style>
 </head>
-<body class="bg-gray-50 min-h-screen" x-data="app()" x-init="init()" x-cloak>
+<body>
 
-    <!-- Sticky Header + Tabs Container -->
-    <div class="sticky top-0 z-30 sticky-header-top">
-
-    <!-- Header -->
-    <header class="bg-white border-b border-gray-200 shadow-sm safe-top">
-        <div class="max-w-7xl mx-auto px-4 sm:px-6 py-3">
-            <div class="flex items-center justify-between">
-                <!-- Logo & Title -->
-                <div class="flex items-center gap-3">
-                    <div class="w-9 h-9 bg-gradient-to-br from-blue-500 to-indigo-600 rounded-lg flex items-center justify-center shadow-sm">
-                        <svg class="w-5 h-5 text-white" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-4l-4 4m0 0l-4-4m4 4V4"/>
-                        </svg>
-                    </div>
-                    <div>
-                        <h1 class="text-lg font-semibold text-gray-900 leading-tight">Telegram Downloader</h1>
-                        <p class="text-xs text-gray-400" x-text="'v' + version" x-show="version"></p>
-                    </div>
-                </div>
-
-                <!-- Speed & Controls -->
-                <div class="flex items-center gap-4">
-                    <!-- Download Speed (desktop) -->
-                    <div class="hidden sm:flex items-center gap-2 text-sm text-gray-600">
-                        <svg class="w-4 h-4 text-green-500" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M19 14l-7 7m0 0l-7-7m7 7V3"/>
-                        </svg>
-                        <span class="font-mono font-medium" x-text="downloadSpeed">0.00 B/s</span>
-                    </div>
-                    <!-- Download Speed (mobile) -->
-                    <div class="flex sm:hidden items-center gap-1.5">
-                        <svg class="w-3.5 h-3.5 text-green-500" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M19 14l-7 7m0 0l-7-7m7 7V3"/>
-                        </svg>
-                        <span class="font-mono text-xs font-medium text-gray-700" x-text="downloadSpeed">0.00 B/s</span>
-                    </div>
-                </div>
-            </div>
-        </div>
-    </header>
-
-    <!-- Tab Navigation (Desktop Only) -->
-    <div class="hidden sm:block bg-white border-b border-gray-100 shadow-sm">
-        <div class="max-w-7xl mx-auto px-4 sm:px-6">
-            <nav class="flex gap-0" role="tablist">
-                <button
-                                    @click="activeTab = 'active'; selectedTasks = []"
-                                    class="px-4 py-3 text-sm font-medium transition-colors relative"
-                                    :class="activeTab === 'active' ? 'tab-active' : 'tab-inactive'"
-                                    role="tab"
-                                >
-                                    <span class="flex items-center gap-2">
-                                        下载中
-                                        <span x-show="activeTasks.length > 0"
-                                              class="inline-flex items-center gap-1 px-2 py-0.5 text-xs font-bold rounded-md bg-blue-500 text-white min-w-[1.5rem] justify-center"
-                                              x-text="activeTasks.length"></span>
-                                    </span>
-                                </button>
-                                <button
-                                    @click="activeTab = 'pending'; selectedTasks = []"
-                                    class="px-4 py-3 text-sm font-medium transition-colors relative"
-                                    :class="activeTab === 'pending' ? 'tab-active' : 'tab-inactive'"
-                                    role="tab"
-                                >
-                                    <span class="flex items-center gap-2">
-                                        <svg class="w-3.5 h-3.5 text-amber-500" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 8v4l3 3m6-3a9 9 0 11-18 0 9 9 0 0118 0z"/>
-                                        </svg>
-                                        待下载
-                                        <span x-show="pendingTotal > 0"
-                                              class="pulse-badge inline-flex items-center gap-1 px-2 py-0.5 text-xs font-bold rounded-md bg-amber-500 text-white min-w-[1.5rem] justify-center"
-                                              x-text="pendingTotal"></span>
-                                    </span>
-                                </button>
-                                <button
-                                    @click="activeTab = 'completed'; selectedTasks = []"
-                                    class="px-4 py-3 text-sm font-medium transition-colors relative"
-                                    :class="activeTab === 'completed' ? 'tab-active' : 'tab-inactive'"
-                                    role="tab"
-                                >
-                                    <span class="flex items-center gap-2">
-                                        已完成
-                                        <span x-show="completedTotal > 0"
-                                              class="inline-flex items-center gap-1 px-2 py-0.5 text-xs font-bold rounded-md bg-green-500 text-white min-w-[1.5rem] justify-center"
-                                              x-text="completedTotal"></span>
-                                    </span>
-                                </button>
-                                <button
-                                    @click="activeTab = 'failed'; selectedTasks = []"
-                                    class="px-4 py-3 text-sm font-medium transition-colors relative"
-                                    :class="activeTab === 'failed' ? 'tab-active' : 'tab-inactive'"
-                                    role="tab"
-                                >
-                                    <span class="flex items-center gap-2">
-                                        失败
-                                        <span x-show="failedTasks.length > 0"
-                                              class="inline-flex items-center gap-1 px-2 py-0.5 text-xs font-bold rounded-md bg-red-500 text-white min-w-[1.5rem] justify-center"
-                                              x-text="failedTasks.length"></span>
-                                    </span>
-                                </button>
-            </nav>
-        </div>
+<!-- ================= App bar ================= -->
+<header class="appbar">
+  <div class="appbar-in">
+    <div class="brand">
+      <div class="brand-mark">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v12"/><path d="M6 11l6 6 6-6"/><path d="M4 19h16"/></svg>
+      </div>
+      <div>
+        <div class="brand-name">TG Down</div>
+        <div class="brand-sub">Telegram Downloader</div>
+      </div>
+      <span class="version-chip" id="versionChip" hidden></span>
     </div>
 
-    <!-- Batch Action Bar -->
-    <div x-show="selectedTasks.length > 0" x-transition class="batch-bar bg-blue-50 border-b border-blue-100">
-        <div class="max-w-7xl mx-auto px-4 sm:px-6 py-2.5 flex items-center justify-between">
-            <span class="text-sm text-blue-700 font-medium">已选择 <span x-text="selectedTasks.length"></span> 项</span>
-            <div class="flex items-center gap-2">
-                <button @click="batchRetry()" class="btn-action flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-sm font-medium bg-blue-500 text-white hover:bg-blue-600 shadow-sm">
-                    <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15"/>
-                    </svg>
-                    重试选中
-                </button>
-                <button @click="batchDelete()" class="btn-action flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-sm font-medium bg-red-500 text-white hover:bg-red-600 shadow-sm">
-                    <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6m1-10V4a1 1 0 00-1-1h-4a1 1 0 00-1 1v3M4 7h16"/>
-                    </svg>
-                    删除选中
-                </button>
-                <button @click="selectedTasks = []" class="btn-action px-3 py-1.5 rounded-lg text-sm font-medium text-gray-600 hover:bg-gray-100 border border-gray-200">
-                    取消选择
-                </button>
-            </div>
-        </div>
+    <div class="statline">
+      <div class="stat" title="全局下载速度">
+        <span class="dot live"></span>
+        <span class="v" id="totalSpeed">0.00 B/s</span>
+        <span class="k">总速度</span>
+      </div>
+      <div class="stat" title="活跃 worker / 并发上限">
+        <span class="v" id="activeStat">0<span style="color:var(--dim)">/–</span></span>
+        <span class="k">worker</span>
+      </div>
     </div>
 
-    <!-- End Sticky Header + Tabs Container -->
+    <div class="appbar-actions">
+      <button class="icon-btn" id="themeBtn" title="切换主题" aria-label="切换主题">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path id="themeIconPath" d="M12 3v1m0 16v1m9-9h-1M4 12H3m15.36 6.36l-.7-.7M6.34 6.34l-.7-.7m12.02 0l-.7.7M6.34 17.66l-.7.7M12 8a4 4 0 100 8 4 4 0 000-8z"/></svg>
+      </button>
+      <button class="icon-btn" id="gearBtn" title="设置" aria-label="设置">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 00.33 1.82l.06.06a2 2 0 11-2.83 2.83l-.06-.06a1.65 1.65 0 00-1.82-.33 1.65 1.65 0 00-1 1.51V21a2 2 0 11-4 0v-.09A1.65 1.65 0 009 19.4a1.65 1.65 0 00-1.82.33l-.06.06a2 2 0 11-2.83-2.83l.06-.06a1.65 1.65 0 00.33-1.82 1.65 1.65 0 00-1.51-1H3a2 2 0 110-4h.09A1.65 1.65 0 004.6 9a1.65 1.65 0 00-.33-1.82l-.06-.06a2 2 0 112.83-2.83l.06.06a1.65 1.65 0 001.82.33H9a1.65 1.65 0 001-1.51V3a2 2 0 114 0v.09a1.65 1.65 0 001 1.51 1.65 1.65 0 001.82-.33l.06-.06a2 2 0 112.83 2.83l-.06.06a1.65 1.65 0 00-.33 1.82V9a1.65 1.65 0 001.51 1H21a2 2 0 110 4h-.09a1.65 1.65 0 00-1.51 1z"/></svg>
+      </button>
+      <div class="pop" id="settingsPop">
+        <h4>下载设置</h4>
+        <div class="field">
+          <label for="workersSel">并发任务数</label>
+          <select class="select" id="workersSel">
+            <option>1</option><option>2</option><option>3</option><option>4</option><option>5</option><option>6</option>
+          </select>
+        </div>
+        <div class="hint">并发数即时生效，按选择值精确拉起 worker</div>
+        <h4 style="margin-top:13px">外观</h4>
+        <div class="seg" data-tweak="theme" style="margin-bottom:7px">
+          <button data-val="light">浅色</button><button data-val="dark">深色</button>
+        </div>
+        <div class="seg" data-tweak="density" style="margin-bottom:7px">
+          <button data-val="comfortable">舒适</button><button data-val="compact">紧凑</button>
+        </div>
+        <div class="seg" data-tweak="accent">
+          <button data-val="teal">青</button><button data-val="blue">冰蓝</button><button data-val="amber">琥珀</button>
+        </div>
+      </div>
+    </div>
+  </div>
+</header>
+
+<!-- ================= Tabs ================= -->
+<div class="tabs-wrap">
+  <nav class="tabs" role="tablist">
+    <button class="tab active" role="tab" data-tab="active">下载中 <span class="cnt" id="cntActive" hidden></span></button>
+    <button class="tab" role="tab" data-tab="pending">待下载 <span class="cnt warn" id="cntPending" hidden></span></button>
+    <button class="tab" role="tab" data-tab="completed">已完成 <span class="cnt" id="cntCompleted" hidden></span></button>
+    <button class="tab" role="tab" data-tab="failed">失败 <span class="cnt err" id="cntFailed" hidden></span></button>
+  </nav>
+</div>
+
+<!-- ================= Main ================= -->
+<main>
+  <!-- ===== 下载中 ===== -->
+  <section data-panel="active">
+    <div class="alert" id="throttleAlert" hidden>
+      <svg class="a-ico" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M13 2L3 14h7l-1 8 10-12h-7l1-8z"/></svg>
+      <div class="a-body">
+        <div class="a-title">TG 静默限速中 · 下载照常进行</div>
+        <div class="a-sub">下载速度持续低于 200 KB/s，已被 Telegram 限制。保持下载即可，无需干预。</div>
+      </div>
+      <div class="a-time num" id="throttleTime">0h00m</div>
+    </div>
+    <div class="alert" id="floodAlert" hidden>
+      <svg class="a-ico" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 3"/></svg>
+      <div class="a-body">
+        <div class="a-title">TG 限速等待中 · 自动恢复</div>
+        <div class="a-sub" id="floodReason">Telegram API 频率限制，正在等待恢复</div>
+      </div>
+      <div class="a-time num" id="floodTime">0s</div>
     </div>
 
-    <!-- Main Content -->
-    <main class="max-w-7xl mx-auto px-4 sm:px-6 py-6">
-
-        <!-- Active Downloads Tab -->
-        <div x-show="activeTab === 'active'" x-transition:enter="fade-in">
-            <!-- Slow Throttle Banner (静默限速) -->
-            <div x-show="throttle.active" x-transition class="mb-4 rounded-xl border border-orange-300 bg-orange-50 px-3 sm:px-4 py-2.5 sm:py-3 shadow-sm">
-                <div class="flex items-center gap-2 sm:gap-3">
-                    <div class="relative shrink-0">
-                        <svg class="w-6 h-6 sm:w-8 sm:h-8 text-orange-500" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M13 10V3L4 14h7v7l9-11h-7z"/>
-                        </svg>
-                        <span class="absolute -top-1 -right-1 flex h-2.5 w-2.5 sm:h-3 sm:w-3">
-                            <span class="animate-ping absolute inline-flex h-full w-full rounded-full bg-orange-400 opacity-75"></span>
-                            <span class="relative inline-flex rounded-full h-2.5 w-2.5 sm:h-3 sm:w-3 bg-orange-500"></span>
-                        </span>
-                    </div>
-                    <div class="flex-1 min-w-0">
-                        <div class="flex items-center gap-2 flex-wrap">
-                            <span class="text-xs sm:text-sm font-semibold text-orange-800">TG 静默限速中</span>
-                            <span class="text-lg sm:text-2xl font-bold text-orange-900 font-mono tabular-nums" x-text="throttleFormat(throttle.elapsed)"></span>
-                        </div>
-                        <p class="text-xs text-orange-600 mt-0.5 truncate sm:whitespace-normal">下载速度持续低于 200 KB/s，已被 Telegram 限制</p>
-                    </div>
-                </div>
-            </div>
-            <!-- FloodWait Banner -->
-            <div x-show="floodWait.active && floodWait.remaining > 0" x-transition class="mb-4 rounded-xl border border-amber-300 bg-amber-50 px-3 sm:px-4 py-2.5 sm:py-3 shadow-sm">
-                <div class="flex items-center gap-2 sm:gap-3">
-                    <!-- Pulsing clock icon -->
-                    <div class="relative shrink-0">
-                        <svg class="w-6 h-6 sm:w-8 sm:h-8 text-amber-500" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 8v4l3 3m6-3a9 9 0 11-18 0 9 9 0 0118 0z"/>
-                        </svg>
-                        <span class="absolute -top-1 -right-1 flex h-2.5 w-2.5 sm:h-3 sm:w-3">
-                            <span class="animate-ping absolute inline-flex h-full w-full rounded-full bg-amber-400 opacity-75"></span>
-                            <span class="relative inline-flex rounded-full h-2.5 w-2.5 sm:h-3 sm:w-3 bg-amber-500"></span>
-                        </span>
-                    </div>
-                    <div class="flex-1 min-w-0">
-                        <div class="flex items-center gap-2 flex-wrap">
-                            <span class="text-xs sm:text-sm font-semibold text-amber-800">TG 限速等待中</span>
-                            <span class="text-lg sm:text-2xl font-bold text-amber-900 font-mono tabular-nums" x-text="floodWaitFormat(floodWait.remaining)"></span>
-                        </div>
-                        <p class="text-xs text-amber-600 mt-0.5 truncate" x-text="floodWait.reason || 'Telegram API 频率限制，正在等待恢复'"></p>
-                    </div>
-                    <!-- Countdown progress bar -->
-                    <div class="hidden sm:block shrink-0 w-32">
-                        <div class="h-2 bg-amber-200 rounded-full overflow-hidden">
-                            <div class="h-full bg-amber-500 rounded-full transition-all duration-1000 ease-linear"
-                                 :style="'width: ' + Math.max(5, Math.min(100, (floodWait.remaining / Math.max(floodWait.remaining, 1)) * 100)) + '%'"></div>
-                        </div>
-                        <p class="text-xs text-amber-500 mt-1 text-center">自动恢复</p>
-                    </div>
-                </div>
-            </div>
-
-            <!-- Max Workers Control Bar -->
-            <div class="mb-3 flex items-center justify-between gap-2">
-                <div class="flex items-center gap-2">
-                    <label class="text-sm text-gray-500 flex items-center gap-1.5">
-                        <svg class="w-4 h-4 text-gray-400" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 6h16M4 12h16M4 18h7"/>
-                        </svg>
-                        <span class="hidden sm:inline">并发任务数</span>
-                        <span class="sm:hidden">并发</span>
-                    </label>
-                    <select
-                        x-model.number="maxWorkers"
-                        @change="saveMaxWorkers()"
-                        :disabled="savingWorkers"
-                        class="text-sm border border-gray-200 rounded-lg px-2 py-1.5 bg-white text-gray-700 focus:outline-none focus:ring-2 focus:ring-blue-500 disabled:opacity-50"
-                    >
-                        <option value="1">1</option>
-                        <option value="2">2</option>
-                        <option value="3">3</option>
-                        <option value="4">4</option>
-                        <option value="5">5</option>
-                        <option value="6">6</option>
-                    </select>
-                    <span x-show="savingWorkers" class="text-xs text-blue-500">保存中...</span>
-                </div>
-            </div>
-
-            <!-- Select All Bar -->
-            <div x-show="activeTasks.length > 0" class="mb-3 flex items-center justify-between">
-                <label class="flex items-center gap-2 cursor-pointer text-sm text-gray-500 hover:text-gray-700">
-                    <input type="checkbox" class="w-4 h-4 rounded border-gray-300 text-blue-600 focus:ring-blue-500"
-                        :checked="selectedTasks.length === activeTasks.length && activeTasks.length > 0"
-                        @change="toggleSelectAll('active')">
-                    全选
-                </label>
-                <div class="flex items-center gap-3">
-                    <span class="text-xs text-gray-400" x-text="activeTasks.length + ' 个任务'"></span>
-                    <!-- Global Pause/Resume -->
-                    <button
-                        @click="toggleGlobalPause()"
-                        class="btn-action flex items-center gap-2 px-4 py-2 rounded-lg text-sm font-medium transition-colors shadow-sm"
-                        :class="isDownloading ? 'bg-amber-50 text-amber-700 hover:bg-amber-100 border border-amber-200' : 'bg-green-50 text-green-700 hover:bg-green-100 border border-green-200'"
-                    >
-                        <svg x-show="isDownloading" class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M10 9v6m4-6v6m7-3a9 9 0 11-18 0 9 9 0 0118 0z"/>
-                        </svg>
-                        <svg x-show="!isDownloading" class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M14.752 11.168l-3.197-2.132A1 1 0 0010 9.87v4.263a1 1 0 001.555.832l3.197-2.132a1 1 0 000-1.664z"/>
-                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M21 12a9 9 0 11-18 0 9 9 0 0118 0z"/>
-                        </svg>
-                        <span x-text="isDownloading ? '全部暂停' : '全部继续'"></span>
-                    </button>
-                </div>
-            </div>
-
-            <!-- Empty State -->
-            <div x-show="activeTasks.length === 0" class="text-center py-20">
-                <div class="w-16 h-16 bg-gray-100 rounded-full flex items-center justify-center mx-auto mb-4">
-                    <svg class="w-8 h-8 text-gray-300" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5" d="M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-4l-4 4m0 0l-4-4m4 4V4"/>
-                    </svg>
-                </div>
-                <h3 class="text-gray-500 font-medium mb-1">暂无下载任务</h3>
-                <p class="text-gray-400 text-sm">任务开始后会在这里显示</p>
-            </div>
-
-            <!-- Active Task Cards -->
-            <div class="space-y-3">
-                <template x-for="task in activeTasks" :key="task.task_id">
-                    <div class="checkbox-row card-hover rounded-xl p-4 border fade-in bg-white shadow-sm"
-                         :class="{
-                             'border-amber-200': task.status === 'paused',
-                             'border-gray-200': task.status === 'waiting',
-                             'border-gray-100': task.status !== 'paused' && task.status !== 'waiting'
-                         }"
-                         :id="'card-' + task.task_id">
-                        <div class="flex items-start gap-3">
-                            <!-- Checkbox -->
-                            <input type="checkbox" class="w-4 h-4 mt-1 rounded border-gray-300 text-blue-600 focus:ring-blue-500 shrink-0"
-                                :value="task.task_id"
-                                :checked="selectedTasks.includes(task.task_id)"
-                                @change="toggleSelect(task.task_id)">
-
-                            <!-- File Info -->
-                            <div class="flex-1 min-w-0">
-                                <div class="flex items-center gap-2 mb-1 flex-wrap">
-                                    <span class="inline-flex items-center px-2 py-0.5 rounded text-xs font-medium"
-                                          :class="{
-                                              'bg-amber-100 text-amber-700': task.status === 'paused',
-                                              'bg-blue-100 text-blue-700': task.status === 'active' && task.phase !== 'fetching',
-                                              'bg-indigo-100 text-indigo-600': task.phase === 'fetching',
-                                              'bg-gray-100 text-gray-500': task.status === 'waiting'
-                                          }"
-                                          x-text="{
-                                              'paused': '已暂停',
-                                              'waiting': '等待中',
-                                              'active': task.phase === 'fetching' ? '消息数据获取中' : '下载中'
-                                          }[task.status] || task.status">
-                                    </span>
-                                    <span class="text-xs text-gray-400 font-medium" x-text="task.chat_title || task.chat"></span>
-                                    <span class="text-xs text-gray-300">|</span>
-                                    <span class="text-xs text-gray-400 font-mono" x-text="'task: ' + (task.task_id_display || task.task_id)"></span>
-                                    <template x-if="task.created_at">
-                                        <span>
-                                            <span class="text-xs text-gray-300">|</span>
-                                            <span class="text-xs text-gray-400" x-text="'创建于 ' + task.created_at"></span>
-                                        </span>
-                                    </template>
-                                </div>
-                                <h4 class="text-sm font-medium text-gray-900 sm:truncate line-clamp-2" :title="task.filename" x-text="task.filename"></h4>
-                                <div class="flex items-center gap-3 mt-1.5 text-xs text-gray-500">
-                                    <template x-if="task.phase !== 'fetching'">
-                                        <span>
-                                            <span x-text="task.total_size"></span>
-                                            <span class="text-gray-300">|</span>
-                                            <span class="font-mono font-medium"
-                                                  :class="{
-                                                      'text-amber-600': task.status === 'paused',
-                                                      'text-blue-600': task.status === 'active',
-                                                      'text-gray-400': task.status === 'waiting'
-                                                  }"
-                                                  x-text="task.download_speed"></span>
-                                        </span>
-                                    </template>
-                                    <template x-if="task.eta && task.phase !== 'fetching'">
-                                        <span>
-                                            <span class="text-gray-300">|</span>
-                                            <span class="text-gray-400" x-text="'剩余 ' + task.eta"></span>
-                                        </span>
-                                    </template>
-                                </div>
-                            </div>
-
-                            <!-- Action Buttons -->
-                            <div class="flex items-center gap-1.5 shrink-0">
-                                <template x-if="task.status === 'active' && task.phase !== 'fetching'">
-                                    <button
-                                        @click="pauseTask(task.task_id)"
-                                        class="btn-action p-2.5 sm:p-1.5 rounded-lg text-amber-600 hover:bg-amber-50 border border-amber-200"
-                                        title="暂停"
-                                    >
-                                        <svg class="w-5 h-5 sm:w-4 sm:h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M10 9v6m4-6v6"/>
-                                        </svg>
-                                    </button>
-                                </template>
-                                <template x-if="task.status === 'paused'">
-                                    <button
-                                        @click="resumeTask(task.task_id)"
-                                        class="btn-action p-2.5 sm:p-1.5 rounded-lg text-green-600 hover:bg-green-50 border border-green-200"
-                                        title="继续"
-                                    >
-                                        <svg class="w-5 h-5 sm:w-4 sm:h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M14.752 11.168l-3.197-2.132A1 1 0 0010 9.87v4.263a1 1 0 001.555.832l3.197-2.132a1 1 0 000-1.664z"/>
-                                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M21 12a9 9 0 11-18 0 9 9 0 0118 0z"/>
-                                        </svg>
-                                    </button>
-                                </template>
-                                <button
-                                    @click="deleteTask(task.task_id)"
-                                    class="btn-action p-2.5 sm:p-1.5 rounded-lg text-red-500 hover:bg-red-50 border border-red-200"
-                                    title="删除"
-                                >
-                                    <svg class="w-5 h-5 sm:w-4 sm:h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6m1-10V4a1 1 0 00-1-1h-4a1 1 0 00-1 1v3M4 7h16"/>
-                                    </svg>
-                                </button>
-                            </div>
-                        </div>
-
-                        <!-- Progress Bar -->
-                        <div class="mt-3 ml-7">
-                            <template x-if="task.phase === 'fetching'">
-                                <div class="flex items-center gap-2 text-xs text-indigo-500">
-                                    <svg class="w-3.5 h-3.5 animate-spin" fill="none" viewBox="0 0 24 24">
-                                        <circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4"></circle>
-                                        <path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4z"></path>
-                                    </svg>
-                                    <span>正在获取文件信息...</span>
-                                </div>
-                            </template>
-                            <template x-if="task.phase !== 'fetching'">
-                                <div>
-                                    <div class="flex items-center justify-between text-xs text-gray-500 mb-1">
-                                        <span>进度</span>
-                                        <span class="font-mono font-medium" x-text="task.download_progress + '%'"></span>
-                                    </div>
-                                    <div class="w-full h-3 sm:h-2 bg-gray-100 rounded-full overflow-hidden">
-                                        <div
-                                            class="h-full rounded-full progress-bar"
-                                            :class="{
-                                                'bg-blue-500': task.download_progress_raw < 100,
-                                                'bg-green-500': task.download_progress_raw >= 100
-                                            }"
-                                            :style="'width: ' + task.download_progress + '%'"
-                                        ></div>
-                                    </div>
-                                </div>
-                            </template>
-                        </div>
-                    </div>
-                </template>
-            </div>
-        </div>
-
-        <!-- Pending Downloads Tab -->
-        <div x-show="activeTab === 'pending'" x-transition:enter="fade-in">
-            <!-- Summary Bar -->
-            <div x-show="pendingTasks.length > 0" class="mb-4 flex items-center justify-between">
-                <div class="flex items-center gap-3">
-                    <label class="flex items-center gap-2 cursor-pointer text-sm text-gray-500 hover:text-gray-700">
-                        <input type="checkbox" class="w-4 h-4 rounded border-gray-300 text-blue-600 focus:ring-blue-500"
-                            :checked="selectedTasks.length === pendingTasks.length && pendingTasks.length > 0"
-                            @change="toggleSelectAll('pending')">
-                        全选
-                    </label>
-                                    </div>
-                <span class="text-xs text-gray-400">按接收时间排序 · 最早优先</span>
-            </div>
-
-            <!-- Empty State -->
-            <div x-show="pendingTasks.length === 0" class="text-center py-20">
-                <div class="w-16 h-16 bg-gray-100 rounded-full flex items-center justify-center mx-auto mb-4">
-                    <svg class="w-8 h-8 text-gray-300" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5" d="M12 8v4l3 3m6-3a9 9 0 11-18 0 9 9 0 0118 0z"/>
-                    </svg>
-                </div>
-                <h3 class="text-gray-500 font-medium mb-1">暂无待下载任务</h3>
-                <p class="text-gray-400 text-sm">通过 Telegram Bot 发送的链接会在这里排队等待下载</p>
-            </div>
-
-            <!-- Pending Task Cards -->
-            <div class="space-y-3">
-                <template x-for="(task, idx) in pendingTasks" :key="task.task_id">
-                    <div class="checkbox-row card-hover rounded-xl p-4 border border-amber-200 bg-white shadow-sm fade-in"
-                         :class="idx === 0 ? 'ring-1 ring-amber-300' : ''"
-                         :id="'card-' + task.task_id">
-                        <div class="flex items-start gap-3">
-                            <!-- Checkbox -->
-                            <input type="checkbox" class="w-4 h-4 mt-1 rounded border-gray-300 text-blue-600 focus:ring-blue-500 shrink-0"
-                                :value="task.task_id"
-                                :checked="selectedTasks.includes(task.task_id)"
-                                @change="toggleSelect(task.task_id)">
-
-                            <!-- Queue Position Badge -->
-                            <div class="flex flex-col items-center shrink-0 mt-0.5">
-                                <span class="w-7 h-7 rounded-full flex items-center justify-center text-xs font-bold"
-                                      :class="idx === 0 ? 'bg-amber-500 text-white' : 'bg-gray-200 text-gray-600'"
-                                      x-text="idx + 1"></span>
-                            </div>
-
-                            <!-- File Info -->
-                            <div class="flex-1 min-w-0">
-                                <div class="flex items-center gap-2 mb-1 flex-wrap">
-                                    <span class="inline-flex items-center gap-1 px-2 py-0.5 rounded text-xs font-medium bg-amber-100 text-amber-700">
-                                        <svg class="w-3 h-3" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 8v4l3 3m6-3a9 9 0 11-18 0 9 9 0 0118 0z"/>
-                                        </svg>
-                                        <span x-text="task.queue_label || '等待中'"></span>
-                                    </span>
-                                    <span class="text-xs text-gray-400 font-medium" x-text="task.chat_title || task.chat"></span>
-                                    <span class="text-xs text-gray-300">|</span>
-                                    <span class="text-xs text-gray-400 font-mono" x-text="'task: ' + (task.task_id_display || task.task_id)"></span>
-                                    <template x-if="task.created_at">
-                                        <span>
-                                            <span class="text-xs text-gray-300">|</span>
-                                            <span class="text-xs text-gray-400" x-text="'接收于 ' + task.created_at"></span>
-                                        </span>
-                                    </template>
-                                </div>
-                                <h4 class="text-sm font-medium text-gray-900 line-clamp-2" :title="task.filename" x-text="task.filename"></h4>
-                                <div class="flex items-center gap-3 mt-1.5 text-xs text-gray-500">
-                                    <span x-text="task.total_size"></span>
-                                    <span class="text-gray-300">|</span>
-                                    <span class="text-xs text-gray-400" x-text="task.source_type"></span>
-                                    <template x-if="task.wait_time">
-                                        <span>
-                                            <span class="text-gray-300">|</span>
-                                            <span class="text-amber-600 font-medium" x-text="'已等待 ' + task.wait_time"></span>
-                                        </span>
-                                    </template>
-                                </div>
-                                <!-- Source URL -->
-                                <template x-if="task.url">
-                                    <div class="mt-1.5 flex items-center gap-1.5">
-                                        <svg class="w-3 h-3 text-gray-400 shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M13.828 10.172a4 4 0 00-5.656 0l-4 4a4 4 0 105.656 5.656l1.102-1.101m-.758-4.899a4 4 0 005.656 0l4-4a4 4 0 00-5.656-5.656l-1.1 1.1"/>
-                                        </svg>
-                                        <span class="text-xs text-gray-400 truncate" x-text="task.url" :title="task.url"></span>
-                                    </div>
-                                </template>
-                            </div>
-
-                            <!-- Action Buttons -->
-                            <div class="flex items-center gap-1.5 shrink-0">
-                                <button
-                                    @click="removePending(task.task_id)"
-                                    class="btn-action p-1.5 rounded-lg text-red-500 hover:bg-red-50 border border-red-200"
-                                    title="移除"
-                                >
-                                    <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6m1-10V4a1 1 0 00-1-1h-4a1 1 0 00-1 1v3M4 7h16"/>
-                                    </svg>
-                                </button>
-                            </div>
-                        </div>
-                    </div>
-                </template>
-            </div>
-        </div>
-
-        <!-- Completed Downloads Tab -->
-        <div x-show="activeTab === 'completed'" x-transition:enter="fade-in">
-            <!-- Search Bar -->
-            <div x-show="completedTasks.length > 0" class="mb-3">
-                <div class="relative max-w-md">
-                    <svg class="w-4 h-4 text-gray-400 absolute left-3 top-1/2 -translate-y-1/2" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M21 21l-6-6m2-5a7 7 0 11-14 0 7 7 0 0114 0z"/>
-                    </svg>
-                    <input
-                        type="text"
-                        x-model="completedSearch"
-                        @input.debounce.300ms="resetCompletedList()"
-                        placeholder="搜索任务ID或文件名..."
-                        class="w-full pl-9 pr-4 py-2 text-sm border border-gray-200 rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-blue-500 outline-none transition-all"
-                    >
-                    <button x-show="completedSearch" @click="completedSearch = ''" class="absolute right-2 top-1/2 -translate-y-1/2 text-gray-400 hover:text-gray-600 p-1">
-                        <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12"/>
-                        </svg>
-                    </button>
-                </div>
-            </div>
-
-            <!-- Select All Bar -->
-            <div x-show="completedTasks.length > 0" class="mb-3 flex items-center justify-between">
-                <label class="flex items-center gap-2 cursor-pointer text-sm text-gray-500 hover:text-gray-700">
-                    <input type="checkbox" class="w-4 h-4 rounded border-gray-300 text-blue-600 focus:ring-blue-500"
-                        :checked="selectedTasks.length === completedTasks.length && completedTasks.length > 0"
-                        @change="toggleSelectAll('completed')">
-                    全选
-                </label>
-                <span class="text-xs text-gray-400" x-text="completedTasks.length + ' / ' + completedTotal + ' 个任务'"></span>
-            </div>
-
-            <!-- Empty State -->
-            <div x-show="completedTotal === 0 && !completedSearch" class="text-center py-20">
-                <div class="w-16 h-16 bg-gray-100 rounded-full flex items-center justify-center mx-auto mb-4">
-                    <svg class="w-8 h-8 text-gray-300" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5" d="M9 12l2 2 4-4m6 2a9 9 0 11-18 0 9 9 0 0118 0z"/>
-                    </svg>
-                </div>
-                <h3 class="text-gray-500 font-medium mb-1">暂无已完成任务</h3>
-                <p class="text-gray-400 text-sm">完成的下载会在这里显示</p>
-            </div>
-
-            <!-- Search No Results -->
-            <div x-show="completedTasks.length === 0 && completedSearch && !completedLoading" class="text-center py-16">
-                <div class="w-14 h-14 bg-gray-100 rounded-full flex items-center justify-center mx-auto mb-3">
-                    <svg class="w-7 h-7 text-gray-300" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5" d="M21 21l-6-6m2-5a7 7 0 11-14 0 7 7 0 0114 0z"/>
-                    </svg>
-                </div>
-                <h3 class="text-gray-500 font-medium mb-1">未找到匹配的任务</h3>
-                <p class="text-gray-400 text-sm">尝试其他关键词</p>
-            </div>
-
-            <!-- Completed Task Cards -->
-            <div class="space-y-3">
-                <template x-for="task in completedTasks" :key="task.task_id">
-                    <div class="checkbox-row card-hover bg-white rounded-xl p-4 border border-gray-100 fade-in shadow-sm">
-                        <div class="flex items-start gap-3">
-                            <!-- Checkbox -->
-                            <input type="checkbox" class="w-4 h-4 mt-1 rounded border-gray-300 text-blue-600 focus:ring-blue-500 shrink-0"
-                                :value="task.task_id"
-                                :checked="selectedTasks.includes(task.task_id)"
-                                @change="toggleSelect(task.task_id)">
-
-                            <!-- File Info -->
-                            <div class="flex-1 min-w-0">
-                                <div class="flex items-center gap-2 mb-1 flex-wrap">
-                                    <span class="inline-flex items-center px-2 py-0.5 rounded text-xs font-medium bg-green-100 text-green-700">
-                                        已完成
-                                    </span>
-                                    <span class="text-xs text-gray-400 font-medium" x-text="task.chat_title || task.chat"></span>
-                                    <span class="text-xs text-gray-300">•</span>
-                                    <span class="text-xs text-gray-400 font-mono" x-text="'task: ' + (task.task_id_display || task.task_id)"></span>
-                                </div>
-                                <h4 class="text-sm font-medium text-gray-900 line-clamp-2" :title="task.filename" x-text="task.filename"></h4>
-                                <div class="flex items-center gap-3 mt-1.5 text-xs text-gray-500">
-                                    <span x-text="task.total_size"></span>
-                                    <template x-if="task.completed_time">
-                                        <span>
-                                            <span class="text-gray-300">|</span>
-                                            <span class="text-gray-400" x-text="'完成于 ' + task.completed_time"></span>
-                                        </span>
-                                    </template>
-                                </div>
-                                <div class="mt-1.5 text-xs text-gray-400 truncate" :title="task.save_path">
-                                    <svg class="w-3 h-3 inline mr-1" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M3 7v10a2 2 0 002 2h14a2 2 0 002-2V9a2 2 0 00-2-2h-6l-2-2H5a2 2 0 00-2 2z"/>
-                                    </svg>
-                                    <span x-text="task.save_path"></span>
-                                </div>
-                            </div>
-
-                            <!-- Action Buttons -->
-                            <div class="flex items-center gap-1.5 shrink-0">
-                                <button
-                                    @click="deleteTask(task.task_id)"
-                                    class="btn-action p-1.5 rounded-lg text-red-500 hover:bg-red-50 border border-red-200"
-                                    title="删除"
-                                >
-                                    <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6m1-10V4a1 1 0 00-1-1h-4a1 1 0 00-1 1v3M4 7h16"/>
-                                    </svg>
-                                </button>
-                            </div>
-                        </div>
-
-                        <!-- Progress Bar (100% green) -->
-                        <div class="mt-3 ml-7">
-                            <div class="flex items-center justify-between text-xs text-gray-500 mb-1">
-                                <span>进度</span>
-                                <span class="font-mono font-medium text-green-600" x-text="task.download_progress + '%'"></span>
-                            </div>
-                            <div class="w-full h-2 bg-gray-100 rounded-full overflow-hidden">
-                                <div class="h-full rounded-full bg-green-500 progress-bar" style="width: 100%"></div>
-                            </div>
-                        </div>
-                    </div>
-                </template>
-
-                <!-- Loading indicator -->
-                <div x-show="completedLoading" class="text-center py-4">
-                    <svg class="animate-spin w-6 h-6 text-blue-500 mx-auto" fill="none" viewBox="0 0 24 24">
-                        <circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4"></circle>
-                        <path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4z"></path>
-                    </svg>
-                    <p class="text-sm text-gray-400 mt-2">加载中...</p>
-                </div>
-
-                <!-- Load more indicator -->
-                <div x-show="!completedHasMore && completedTasks.length > 0" class="text-center py-4">
-                    <p class="text-xs text-gray-400">已加载全部 <span x-text="completedTotal"></span> 条</p>
-                </div>
-            </div>
-        </div>
-
-        <!-- Failed Downloads Tab -->
-        <div x-show="activeTab === 'failed'" x-transition:enter="fade-in">
-            <!-- Select All Bar -->
-            <div x-show="failedTasks.length > 0" class="mb-3 flex items-center justify-between">
-                <label class="flex items-center gap-2 cursor-pointer text-sm text-gray-500 hover:text-gray-700">
-                    <input type="checkbox" class="w-4 h-4 rounded border-gray-300 text-blue-600 focus:ring-blue-500"
-                        :checked="selectedTasks.length === failedTasks.length && failedTasks.length > 0"
-                        @change="toggleSelectAll('failed')">
-                    全选
-                </label>
-                <span class="text-xs text-gray-400" x-text="failedTasks.length + ' 个任务'"></span>
-            </div>
-
-            <!-- Empty State -->
-            <div x-show="failedTasks.length === 0" class="text-center py-20">
-                <div class="w-16 h-16 bg-gray-100 rounded-full flex items-center justify-center mx-auto mb-4">
-                    <svg class="w-8 h-8 text-gray-300" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5" d="M12 9v2m0 4h.01m-6.938 4h13.856c1.54 0 2.502-1.667 1.732-2.5L13.732 4.5c-.77-.833-2.694-.833-3.464 0L3.34 16.5c-.77.833.192 2.5 1.732 2.5z"/>
-                    </svg>
-                </div>
-                <h3 class="text-gray-500 font-medium mb-1">暂无失败任务</h3>
-                <p class="text-gray-400 text-sm">失败的下载会在这里显示</p>
-            </div>
-
-            <!-- Failed Task Cards -->
-            <div class="space-y-3">
-                <template x-for="task in failedTasks" :key="task.task_id">
-                    <div class="checkbox-row card-hover bg-white rounded-xl p-4 border border-red-100 fade-in shadow-sm">
-                        <div class="flex items-start gap-3">
-                            <!-- Checkbox -->
-                            <input type="checkbox" class="w-4 h-4 mt-1 rounded border-gray-300 text-blue-600 focus:ring-blue-500 shrink-0"
-                                :value="task.task_id"
-                                :checked="selectedTasks.includes(task.task_id)"
-                                @change="toggleSelect(task.task_id)">
-
-                            <!-- File Info -->
-                            <div class="flex-1 min-w-0">
-                                <div class="flex items-center gap-2 mb-1 flex-wrap">
-                                    <span class="inline-flex items-center px-2 py-0.5 rounded text-xs font-medium bg-red-100 text-red-700">
-                                        失败
-                                    </span>
-                                    <span class="text-xs text-gray-400 font-medium" x-text="task.chat_title || task.chat"></span>
-                                    <span class="text-xs text-gray-300">•</span>
-                                    <span class="text-xs text-gray-400 font-mono" x-text="'task: ' + (task.task_id_display || task.task_id)"></span>
-                                </div>
-                                <h4 class="text-sm font-medium text-gray-900 line-clamp-2" :title="task.filename" x-text="task.filename"></h4>
-                                <div class="flex items-center gap-3 mt-1.5 text-xs text-gray-500">
-                                    <span x-text="task.total_size"></span>
-                                    <template x-if="task.failed_time">
-                                        <span>
-                                            <span class="text-gray-300">|</span>
-                                            <span class="text-gray-400" x-text="'失败于 ' + task.failed_time"></span>
-                                        </span>
-                                    </template>
-                                </div>
-                                <!-- Error Message -->
-                                <div class="mt-2 flex items-start gap-1.5 p-2 bg-red-50 rounded-lg border border-red-100">
-                                    <svg class="w-3.5 h-3.5 text-red-500 mt-0.5 shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 8v4m0 4h.01M21 12a9 9 0 11-18 0 9 9 0 0118 0z"/>
-                                    </svg>
-                                    <span class="text-xs text-red-600" x-text="task.error_message"></span>
-                                </div>
-                                <!-- Source Link -->
-                                <template x-if="task.source_link">
-                                    <div class="mt-2 flex items-center gap-1.5">
-                                        <svg class="w-3.5 h-3.5 text-gray-400 shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M10 6H6a2 2 0 00-2 2v10a2 2 0 002 2h10a2 2 0 002-2v-4M14 4h6m0 0v6m0-6L10 14"/>
-                                        </svg>
-                                        <a :href="task.source_link" target="_blank" class="text-xs text-blue-500 hover:text-blue-700 hover:underline truncate" x-text="task.source_link"></a>
-                                    </div>
-                                </template>
-                            </div>
-
-                            <!-- Action Buttons -->
-                            <div class="flex items-center gap-1.5 shrink-0">
-                                <button
-                                    @click="retryTask(task.task_id)"
-                                    class="btn-action flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-sm font-medium text-blue-600 hover:bg-blue-50 border border-blue-200"
-                                    title="重试"
-                                >
-                                    <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15"/>
-                                    </svg>
-                                    重试
-                                </button>
-                                <button
-                                    @click="deleteTask(task.task_id)"
-                                    class="btn-action p-1.5 rounded-lg text-red-500 hover:bg-red-50 border border-red-200"
-                                    title="删除"
-                                >
-                                    <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6m1-10V4a1 1 0 00-1-1h-4a1 1 0 00-1 1v3M4 7h16"/>
-                                    </svg>
-                                </button>
-                            </div>
-                        </div>
-                    </div>
-                </template>
-            </div>
-        </div>
-    </main>
-
-    <!-- Delete Confirmation Modal -->
-    <div x-show="deleteModal.show" x-transition:enter="fade-in" x-transition:leave="transition ease-in duration-200" x-transition:leave-start="opacity-100" x-transition:leave-end="opacity-0"
-         class="fixed inset-0 z-50 flex items-center justify-center" style="display:none;">
-        <div class="absolute inset-0 bg-black/40" @click="deleteModal.show = false"></div>
-        <div class="relative bg-white rounded-2xl shadow-xl max-w-md w-full mx-4 p-6 fade-in">
-            <!-- Header -->
-            <div class="flex items-center gap-3 mb-4">
-                <div class="w-10 h-10 rounded-full flex items-center justify-center shrink-0"
-                     :class="deleteModal.fileExists ? 'bg-amber-100' : 'bg-gray-100'">
-                    <template x-if="deleteModal.fileExists">
-                        <svg class="w-5 h-5 text-amber-600" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 9v2m0 4h.01m-6.938 4h13.856c1.54 0 2.502-1.667 1.732-3L13.732 4c-.77-1.333-2.694-1.333-3.464 0L3.34 16c-.77 1.333.192 3 1.732 3z"/>
-                        </svg>
-                    </template>
-                    <template x-if="!deleteModal.fileExists">
-                        <svg class="w-5 h-5 text-gray-400" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9.172 16.172a4 4 0 015.656 0M9 10h.01M15 10h.01M21 12a9 9 0 11-18 0 9 9 0 0118 0z"/>
-                        </svg>
-                    </template>
-                </div>
-                <h3 class="text-base font-semibold text-gray-900">确认删除任务</h3>
-            </div>
-
-            <!-- Single task info -->
-            <template x-if="!deleteModal.isBatch">
-                <div class="space-y-3">
-                    <p class="text-sm text-gray-600">确定要删除此任务吗？删除后无法恢复。</p>
-                    <template x-if="deleteModal.loading">
-                        <div class="flex items-center gap-2 text-sm text-gray-400">
-                            <svg class="animate-spin w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                                <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15"/>
-                            </svg>
-                            正在检查文件...
-                        </div>
-                    </template>
-                    <template x-if="!deleteModal.loading">
-                        <div>
-                            <template x-if="deleteModal.fileExists">
-                                <div class="bg-amber-50 border border-amber-200 rounded-lg p-3 space-y-2">
-                                    <div class="flex items-start gap-2">
-                                        <svg class="w-4 h-4 text-amber-500 mt-0.5 shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M3 7v10a2 2 0 002 2h14a2 2 0 002-2V9a2 2 0 00-2-2h-6l-2-2H5a2 2 0 00-2 2z"/>
-                                        </svg>
-                                        <div class="min-w-0">
-                                            <p class="text-xs font-medium text-amber-800 break-all" x-text="deleteModal.filename"></p>
-                                            <p class="text-xs text-amber-600 mt-0.5 break-all" x-text="deleteModal.filePath"></p>
-                                        </div>
-                                    </div>
-                                    <label class="flex items-center gap-2 cursor-pointer pt-1">
-                                        <input type="checkbox" x-model="deleteModal.deleteFile" class="w-4 h-4 rounded border-amber-300 text-red-600 focus:ring-red-500">
-                                        <span class="text-sm text-amber-800">同时删除本地文件</span>
-                                    </label>
-                                </div>
-                            </template>
-                            <template x-if="!deleteModal.fileExists">
-                                <div class="bg-gray-50 border border-gray-200 rounded-lg p-3 flex items-center gap-2">
-                                    <svg class="w-4 h-4 text-gray-400 shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9.172 16.172a4 4 0 015.656 0M9 10h.01M15 10h.01M21 12a9 9 0 11-18 0 9 9 0 0118 0z"/>
-                                    </svg>
-                                    <span class="text-sm text-gray-500" x-text="deleteModal.checkFailed ? '文件状态检查失败（网络波动），可重试打开' : '本地文件已不存在'"></span>
-                                </div>
-                            </template>
-                        </div>
-                    </template>
-                </div>
-            </template>
-
-            <!-- Batch info -->
-            <template x-if="deleteModal.isBatch">
-                <div class="space-y-3">
-                    <p class="text-sm text-gray-600">
-                        确定要删除选中的 <span class="font-semibold" x-text="deleteModal.batchCount"></span> 个任务吗？删除后无法恢复。
-                    </p>
-                    <label class="flex items-center gap-2 cursor-pointer bg-amber-50 border border-amber-200 rounded-lg p-3">
-                        <input type="checkbox" x-model="deleteModal.deleteFile" class="w-4 h-4 rounded border-amber-300 text-red-600 focus:ring-red-500">
-                        <span class="text-sm text-amber-800">同时删除本地文件</span>
-                    </label>
-                </div>
-            </template>
-
-            <!-- Actions -->
-            <div class="flex items-center justify-end gap-3 mt-6">
-                <button @click="deleteModal.show = false"
-                    class="px-4 py-2 rounded-lg text-sm font-medium text-gray-600 hover:bg-gray-100 border border-gray-200">
-                    取消
-                </button>
-                <button @click="executeDelete()"
-                    :disabled="deleteModal.loading"
-                    class="px-4 py-2 rounded-lg text-sm font-medium text-white bg-red-500 hover:bg-red-600 disabled:opacity-50 disabled:cursor-not-allowed">
-                    确认删除
-                </button>
-            </div>
-        </div>
+    <div class="toolbar">
+      <label class="check-row"><input type="checkbox" class="check" id="selAllActive">全选</label>
+      <span class="grow"></span>
+      <span class="count" id="activeCount"></span>
+      <button class="btn ghost-warn btn-sm" id="globalPause">
+        <svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor"><path d="M6 4h4v16H6zM14 4h4v16h-4z"/></svg>
+        <span id="globalPauseText">全部暂停</span>
+      </button>
     </div>
 
-    <!-- Toast Notification -->
-    <div x-show="toast.show" x-transition:enter="toast-enter" x-transition:leave="transition ease-in duration-200" x-transition:leave-start="opacity-100" x-transition:leave-end="opacity-0"
-         class="fixed bottom-4 right-4 z-50 px-4 py-2.5 rounded-lg shadow-lg text-sm font-medium"
-         :class="{
-             'bg-green-500 text-white': toast.type === 'success',
-             'bg-red-500 text-white': toast.type === 'error',
-             'bg-blue-500 text-white': toast.type === 'info'
-         }"
-    >
-        <span x-text="toast.message"></span>
+    <div class="list" id="listActive"></div>
+    <div class="empty" id="emptyActive" hidden>
+      <svg class="e-ico" width="34" height="34" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v12"/><path d="M6 11l6 6 6-6"/><path d="M4 19h16"/></svg>
+      <h3>暂无下载任务</h3><p>任务开始后会在这里显示</p>
     </div>
+  </section>
 
-    <script>
-    function app() {
-        return {
-            activeTab: 'active',
-            version: '',
-            downloadSpeed: '0.00 B/s',
-            isDownloading: true,
-            floodWait: { active: false, remaining: 0, reason: '' },
-            throttle: { active: false, elapsed: 0 },
-            maxWorkers: 5,
-            savingWorkers: false,
-            activeTasks: [],
-            completedTasks: [],
-            completedTotal: 0,
-            completedOffset: 0,
-            completedLimit: 100,
-            completedHasMore: true,
-            completedLoading: false,
-            failedTasks: [],
-            pendingTasks: [],
-            pendingOffset: 0,
-            pendingLimit: 100,
-            pendingHasMore: true,
-            pendingLoading: false,
-            pendingTotal: 0,
-            allTasks: [],
-            selectedTasks: [],
-            completedSearch: '',
-            completedSearchTimer: null,
-            completedLastTotal: 0,
-            scrollListener: null,
-            toast: { show: false, message: '', type: 'success' },
-            pollTimer: null,
-            deleteModal: {
-                show: false,
-                loading: false,
-                isBatch: false,
-                taskIds: [],
-                fileExists: false,
-                checkFailed: false,
-                filename: '',
-                filePath: '',
-                deleteFile: false,
-                batchCount: 0,
-                batchFilesExist: 0,
-                batchFilesNotFound: 0,
-            },
+  <!-- ===== 待下载 ===== -->
+  <section data-panel="pending" hidden>
+    <div class="toolbar">
+      <label class="check-row"><input type="checkbox" class="check" id="selAllPending">全选</label>
+      <span class="grow"></span>
+      <span class="count" id="pendingCountLabel"></span>
+    </div>
+    <div class="list" id="listPending"></div>
+    <div class="spin-line" id="pendingLoading" hidden><span class="spinner"></span>加载中…</div>
+    <div class="empty" id="emptyPending" hidden>
+      <svg class="e-ico" width="34" height="34" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 3"/></svg>
+      <h3>没有待下载任务</h3><p>转发链接或消息给 bot 即可入队</p>
+    </div>
+    <div class="list-foot" id="pendingFoot" hidden></div>
+  </section>
 
-            get filteredCompletedTasks() {
-                return this.completedTasks;
-            },
+  <!-- ===== 已完成 ===== -->
+  <section data-panel="completed" hidden>
+    <div class="toolbar">
+      <div class="search">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="M21 21l-4.3-4.3"/></svg>
+        <input id="completedSearch" placeholder="搜索文件名 / 频道 / task..." autocomplete="off">
+      </div>
+      <span class="grow"></span>
+      <span class="count" id="completedCountLabel"></span>
+    </div>
+    <div class="list" id="listCompleted"></div>
+    <div class="spin-line" id="completedLoading" hidden><span class="spinner"></span>加载中…</div>
+    <div class="empty" id="emptyCompleted" hidden>
+      <svg class="e-ico" width="34" height="34" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M20 6L9 17l-5-5"/></svg>
+      <h3>暂无已完成任务</h3><p>完成的下载会在这里显示</p>
+    </div>
+    <div class="list-foot" id="completedFoot" hidden></div>
+  </section>
 
-            get completedCountDisplay() {
-                return this.completedTotal;
-            },
+  <!-- ===== 失败 ===== -->
+  <section data-panel="failed" hidden>
+    <div class="toolbar">
+      <label class="check-row"><input type="checkbox" class="check" id="selAllFailed">全选</label>
+      <span class="grow"></span>
+      <span class="count" id="failedCountLabel"></span>
+    </div>
+    <div class="list" id="listFailed"></div>
+    <div class="empty" id="emptyFailed" hidden>
+      <svg class="e-ico" width="34" height="34" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M12 9v4m0 4h.01M10.3 4l-8 14a1.8 1.8 0 001.6 2.7h16.2a1.8 1.8 0 001.6-2.7l-8-14a1.8 1.8 0 00-3.4 0z"/></svg>
+      <h3>暂无失败任务</h3><p>失败的下载会在这里显示</p>
+    </div>
+  </section>
+</main>
 
-            async init() {
-                await this.fetchVersion();
-                await this.fetchDownloadState();
-                await this.fetchActive();
-                await this.fetchPending(true);
-                await this.fetchCompleted(true);
-                await this.fetchMaxWorkers();
-                this.pollTimer = setInterval(() => {
-                    this.fetchDownloadStatus();
-                    this.fetchFloodWait();
-                    this.fetchActive();
-                }, 1000);
-                // FloodWait countdown: server poll (1s) is the single source
-                // of truth — it already refreshes every second, so a local
-                // ticker decrementing the same field makes the countdown
-                // jump 2s per second (double-writer bug). Local ticker removed.
-                // Pending list refreshes every 5 seconds
-                // 9-23 fix: 增量轮询（不带 reset）——reset 会清空已加载的
-                // 分页内容导致列表不停闪烁、永远只显示第一页
-                this.pendingPollTimer = setInterval(() => {
-                    this.pollPendingRefresh();
-                    this.fetchFailed();
-                }, 5000);
-                // Completed: poll count only, fetch increment if new completions
-                this.completedPollTimer = setInterval(() => {
-                    this.pollCompletedCount();
-                }, 10000);
-                // Scroll listener for infinite loading
-                this.scrollListener = () => this.onScroll();
-                window.addEventListener('scroll', this.scrollListener);
-            },
+<!-- ================= Batch bar ================= -->
+<div class="batchbar" id="batchBar">
+  <span>已选 <span class="n" id="batchN">0</span> 项</span>
+  <button class="btn btn-sm primary" id="batchRetry">
+    <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 11-2.6-6.3"/><path d="M21 3v6h-6"/></svg>
+    重试选中
+  </button>
+  <button class="btn btn-sm" id="batchDelete">删除选中</button>
+  <button class="btn btn-sm" id="batchClear" style="border-color:transparent">取消</button>
+</div>
 
-            onScroll() {
-                const scrollTop = document.documentElement.scrollTop;
-                const scrollHeight = document.documentElement.scrollHeight;
-                const clientHeight = document.documentElement.clientHeight;
-                if (this.activeTab === 'completed') {
-                    if (this.completedLoading || !this.completedHasMore) return;
-                    if (scrollTop + clientHeight >= scrollHeight - 300) {
-                        this.loadMoreCompleted();
-                    }
-                } else if (this.activeTab === 'pending') {
-                    // 9-23: 待下载页无限加载（对齐已完成页）
-                    if (this.pendingLoading || !this.pendingHasMore) return;
-                    if (scrollTop + clientHeight >= scrollHeight - 300) {
-                        this.loadMorePending();
-                    }
-                }
-            },
+<!-- ================= Bottom nav (mobile) ================= -->
+<nav class="bottomnav" role="tablist">
+  <div class="bn-in">
+    <button class="bn-item active" data-tab="active">
+      <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v12"/><path d="M6 11l6 6 6-6"/><path d="M4 19h16"/></svg>
+      下载中 <span class="bnum" id="bnActive"></span>
+    </button>
+    <button class="bn-item warn" data-tab="pending">
+      <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 3"/></svg>
+      待下载
+    </button>
+    <button class="bn-item" data-tab="completed">
+      <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M20 6L9 17l-5-5"/></svg>
+      已完成
+    </button>
+    <button class="bn-item err" data-tab="failed">
+      <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 8v4m0 4h.01"/></svg>
+      失败 <span class="bnum" id="bnFailed"></span>
+    </button>
+  </div>
+</nav>
 
-            async pollCompletedCount() {
-                if (this.completedSearch) return; // Don't poll during search
-                try {
-                    const res = await fetch('/get_completed_count');
-                    const data = await res.json();
-                    const newTotal = data.total;
-                    if (newTotal > this.completedLastTotal) {
-                        const diff = newTotal - this.completedLastTotal;
-                        this.completedLastTotal = newTotal;
-                        this.completedTotal = newTotal;
-                        // Fetch only the new items (prepend)
-                        const res2 = await fetch(`/get_download_list?already_down=true&offset=0&limit=${diff}`);
-                        const data2 = await res2.json();
-                        const newTasks = (data2.tasks || data2).filter(t => t.download_progress_raw >= 100);
-                        // Prepend new tasks, avoid duplicates
-                        const existingIds = new Set(this.completedTasks.map(t => t.task_id));
-                        const fresh = newTasks.filter(t => !existingIds.has(t.task_id));
-                        if (fresh.length > 0) {
-                            this.completedTasks = [...fresh, ...this.completedTasks];
-                        }
-                    }
-                } catch(e) {}
-            },
+<!-- ================= Modal ================= -->
+<div class="overlay" id="overlay">
+  <div class="modal" role="dialog" aria-modal="true">
+    <h3 id="modalTitle">删除任务</h3>
+    <div class="m-sub" id="modalSub">删除后任务记录无法恢复</div>
+    <div id="modalBody"></div>
+    <div class="m-actions">
+      <button class="btn" id="modalCancel">取消</button>
+      <button class="btn danger" id="modalConfirm">确认删除</button>
+    </div>
+  </div>
+</div>
 
-            async loadMoreCompleted() {
-                if (this.completedLoading || !this.completedHasMore) return;
-                this.completedLoading = true;
-                try {
-                    const searchParam = this.completedSearch ? `&search=${encodeURIComponent(this.completedSearch)}` : '';
-                    const res = await fetch(`/get_download_list?already_down=true&offset=${this.completedOffset}&limit=${this.completedLimit}${searchParam}`);
-                    const data = await res.json();
-                    const tasks = data.tasks || data;
-                    const newTasks = tasks.filter(t => t.download_progress_raw >= 100);
-                    // Deduplicate against existing tasks
-                    const existingIds = new Set(this.completedTasks.map(t => t.task_id));
-                    const fresh = newTasks.filter(t => !existingIds.has(t.task_id));
-                    this.completedTasks = [...this.completedTasks, ...fresh];
-                    this.completedOffset += tasks.length;
-                    this.completedTotal = data.total || this.completedTasks.length;
-                    this.completedLastTotal = this.completedTotal;
-                    if (tasks.length < this.completedLimit) {
-                        this.completedHasMore = false;
-                    }
-                } catch(e) {}
-                this.completedLoading = false;
-            },
+<!-- ================= Toast ================= -->
+<div class="toast" id="toast">
+  <svg class="t-ico" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path id="toastIconPath" d="M20 6L9 17l-5-5"/></svg>
+  <span id="toastMsg"></span>
+</div>
 
-            onCompletedSearchInput() {
-                clearTimeout(this.completedSearchTimer);
-                this.completedSearchTimer = setTimeout(() => {
-                    this.resetCompletedList();
-                }, 300);
-            },
+<script>
+'use strict';
+/* ================= 小工具 ================= */
+const $ = s => document.querySelector(s);
+const $$ = s => document.querySelectorAll(s);
+const esc = s => String(s == null ? '' : s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const ICO = {
+  pause:'<svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor"><path d="M6 4h4v16H6zM14 4h4v16h-4z"/></svg>',
+  play:'<svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor"><path d="M8 5v14l11-7z"/></svg>',
+  trash:'<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6h18M8 6V4a1 1 0 011-1h6a1 1 0 011 1v2m3 0v14a2 2 0 01-2 2H7a2 2 0 01-2-2V6"/></svg>',
+  retry:'<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 11-2.6-6.3"/><path d="M21 3v6h-6"/></svg>',
+  close:'<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M18 6L6 18M6 6l12 12"/></svg>',
+  warn:'<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M12 9v4m0 4h.01M10.3 4l-8 14a1.8 1.8 0 001.6 2.7h16.2a1.8 1.8 0 001.6-2.7l-8-14a1.8 1.8 0 00-3.4 0z"/></svg>',
+  folder:'<svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7v10a2 2 0 002 2h14a2 2 0 002-2V9a2 2 0 00-2-2h-6l-2-2H5a2 2 0 00-2 2z"/></svg>',
+};
+async function api(url, opts){ const r = await fetch(url, opts); return r; }
+async function apiJson(url, opts){ const r = await api(url, opts); return r.json(); }
+function post(url, body){
+  return body === undefined
+    ? api(url, { method:'POST' })
+    : api(url, { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify(body) });
+}
 
-            resetCompletedList() {
-                this.completedTasks = [];
-                this.completedOffset = 0;
-                this.completedHasMore = true;
-                this.completedLoading = false;
-                this.loadMoreCompleted();
-            },
+/* ================= 全局状态 ================= */
+const state = {
+  tab: 'active',
+  version: '', downloadSpeed: '0.00 B/s',
+  isDownloading: true, maxWorkers: null, savingWorkers: false,
+  floodWait: { active:false, remaining:0, reason:'' },
+  throttle: { active:false, elapsed:0 },
+  activeTasks: [], pendingTasks: [], completedTasks: [], failedTasks: [],
+  pendingTotal: 0, completedTotal: 0, completedLastTotal: 0,
+  pendingOffset: 0, pendingLimit: 100, pendingHasMore: true, pendingLoading: false,
+  completedOffset: 0, completedLimit: 100, completedHasMore: true, completedLoading: false,
+  completedSearch: '', completedSearchTimer: null,
+  selected: new Set(),
+  deleteModal: { show:false, loading:false, isBatch:false, taskIds:[], fileExists:false, checkFailed:false, filename:'', filePath:'', deleteFile:false },
+};
 
-            async fetchVersion() {
-                try {
-                    const res = await fetch('/get_app_version');
-                    this.version = await res.text();
-                } catch(e) {
-                    this.version = '?';
-                }
-            },
+/* ================= Toast ================= */
+let toastTimer = null;
+function toast(msg, type='success'){
+  const t = $('#toast');
+  t.classList.remove('err','ok');
+  if (type === 'error'){ t.classList.add('err'); $('#toastIconPath').setAttribute('d','M12 8v4m0 4h.01M10.3 4l-8 14a1.8 1.8 0 001.6 2.7h16.2a1.8 1.8 0 001.6-2.7l-8-14a1.8 1.8 0 00-3.4 0z'); }
+  else if (type === 'success'){ t.classList.add('ok'); $('#toastIconPath').setAttribute('d','M20 6L9 17l-5-5'); }
+  else { $('#toastIconPath').setAttribute('d','M12 8v4m0 4h.01M12 3a9 9 0 100 18 9 9 0 000-18z'); }
+  $('#toastMsg').textContent = msg;
+  t.classList.add('show');
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => t.classList.remove('show'), 2500);
+}
 
-            async fetchDownloadStatus() {
-                try {
-                    const res = await fetch('/get_download_status');
-                    const data = await res.json();
-                    this.downloadSpeed = data.download_speed;
-                } catch(e) {}
-            },
+/* ================= Tab 切换 ================= */
+function switchTab(tab){
+  state.tab = tab;
+  state.selected.clear(); updateBatchBar();
+  $$('.tab').forEach(b => b.classList.toggle('active', b.dataset.tab === tab));
+  $$('.bn-item').forEach(b => b.classList.toggle('active', b.dataset.tab === tab));
+  $$('section[data-panel]').forEach(s => s.hidden = s.dataset.panel !== tab);
+  if (tab === 'completed' && state.completedTasks.length === 0) resetCompletedList();
+  if (tab === 'pending' && state.pendingTasks.length === 0) fetchPending(true);
+  window.scrollTo({ top: 0 });
+}
+$$('[data-tab]').forEach(b => b.addEventListener('click', () => switchTab(b.dataset.tab)));
 
-            async fetchFloodWait() {
-                try {
-                    const res = await fetch('/get_flood_wait');
-                    const data = await res.json();
-                    // Only update remaining from server if it's higher (server is authoritative)
-                    // or if state changed from inactive to active
-                    if (data.active) {
-                        if (!this.floodWait.active || data.remaining > this.floodWait.remaining) {
-                            this.floodWait.remaining = data.remaining;
-                        }
-                    }
-                    this.floodWait.active = data.active;
-                    this.floodWait.reason = data.reason || '';
-                    if (!data.active) {
-                        this.floodWait.remaining = 0;
-                    }
-                    // Sync throttle state
-                    if (data.throttle) {
-                        if (data.throttle.active) {
-                            if (!this.throttle.active || data.throttle.elapsed > this.throttle.elapsed) {
-                                this.throttle.elapsed = data.throttle.elapsed;
-                            }
-                        }
-                        this.throttle.active = data.throttle.active;
-                        if (!data.throttle.active) {
-                            this.throttle.elapsed = 0;
-                        }
-                    }
-                } catch(e) {}
-            },
+/* ================= 选择 & 批量 ================= */
+function currentTabTasks(){
+  switch (state.tab){
+    case 'active': return state.activeTasks;
+    case 'pending': return state.pendingTasks;
+    case 'completed': return state.completedTasks;
+    case 'failed': return state.failedTasks;
+  }
+  return [];
+}
+function updateBatchBar(){
+  const n = state.selected.size;
+  $('#batchBar').classList.toggle('show', n > 0);
+  $('#batchN').textContent = n;
+  $$('.row').forEach(r => {
+    const on = state.selected.has(r.dataset.id);
+    r.classList.toggle('selected', on);
+    const c = r.querySelector('.check'); if (c) c.checked = on;
+  });
+  // 全选勾状态
+  const tasks = currentTabTasks();
+  const allSel = tasks.length > 0 && tasks.every(t => state.selected.has(t.task_id));
+  const map = { active:'selAllActive', pending:'selAllPending', completed:null, failed:'selAllFailed' };
+  const selEl = map[state.tab] && $( '#' + map[state.tab] );
+  if (selEl) selEl.checked = allSel;
+}
+function toggleSelect(id){
+  if (state.selected.has(id)) state.selected.delete(id); else state.selected.add(id);
+  updateBatchBar();
+}
+document.addEventListener('change', e => {
+  if (!e.target.classList.contains('check')) return;
+  const row = e.target.closest('.row');
+  if (row){
+    if (e.target.checked) state.selected.add(row.dataset.id); else state.selected.delete(row.dataset.id);
+    updateBatchBar();
+  }
+});
+[['selAllActive','active'],['selAllPending','pending'],['selAllFailed','failed']].forEach(([id])=>{
+  const el = document.getElementById(id);
+  if (!el) return;
+  el.addEventListener('change', () => {
+    const panel = el.closest('section');
+    panel.querySelectorAll('.row').forEach(r => {
+      if (el.checked) state.selected.add(r.dataset.id); else state.selected.delete(r.dataset.id);
+    });
+    updateBatchBar();
+  });
+});
+$('#batchClear').addEventListener('click', () => { state.selected.clear(); updateBatchBar(); });
+$('#batchDelete').addEventListener('click', batchDelete);
+$('#batchRetry').addEventListener('click', batchRetry);
 
-            async fetchMaxWorkers() {
-                try {
-                    const res = await fetch('/get_max_workers');
-                    const data = await res.json();
-                    if (data.max_workers) {
-                        this.maxWorkers = data.max_workers;
-                    }
-                } catch(e) {}
-            },
-
-            async saveMaxWorkers() {
-                this.savingWorkers = true;
-                try {
-                    await fetch(`/set_max_workers?n=${this.maxWorkers}`, { method: 'POST' });
-                    this.showToast('并发任务数已设置为 ' + this.maxWorkers, 'success');
-                } catch(e) {
-                    this.showToast('设置失败', 'error');
-                } finally {
-                    this.savingWorkers = false;
-                }
-            },
-
-            async fetchDownloadState() {
-                try {
-                    const res = await fetch('/get_download_state');
-                    const state = await res.text();
-                    this.isDownloading = (state === 'downloading');
-                } catch(e) {}
-            },
-
-            async fetchActive() {
-                try {
-                    const res = await fetch('/get_download_list?already_down=false');
-                    const data = await res.json();
-                    const newTasks = data.filter(t => t.download_progress_raw < 100);
-                    // Smart merge: update existing tasks in-place instead of replacing
-                    // the entire array. Alpine's Proxy reactivity only re-renders DOM
-                    // elements whose bound values actually changed (speed, ETA, progress),
-                    // not static elements (filename, chat_title, buttons, etc.)
-                    const newMap = {};
-                    newTasks.forEach(t => { newMap[t.task_id] = t; });
-                    for (let i = this.activeTasks.length - 1; i >= 0; i--) {
-                        const t = this.activeTasks[i];
-                        if (newMap[t.task_id]) {
-                            Object.assign(t, newMap[t.task_id]);
-                            delete newMap[t.task_id];
-                        } else {
-                            this.activeTasks.splice(i, 1);
-                        }
-                    }
-                    Object.values(newMap).forEach(t => this.activeTasks.push(t));
-                } catch(e) {}
-            },
-
-            async fetchCompleted(reset = false) {
-                if (reset) {
-                    this.completedTasks = [];
-                    this.completedOffset = 0;
-                    this.completedHasMore = true;
-                    this.completedLoading = false;
-                }
-                await this.loadMoreCompleted();
-                await this.fetchFailed();
-            },
-
-            async fetchFailed() {
-                try {
-                    const failedRes = await fetch('/get_failed_downloads');
-                    const failedData = await failedRes.json();
-                    this.failedTasks = failedData;
-                } catch(e) {}
-            },
-
-            async fetchPending(reset = false) {
-                if (reset) {
-                    this.pendingTasks = [];
-                    this.pendingOffset = 0;
-                    this.pendingHasMore = true;
-                }
-                if (this.pendingLoading || !this.pendingHasMore) return;
-                this.pendingLoading = true;
-                try {
-                    const res = await fetch(`/get_pending_list?offset=${this.pendingOffset}&limit=${this.pendingLimit}`);
-                    const data = await res.json();
-                    const tasks = data.tasks || data || [];
-                    const existingIds = new Set(this.pendingTasks.map(t => t.task_id));
-                    const fresh = tasks.filter(t => !existingIds.has(t.task_id));
-                    this.pendingTasks = [...this.pendingTasks, ...fresh];
-                    this.pendingOffset += tasks.length;
-                    this.pendingTotal = data.total ?? this.pendingTasks.length;
-                    if (tasks.length < this.pendingLimit) {
-                        this.pendingHasMore = false;
-                    }
-                } catch(e) {}
-                this.pendingLoading = false;
-            },
-
-            loadMorePending() {
-                if (this.activeTab !== 'pending') return;
-                this.fetchPending();  // 追加下一页，不 reset
-            },
-
-            // 9-23: 轮询专用——只刷新已加载条目的状态（等待时间等），
-            // 不清空列表、不动 offset；新任务入库时通过 offset 差值检测
-            async pollPendingRefresh() {
-                if (this.pendingLoading) return;
-                try {
-                    // 已加载 N 条，重拉同区间 + 检查是否有新任务插队
-                    const res = await fetch(`/get_pending_list?offset=0&limit=${Math.max(this.pendingOffset, this.pendingLimit)}`);
-                    const data = await res.json();
-                    const tasks = data.tasks || data || [];
-                    const total = data.total ?? this.pendingTotal;
-                    // 前端持久字段（task_id → task）保序合并
-                    const byId = {};
-                    tasks.forEach(t => { byId[t.task_id] = t; });
-                    // 更新已有 + 移除消失的（被消费/被删），保序
-                    this.pendingTasks = this.pendingTasks
-                        .filter(t => byId[t.task_id])
-                        .map(t => byId[t.task_id]);
-                    // 头部插入新任务（队列 FIFO，新任务在尾部？——按 created_ts 排序，
-                    // 已加载区间内的新条目直接补进映射）
-                    const loadedIds = new Set(this.pendingTasks.map(t => t.task_id));
-                    const freshInView = tasks.filter(t => !loadedIds.has(t.task_id));
-                    if (freshInView.length) {
-                        // 新任务出现在已加载区间内（页尾追加，保持 created_ts 顺序）
-                        this.pendingTasks = [...this.pendingTasks, ...freshInView];
-                        this.pendingOffset += freshInView.length;
-                    }
-                    this.pendingTotal = total;
-                } catch(e) {}
-            },
-
-            async removePending(taskId) {
-                try {
-                    const res = await fetch('/remove_pending?task_id=' + encodeURIComponent(taskId), { method: 'POST' });
-                    const data = await res.json();
-                    if (data.code === '1') {
-                        this.showToast('已移除待下载任务', 'success');
-                        this.fetchPending(true).catch(() => {});
-                    } else {
-                        this.showToast(data.message || '移除失败', 'error');
-                    }
-                } catch(e) {
-                    this.showToast('网络错误: ' + (e && e.message ? e.message : '未知错误'), 'error');
-                }
-            },
-
-            async toggleGlobalPause() {
-                try {
-                    const wasDownloading = this.isDownloading;
-                    const state = wasDownloading ? 'pause' : 'continue';
-                    const res = await fetch('/set_download_state?state=' + state, { method: 'POST' });
-                    const newState = await res.text();
-                    this.isDownloading = (newState === 'pause');
-                    this.showToast(
-                        wasDownloading ? '已全部暂停' : '已全部继续',
-                        'info'
-                    );
-                } catch(e) {
-                    this.showToast('操作失败', 'error');
-                }
-            },
-
-            toggleSelect(taskId) {
-                const idx = this.selectedTasks.indexOf(taskId);
-                if (idx === -1) {
-                    this.selectedTasks.push(taskId);
-                } else {
-                    this.selectedTasks.splice(idx, 1);
-                }
-            },
-
-            toggleSelectAll(tab) {
-                let tasks;
-                if (tab === 'active') tasks = this.activeTasks;
-                else if (tab === 'pending') tasks = this.pendingTasks;
-                else if (tab === 'completed') tasks = this.completedTasks;
-                else tasks = this.failedTasks;
-
-                const allIds = tasks.map(t => t.task_id);
-                if (this.selectedTasks.length === allIds.length) {
-                    this.selectedTasks = [];
-                } else {
-                    this.selectedTasks = [...allIds];
-                }
-            },
-
-            async batchDelete() {
-                if (this.selectedTasks.length === 0) return;
-                // If on completed tab, show confirmation modal with file check
-                if (this.activeTab === 'completed') {
-                    this.confirmBatchDelete();
-                    return;
-                }
-                // Other tabs: direct delete without file option
-                try {
-                    const res = await fetch('/batch_delete', {
-                        method: 'POST',
-                        headers: { 'Content-Type': 'application/json' },
-                        body: JSON.stringify({ task_ids: this.selectedTasks })
-                    });
-                    const data = await res.json();
-                    if (data.code === '1') {
-                        this.showToast('已删除 ' + data.deleted + ' 个任务', 'success');
-                        this.selectedTasks = [];
-                        this.fetchActive().catch(() => {});
-                        this.fetchCompleted().catch(() => {});
-                    } else {
-                        this.showToast(data.message || '删除失败', 'error');
-                    }
-                } catch(e) {
-                    this.showToast('网络错误: ' + (e && e.message ? e.message : '未知错误'), 'error');
-                }
-            },
-
-            async batchRetry() {
-                if (this.selectedTasks.length === 0) return;
-                try {
-                    const res = await fetch('/batch_retry', {
-                        method: 'POST',
-                        headers: { 'Content-Type': 'application/json' },
-                        body: JSON.stringify({ task_ids: this.selectedTasks })
-                    });
-                    const data = await res.json();
-                    if (data.code === '1') {
-                        this.showToast(data.message || '已加入重试队列', 'success');
-                        this.selectedTasks = [];
-                        // 刷新页面数据，静默失败不弹错误（重试已成功）
-                        this.fetchActive().catch(() => {});
-                        this.fetchCompleted().catch(() => {});
-                        this.fetchPending(true).catch(() => {});
-                    } else {
-                        this.showToast(data.message || '批量重试失败', 'error');
-                    }
-                } catch(e) {
-                    this.showToast('网络错误: ' + (e && e.message ? e.message : '未知错误'), 'error');
-                }
-            },
-
-            async pauseTask(taskId) {
-                try {
-                    const res = await fetch('/pause_task?task_id=' + encodeURIComponent(taskId), { method: 'POST' });
-                    const data = await res.json();
-                    if (data.code === '1') {
-                        this.showToast('任务已暂停', 'info');
-                    } else {
-                        this.showToast(data.message || '暂停失败', 'error');
-                    }
-                } catch(e) {
-                    this.showToast('网络错误: ' + (e && e.message ? e.message : '未知错误'), 'error');
-                }
-            },
-
-            async resumeTask(taskId) {
-                try {
-                    const res = await fetch('/resume_task?task_id=' + encodeURIComponent(taskId), { method: 'POST' });
-                    const data = await res.json();
-                    if (data.code === '1') {
-                        this.showToast('任务已继续', 'success');
-                    } else {
-                        this.showToast(data.message || '继续失败', 'error');
-                    }
-                } catch(e) {
-                    this.showToast('网络错误: ' + (e && e.message ? e.message : '未知错误'), 'error');
-                }
-            },
-
-            async confirmDeleteTask(taskId) {
-                // Reset modal for single task
-                this.deleteModal = {
-                    show: true,
-                    loading: true,
-                    isBatch: false,
-                    taskIds: [taskId],
-                    fileExists: false,
-                    checkFailed: false,
-                    filename: '',
-                    filePath: '',
-                    deleteFile: false,
-                    batchCount: 0,
-                    batchFilesExist: 0,
-                    batchFilesNotFound: 0,
-                };
-                // Check file existence
-                try {
-                    const res = await fetch('/check_file_exists?task_id=' + encodeURIComponent(taskId), { method: 'POST' });
-                    const data = await res.json();
-                    if (data.code === '1') {
-                        this.deleteModal.fileExists = data.exists;
-                        this.deleteModal.filename = data.filename || '';
-                        this.deleteModal.filePath = data.path || '';
-                        this.deleteModal.deleteFile = data.exists;
-                    } else {
-                        this.deleteModal.deleteFile = false;
-                    }
-                } catch(e) {
-                    // check_file_exists failed (e.g. network error or 500) —
-                    // fall back to "file unknown" state so user can still confirm
-                    console.error('check_file_exists failed:', e);
-                    this.deleteModal.fileExists = false;
-                    this.deleteModal.checkFailed = true;
-                    this.deleteModal.deleteFile = false;
-                }
-                this.deleteModal.loading = false;
-            },
-
-            async confirmBatchDelete() {
-                const taskIds = [...this.selectedTasks];
-                this.deleteModal = {
-                    show: true,
-                    loading: false,
-                    isBatch: true,
-                    taskIds: taskIds,
-                    fileExists: false,
-                    filename: '',
-                    filePath: '',
-                    deleteFile: false,
-                    batchCount: taskIds.length,
-                    batchFilesExist: 0,
-                    batchFilesNotFound: 0,
-                };
-            },
-
-            async executeDelete() {
-                const dm = this.deleteModal;
-                if (dm.isBatch) {
-                    // Batch delete
-                    try {
-                        const body = { task_ids: dm.taskIds };
-                        if (dm.deleteFile) body.delete_file = true;
-                        const res = await fetch('/batch_delete', {
-                            method: 'POST',
-                            headers: { 'Content-Type': 'application/json' },
-                            body: JSON.stringify(body)
-                        });
-                        const data = await res.json();
-                        if (data.code === '1') {
-                            let msg = '已删除 ' + data.deleted + ' 个任务';
-                            if (dm.deleteFile) {
-                                msg += '（文件: 成功删除 ' + data.files_deleted + ' 个';
-                                if (data.files_not_found > 0) {
-                                    msg += ', 不存在 ' + data.files_not_found + ' 个';
-                                }
-                                msg += '）';
-                            }
-                            this.showToast(msg, 'success');
-                            this.selectedTasks = [];
-                            // Remove deleted tasks from all local arrays immediately
-                            const deleteIds = new Set(dm.taskIds);
-                            const deletedCount = dm.taskIds.length;
-                            this.completedTasks = this.completedTasks.filter(t => !deleteIds.has(t.task_id));
-                            this.activeTasks = this.activeTasks.filter(t => !deleteIds.has(t.task_id));
-                            this.pendingTasks = this.pendingTasks.filter(t => !deleteIds.has(t.task_id));
-                            this.failedTasks = this.failedTasks.filter(t => !deleteIds.has(t.task_id));
-                            // Reload equivalent number of new items (cap 100)
-                            const reloadLimit = Math.min(deletedCount, 100);
-                            if (this.completedHasMore && reloadLimit > 0) {
-                                const searchParam = this.completedSearch ? `&search=${encodeURIComponent(this.completedSearch)}` : '';
-                                fetch(`/get_download_list?already_down=true&offset=${this.completedTasks.length}&limit=${reloadLimit}${searchParam}`)
-                                    .then(r => r.json()).then(d => {
-                                        const tasks = d.tasks || d;
-                                        const existingIds = new Set(this.completedTasks.map(t => t.task_id));
-                                        const fresh = tasks.filter(t => t.download_progress_raw >= 100 && !existingIds.has(t.task_id));
-                                        this.completedTasks = [...this.completedTasks, ...fresh];
-                                        this.completedOffset = this.completedTasks.length;
-                                        this.completedTotal = d.total || this.completedTotal;
-                                        this.completedLastTotal = this.completedTotal;
-                                    }).catch(() => {});
-                            } else {
-                                this.completedOffset = this.completedTasks.length;
-                            }
-                            // Update total count from server
-                            fetch('/get_completed_count').then(r => r.json()).then(d => {
-                                this.completedTotal = d.total;
-                                this.completedLastTotal = this.completedTotal;
-                            }).catch(() => {});
-                        } else {
-                            this.showToast(data.message || '删除失败', 'error');
-                        }
-                    } catch(e) {
-                        this.showToast('网络错误: ' + (e && e.message ? e.message : '未知错误'), 'error');
-                    }
-                } else {
-                    // Single task delete
-                    try {
-                        let url = '/delete_task?task_id=' + encodeURIComponent(dm.taskIds[0]);
-                        if (dm.deleteFile) url += '&delete_file=true';
-                        const res = await fetch(url, { method: 'POST' });
-                        const data = await res.json();
-                        if (data.code === '1') {
-                            let msg = '任务已删除';
-                            if (dm.deleteFile && data.file_deleted) {
-                                msg = '任务和本地文件已删除';
-                            } else if (dm.deleteFile && data.file_error) {
-                                msg = '任务已删除（文件: ' + data.file_error + '）';
-                            }
-                            this.showToast(msg, 'success');
-                            // Remove from local arrays and reload 1 item
-                            const tid = dm.taskIds[0];
-                            this.completedTasks = this.completedTasks.filter(t => t.task_id !== tid);
-                            this.activeTasks = this.activeTasks.filter(t => t.task_id !== tid);
-                            this.pendingTasks = this.pendingTasks.filter(t => t.task_id !== tid);
-                            this.failedTasks = this.failedTasks.filter(t => t.task_id !== tid);
-                            if (this.completedHasMore) {
-                                const searchParam = this.completedSearch ? `&search=${encodeURIComponent(this.completedSearch)}` : '';
-                                fetch(`/get_download_list?already_down=true&offset=${this.completedTasks.length}&limit=1${searchParam}`)
-                                    .then(r => r.json()).then(d => {
-                                        const tasks = d.tasks || d;
-                                        const existingIds = new Set(this.completedTasks.map(t => t.task_id));
-                                        const fresh = tasks.filter(t => t.download_progress_raw >= 100 && !existingIds.has(t.task_id));
-                                        this.completedTasks = [...this.completedTasks, ...fresh];
-                                        this.completedOffset = this.completedTasks.length;
-                                        this.completedTotal = d.total || this.completedTotal;
-                                        this.completedLastTotal = this.completedTotal;
-                                    }).catch(() => {});
-                            } else {
-                                this.completedOffset = this.completedTasks.length;
-                            }
-                            fetch('/get_completed_count').then(r => r.json()).then(d => {
-                                this.completedTotal = d.total;
-                                this.completedLastTotal = this.completedTotal;
-                            }).catch(() => {});
-                        } else {
-                            this.showToast(data.message || '删除失败', 'error');
-                        }
-                    } catch(e) {
-                        this.showToast('网络错误: ' + (e && e.message ? e.message : '未知错误'), 'error');
-                    }
-                }
-                dm.show = false;
-            },
-
-            async deleteTask(taskId) {
-                // If on completed tab, show confirmation modal
-                if (this.activeTab === 'completed') {
-                    this.confirmDeleteTask(taskId);
-                    return;
-                }
-                // Other tabs: direct delete
-                try {
-                    const res = await fetch('/delete_task?task_id=' + encodeURIComponent(taskId), { method: 'POST' });
-                    const data = await res.json();
-                    if (data.code === '1') {
-                        this.showToast('任务已删除', 'success');
-                        // Remove from local arrays immediately
-                        this.completedTasks = this.completedTasks.filter(t => t.task_id !== taskId);
-                        this.activeTasks = this.activeTasks.filter(t => t.task_id !== taskId);
-                        this.pendingTasks = this.pendingTasks.filter(t => t.task_id !== taskId);
-                        this.failedTasks = this.failedTasks.filter(t => t.task_id !== taskId);
-                        // Reload 1 new item to fill the gap
-                        if (this.completedHasMore) {
-                            const searchParam = this.completedSearch ? `&search=${encodeURIComponent(this.completedSearch)}` : '';
-                            fetch(`/get_download_list?already_down=true&offset=${this.completedTasks.length}&limit=1${searchParam}`)
-                                .then(r => r.json()).then(d => {
-                                    const tasks = d.tasks || d;
-                                    const existingIds = new Set(this.completedTasks.map(t => t.task_id));
-                                    const fresh = tasks.filter(t => t.download_progress_raw >= 100 && !existingIds.has(t.task_id));
-                                    this.completedTasks = [...this.completedTasks, ...fresh];
-                                    this.completedOffset = this.completedTasks.length;
-                                    this.completedTotal = d.total || this.completedTotal;
-                                    this.completedLastTotal = this.completedTotal;
-                                }).catch(() => {});
-                        } else {
-                            this.completedOffset = this.completedTasks.length;
-                        }
-                        fetch('/get_completed_count').then(r => r.json()).then(d => {
-                            this.completedTotal = d.total;
-                            this.completedLastTotal = this.completedTotal;
-                        }).catch(() => {});
-                    } else {
-                        this.showToast(data.message || '删除失败', 'error');
-                    }
-                } catch(e) {
-                    this.showToast('网络错误: ' + (e && e.message ? e.message : '未知错误'), 'error');
-                }
-            },
-
-            async retryTask(taskId) {
-                try {
-                    const res = await fetch('/retry_task?task_id=' + encodeURIComponent(taskId), { method: 'POST' });
-                    const data = await res.json();
-                    if (data.code === '1') {
-                        this.showToast('已加入重试队列', 'success');
-                        // 刷新页面数据，静默失败不弹错误（重试已成功）
-                        this.fetchActive().catch(() => {});
-                        this.fetchCompleted().catch(() => {});
-                        this.fetchPending(true).catch(() => {});
-                    } else {
-                        this.showToast(data.message || '重试失败', 'error');
-                    }
-                } catch(e) {
-                    this.showToast('网络错误: ' + (e && e.message ? e.message : '未知错误'), 'error');
-                }
-            },
-
-            showToast(message, type = 'success') {
-                this.toast = { show: true, message, type };
-                setTimeout(() => {
-                    this.toast.show = false;
-                }, 2500);
-            },
-
-            floodWaitFormat(seconds) {
-                const m = Math.floor(seconds / 60);
-                const s = seconds % 60;
-                return m > 0 ? `${m}m ${s.toString().padStart(2, '0')}s` : `${s}s`;
-            },
-
-            throttleFormat(seconds) {
-                const h = Math.floor(seconds / 3600);
-                const m = Math.floor((seconds % 3600) / 60);
-                const s = seconds % 60;
-                if (h > 0) {
-                    return `${h}h ${m.toString().padStart(2, '0')}m ${s.toString().padStart(2, '0')}s`;
-                }
-                return m > 0 ? `${m}m ${s.toString().padStart(2, '0')}s` : `${s}s`;
-            }
-        }
+/* ================= 数据拉取 ================= */
+async function fetchVersion(){
+  try { state.version = (await (await api('/get_app_version')).text()).trim(); } catch(e){ state.version = ''; }
+  if (state.version){ const v = $('#versionChip'); v.textContent = 'v' + state.version; v.hidden = false; }
+}
+async function fetchDownloadStatus(){
+  try {
+    const d = await apiJson('/get_download_status');
+    if (d && d.download_speed){ state.downloadSpeed = d.download_speed; $('#totalSpeed').textContent = d.download_speed; }
+  } catch(e){}
+}
+function fmtFlood(s){
+  const m = Math.floor(s/60), ss = s%60;
+  return m > 0 ? `${m}m ${String(ss).padStart(2,'0')}s` : `${ss}s`;
+}
+function fmtThrottle(s){
+  const h = Math.floor(s/3600), m = Math.floor(s%3600/60), ss = s%60;
+  return h > 0 ? `${h}h${String(m).padStart(2,'0')}m${String(ss).padStart(2,'0')}s` : `${m}m${String(ss).padStart(2,'0')}s`;
+}
+async function fetchFloodWait(){
+  try {
+    const d = await apiJson('/get_flood_wait');
+    // flood wait（服务端为唯一时钟源，本地不做递减，防双写者跳秒）
+    if (d.active){
+      if (!state.floodWait.active || d.remaining > state.floodWait.remaining) state.floodWait.remaining = d.remaining;
     }
-    </script>
+    state.floodWait.active = !!d.active;
+    state.floodWait.reason = d.reason || '';
+    if (!d.active) state.floodWait.remaining = 0;
+    if (d.throttle){
+      if (d.throttle.active){
+        if (!state.throttle.active || d.throttle.elapsed > state.throttle.elapsed) state.throttle.elapsed = d.throttle.elapsed;
+      }
+      state.throttle.active = !!d.throttle.active;
+      if (!d.throttle.active) state.throttle.elapsed = 0;
+    }
+    renderBanners();
+  } catch(e){}
+}
+function renderBanners(){
+  const th = $('#throttleAlert');
+  th.hidden = !state.throttle.active;
+  if (state.throttle.active) $('#throttleTime').textContent = fmtThrottle(state.throttle.elapsed);
+  const fl = $('#floodAlert');
+  const showFlood = state.floodWait.active && state.floodWait.remaining > 0;
+  fl.hidden = !showFlood;
+  if (showFlood){
+    $('#floodTime').textContent = fmtFlood(state.floodWait.remaining);
+    $('#floodReason').textContent = state.floodWait.reason || 'Telegram API 频率限制，正在等待恢复';
+  }
+}
+async function fetchMaxWorkers(){
+  try {
+    const d = await apiJson('/get_max_workers');
+    if (d && d.max_workers){ state.maxWorkers = d.max_workers; $('#workersSel').value = String(d.max_workers); }
+  } catch(e){}
+  updateActiveStat();
+}
+function updateActiveStat(){
+  const dl = state.activeTasks.filter(t => t.status === 'active' && t.phase !== 'fetching').length;
+  $('#activeStat').innerHTML = state.maxWorkers ? `${dl}<span style="color:var(--dim)">/${state.maxWorkers}</span>` : String(dl);
+}
+async function fetchDownloadState(){
+  try {
+    const s = (await (await api('/get_download_state')).text()).trim();
+    state.isDownloading = (s === 'downloading');
+    renderGlobalPause();
+  } catch(e){}
+}
+function renderGlobalPause(){
+  $('#globalPauseText').textContent = state.isDownloading ? '全部暂停' : '全部继续';
+  const b = $('#globalPause');
+  if (state.isDownloading){
+    b.innerHTML = '<svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor"><path d="M6 4h4v16H6zM14 4h4v16h-4z"/></svg><span id="globalPauseText">全部暂停</span>';
+  } else {
+    b.innerHTML = '<svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor"><path d="M8 5v14l11-7z"/></svg><span id="globalPauseText">全部继续</span>';
+  }
+}
 
-    <!-- Mobile Bottom Navigation -->
-    <nav class="fixed bottom-0 left-0 right-0 z-40 bg-white border-t border-gray-200 sm:hidden safe-bottom">
-        <div class="flex items-center justify-around h-14">
-            <!-- 下载中 -->
-            <button @click="activeTab = 'active'; selectedTasks = []"
-                    class="flex flex-col items-center justify-center gap-0.5 px-3 py-1 min-w-[64px] transition-colors"
-                    :class="activeTab === 'active' ? 'text-blue-600' : 'text-gray-400'">
-                <span class="relative">
-                    <svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-4l-4 4m0 0l-4-4m4 4V4"/>
-                    </svg>
-                    <span x-show="activeTasks.length > 0"
-                          class="absolute -top-1 -right-3 text-[10px] font-bold bg-blue-500 text-white rounded-full min-w-[16px] h-4 flex items-center justify-center px-1"
-                          x-text="activeTasks.length"></span>
-                </span>
-                <span class="text-[10px] font-medium">下载中</span>
-            </button>
-
-            <!-- 待下载 -->
-            <button @click="activeTab = 'pending'; selectedTasks = []"
-                    class="flex flex-col items-center justify-center gap-0.5 px-3 py-1 min-w-[64px] transition-colors"
-                    :class="activeTab === 'pending' ? 'text-amber-600' : 'text-gray-400'">
-                <span class="relative">
-                    <svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 8v4l3 3m6-3a9 9 0 11-18 0 9 9 0 0118 0z"/>
-                    </svg>
-                    <span x-show="pendingTotal > 0"
-                          class="absolute -top-1 -right-3 pulse-badge text-[10px] font-bold bg-amber-500 text-white rounded-full min-w-[16px] h-4 flex items-center justify-center px-1"
-                          x-text="pendingTotal"></span>
-                </span>
-                <span class="text-[10px] font-medium">待下载</span>
-            </button>
-
-            <!-- 已完成 -->
-            <button @click="activeTab = 'completed'; selectedTasks = []"
-                    class="flex flex-col items-center justify-center gap-0.5 px-3 py-1 min-w-[64px] transition-colors"
-                    :class="activeTab === 'completed' ? 'text-green-600' : 'text-gray-400'">
-                <span class="relative">
-                    <svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 12l2 2 4-4m6 2a9 9 0 11-18 0 9 9 0 0118 0z"/>
-                    </svg>
-                    <span x-show="completedTotal > 0"
-                          class="absolute -top-1 -right-3 text-[10px] font-bold bg-green-500 text-white rounded-full min-w-[16px] h-4 flex items-center justify-center px-1"
-                          x-text="completedTotal"></span>
-                </span>
-                <span class="text-[10px] font-medium">已完成</span>
-            </button>
-
-            <!-- 失败 -->
-            <button @click="activeTab = 'failed'; selectedTasks = []"
-                    class="flex flex-col items-center justify-center gap-0.5 px-3 py-1 min-w-[64px] transition-colors"
-                    :class="activeTab === 'failed' ? 'text-red-600' : 'text-gray-400'">
-                <span class="relative">
-                    <svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 9v2m0 4h.01m-6.938 4h13.856c1.54 0 2.502-1.667 1.732-2.5L13.732 4.5c-.77-.833-2.694-.833-3.464 0L3.34 16.5c-.77.833.192 2.5 1.732 2.5z"/>
-                    </svg>
-                    <span x-show="failedTasks.length > 0"
-                          class="absolute -top-1 -right-3 text-[10px] font-bold bg-red-500 text-white rounded-full min-w-[16px] h-4 flex items-center justify-center px-1"
-                          x-text="failedTasks.length"></span>
-                </span>
-                <span class="text-[10px] font-medium">失败</span>
-            </button>
+/* ================= Actives（1s 轮询，增量更新 DOM） ================= */
+async function fetchActive(){
+  try {
+    const list = await apiJson('/get_download_list?already_down=false');
+    const rows = (Array.isArray(list) ? list : []).filter(t => t.download_progress_raw < 100);
+    state.activeTasks = rows;
+    renderActive();
+    updateActiveStat();
+  } catch(e){}
+}
+function statusInfo(t){
+  if (t.status === 'paused') return ['paused', '已暂停'];
+  if (t.status === 'waiting') return ['waiting', '等待中'];
+  if (t.phase === 'fetching') return ['fetch', '获取文件信息'];
+  return ['download', '下载中'];
+}
+function rowActions(t){
+  let h = '';
+  if (t.status === 'active' && t.phase !== 'fetching') h += `<button class="icon-btn" data-act="pause" title="暂停">${ICO.pause}</button>`;
+  if (t.status === 'paused') h += `<button class="icon-btn" data-act="resume" title="继续">${ICO.play}</button>`;
+  h += `<button class="icon-btn danger" data-act="delete" title="删除">${ICO.trash}</button>`;
+  return h;
+}
+function activeRowHtml(t){
+  const [cls, label] = statusInfo(t);
+  const isFetch = t.phase === 'fetching' && t.status !== 'paused';
+  const isPaused = t.status === 'paused';
+  const pct = t.download_progress_raw || 0;
+  const progress = (isFetch || t.status === 'waiting')
+    ? `<div class="progress"><div class="track"><div class="fill indet"></div></div><span class="pct">—</span></div>`
+    : `<div class="progress">
+         <div class="track"><div class="fill ${isPaused?'paused':''}" style="width:${Math.min(100, pct)}%"></div></div>
+         <span class="pct">${Number(t.download_progress_raw ?? 0).toFixed(1)}%</span>
+       </div>`;
+  const spdCls = isPaused ? 'paused' : (isFetch || t.status==='waiting' ? 'off' : 'active');
+  const spd = (isFetch || t.status==='waiting') ? '—' : (isPaused ? '已暂停' : (t.download_speed || '0.00 B/s'));
+  const sub = (isFetch || t.status==='waiting') ? (t.total_size && t.total_size !== '未知' ? t.total_size : '') : (t.eta ? '剩余 ' + t.eta : (t.total_size || ''));
+  return `
+    <div class="row" data-id="${esc(t.task_id)}" data-kind="active">
+      <input type="checkbox" class="check" aria-label="选择">
+      <div class="row-main">
+        <div class="row-title" title="${esc(t.filename)}">${esc(t.filename)}</div>
+        <div class="row-meta">
+          <span class="badge ${cls}"><span class="bdot"></span>${label}</span>
+          <span>${esc(t.chat_title || t.chat || '')}</span><span class="sep">·</span>
+          <span class="tid-wrap"><span class="num" style="font-size:11px">task ${esc(t.task_id_display || t.task_id)}</span><span class="sep">·</span></span>
+          <span>创建 ${esc(t.created_at || '')}</span>
         </div>
-    </nav>
+        ${progress}
+      </div>
+      <div class="row-nums">
+        <div class="spd ${spdCls}">${esc(spd)}</div>
+        <div class="eta">${esc(sub)}</div>
+      </div>
+      <div class="row-act">${rowActions(t)}</div>
+    </div>`;
+}
+function renderActive(){
+  const list = $('#listActive');
+  const tasks = state.activeTasks;
+  $('#emptyActive').hidden = tasks.length > 0;
+  if (tasks.length === 0){ list.innerHTML = ''; $('#selAllActive').checked = false; $('#activeCount').textContent = ''; return; }
+  // 结构签名变化才整体重建；否则原位更新数值字段，避免每秒重建 DOM 造成悬停闪烁
+  const sig = tasks.map(t => t.task_id).join('|');
+  if (list.dataset.sig !== sig){
+    list.dataset.sig = sig;
+    list.innerHTML = tasks.map(activeRowHtml).join('');
+    updateBatchBar();
+  } else {
+    tasks.forEach(t => {
+      const row = list.querySelector(`[data-id="${CSS.escape(t.task_id)}"]`);
+      if (!row) return;
+      const [cls, label] = statusInfo(t);
+      const badge = row.querySelector('.badge');
+      if (badge && (badge.className !== 'badge ' + cls)){
+        badge.className = 'badge ' + cls;
+        badge.innerHTML = '<span class="bdot"></span>' + label;
+        const act = row.querySelector('.row-act');
+        if (act) act.innerHTML = rowActions(t);
+      }
+      const isFetch = t.phase === 'fetching' && t.status !== 'paused';
+      const isPaused = t.status === 'paused';
+      const fill = row.querySelector('.fill');
+      if (fill && !isFetch && t.status !== 'waiting'){
+        fill.classList.toggle('paused', isPaused);
+        fill.style.width = Math.min(100, t.download_progress_raw || 0) + '%';
+      }
+      const pctEl = row.querySelector('.pct');
+      if (pctEl && !isFetch && t.status !== 'waiting') pctEl.textContent = Number(t.download_progress_raw ?? 0).toFixed(1) + '%';
+      const spdEl = row.querySelector('.spd');
+      if (spdEl){
+        spdEl.textContent = (isFetch || t.status==='waiting') ? '—' : (isPaused ? '已暂停' : (t.download_speed || '0.00 B/s'));
+        spdEl.className = 'spd ' + (isPaused ? 'paused' : (isFetch || t.status==='waiting' ? 'off' : 'active'));
+      }
+      const etaEl = row.querySelector('.eta');
+      if (etaEl){
+        const sub = (isFetch || t.status==='waiting') ? (t.total_size && t.total_size !== '未知' ? t.total_size : '') : (t.eta ? '剩余 ' + t.eta : (t.total_size || ''));
+        etaEl.textContent = sub;
+      }
+    });
+    updateBatchBar();
+  }
+  const dl = tasks.filter(t => t.status === 'active' && t.phase !== 'fetching').length;
+  const other = tasks.length - dl;
+  $('#activeCount').textContent = `${dl} 个下载${other ? ' · ' + other + ' 个队列' : ''}`;
+}
 
+/* ================= Pending ================= */
+async function fetchPending(reset=false){
+  if (reset){
+    state.pendingTasks = []; state.pendingOffset = 0; state.pendingHasMore = true; state.pendingLoading = false;
+    $('#listPending').dataset.sig = '';
+  }
+  if (state.pendingLoading || !state.pendingHasMore) return;
+  state.pendingLoading = true;
+  $('#pendingLoading').hidden = false;
+  try {
+    const d = await apiJson(`/get_pending_list?offset=${state.pendingOffset}&limit=${state.pendingLimit}`);
+    const tasks = d.tasks || d || [];
+    const existing = new Set(state.pendingTasks.map(t => t.task_id));
+    const fresh = tasks.filter(t => !existing.has(t.task_id));
+    state.pendingTasks = [...state.pendingTasks, ...fresh];
+    state.pendingOffset += tasks.length;
+    state.pendingTotal = (d.total ?? state.pendingTasks.length);
+    if (tasks.length < state.pendingLimit) state.pendingHasMore = false;
+    renderPending(); updateCounts();
+  } catch(e){}
+  state.pendingLoading = false;
+  $('#pendingLoading').hidden = true;
+}
+function pendingRowHtml(t){
+  return `
+    <div class="row" data-id="${esc(t.task_id)}" data-kind="pending">
+      <input type="checkbox" class="check" aria-label="选择">
+      <div class="row-main">
+        <div class="row-title" style="font-weight:500" title="${esc(t.filename)}">${esc(t.filename)}</div>
+        <div class="row-meta">
+          <span>${esc(t.chat_title || t.chat || '')}</span><span class="sep">·</span>
+          <span>${esc(t.queue_label || '等待中')} · ${esc(t.wait_time || '')}</span><span class="sep">·</span>
+          <span class="num" style="font-size:11px">${esc(t.total_size || '未知')}</span>
+        </div>
+      </div>
+      <div class="row-nums"></div>
+      <div class="row-act">
+        <button class="icon-btn danger" data-act="remove" title="移出队列">${ICO.close}</button>
+      </div>
+    </div>`;
+}
+function renderPending(){
+  const list = $('#listPending');
+  $('#emptyPending').hidden = state.pendingTasks.length > 0;
+  list.innerHTML = state.pendingTasks.map(pendingRowHtml).join('');
+  list.dataset.sig = state.pendingTasks.map(t => t.task_id).join('|');
+  const foot = $('#pendingFoot');
+  if (state.pendingTasks.length > 0){
+    foot.hidden = false;
+    foot.textContent = state.pendingHasMore
+      ? `已加载 ${state.pendingTasks.length} / ${state.pendingTotal} · 继续滚动加载更多`
+      : `已加载全部 ${state.pendingTotal} 条`;
+  } else foot.hidden = true;
+  updateBatchBar();
+}
+async function pollPendingRefresh(){
+  if (state.pendingLoading) return;
+  try {
+    const d = await apiJson(`/get_pending_list?offset=0&limit=${Math.max(state.pendingOffset, state.pendingLimit)}`);
+    const tasks = d.tasks || d || [];
+    const byId = {};
+    tasks.forEach(t => { byId[t.task_id] = t; });
+    const next = state.pendingTasks.filter(t => byId[t.task_id]).map(t => byId[t.task_id]);
+    const loaded = new Set(next.map(t => t.task_id));
+    const fresh = tasks.filter(t => !loaded.has(t.task_id));
+    if (fresh.length) state.pendingOffset += fresh.length;
+    state.pendingTasks = [...next, ...fresh];
+    state.pendingTotal = (d.total ?? state.pendingTotal);
+    renderPending(); updateCounts();
+  } catch(e){}
+}
+async function removePending(taskId){
+  try {
+    const d = await apiJson('/remove_pending?task_id=' + encodeURIComponent(taskId), { method:'POST' });
+    if (d.code === '1'){
+      toast('已移除待下载任务');
+      state.selected.delete(taskId); updateBatchBar();
+      fetchPending(true);
+    } else toast(d.message || '移除失败', 'error');
+  } catch(e){ toast('网络错误: ' + (e && e.message || '未知错误'), 'error'); }
+}
+
+/* ================= Completed ================= */
+function completedRowHtml(t){
+  return `
+    <div class="row" data-id="${esc(t.task_id)}" data-kind="completed">
+      <input type="checkbox" class="check" aria-label="选择">
+      <div class="row-main">
+        <div class="row-title" style="font-weight:500" title="${esc(t.filename)}">${esc(t.filename)}</div>
+        <div class="row-meta">
+          <span class="badge done"><span class="bdot"></span>已完成</span>
+          <span>${esc(t.chat_title || t.chat || '')}</span><span class="sep">·</span>
+          <span>${esc(t.completed_time || '')}</span><span class="sep">·</span>
+          <span class="num" style="font-size:11px">${esc(t.total_size || '')}</span>
+        </div>
+        ${t.save_path ? `<div class="srcline">${ICO.folder}<span title="${esc(t.save_path)}">${esc(t.save_path)}</span></div>` : ''}
+      </div>
+      <div class="row-nums"></div>
+      <div class="row-act">
+        <button class="icon-btn danger" data-act="delete" title="删除">${ICO.trash}</button>
+      </div>
+    </div>`;
+}
+function renderCompleted(){
+  const list = $('#listCompleted');
+  $('#emptyCompleted').hidden = state.completedTasks.length > 0;
+  list.innerHTML = state.completedTasks.map(completedRowHtml).join('');
+  list.dataset.sig = '';
+  const foot = $('#completedFoot');
+  if (state.completedTasks.length > 0){
+    foot.hidden = false;
+    foot.textContent = state.completedHasMore
+      ? `已加载 ${state.completedTasks.length} / ${state.completedTotal} · 继续滚动加载更多`
+      : `已加载全部 ${state.completedTotal} 条`;
+  } else foot.hidden = true;
+  updateBatchBar();
+}
+async function loadMoreCompleted(){
+  if (state.completedLoading || !state.completedHasMore) return;
+  state.completedLoading = true;
+  $('#completedLoading').hidden = false;
+  try {
+    const searchParam = state.completedSearch ? `&search=${encodeURIComponent(state.completedSearch)}` : '';
+    const d = await apiJson(`/get_download_list?already_down=true&offset=${state.completedOffset}&limit=${state.completedLimit}${searchParam}`);
+    const tasks = d.tasks || d || [];
+    const newTasks = tasks.filter(t => t.download_progress_raw >= 100);
+    const existing = new Set(state.completedTasks.map(t => t.task_id));
+    const fresh = newTasks.filter(t => !existing.has(t.task_id));
+    state.completedTasks = [...state.completedTasks, ...fresh];
+    state.completedOffset += tasks.length;
+    state.completedTotal = d.total || state.completedTasks.length;
+    state.completedLastTotal = state.completedTotal;
+    if (tasks.length < state.completedLimit) state.completedHasMore = false;
+    renderCompleted(); updateCounts();
+  } catch(e){}
+  state.completedLoading = false;
+  $('#completedLoading').hidden = true;
+}
+function resetCompletedList(){
+  state.completedTasks = []; state.completedOffset = 0; state.completedHasMore = true; state.completedLoading = false;
+  loadMoreCompleted();
+}
+async function pollCompletedCount(){
+  if (state.completedSearch) return;
+  try {
+    const d = await apiJson('/get_completed_count');
+    const newTotal = d.total;
+    if (newTotal > state.completedLastTotal){
+      const diff = newTotal - state.completedLastTotal;
+      state.completedLastTotal = newTotal;
+      state.completedTotal = newTotal;
+      const d2 = await apiJson(`/get_download_list?already_down=true&offset=0&limit=${diff}`);
+      const tasks = (d2.tasks || d2 || []).filter(t => t.download_progress_raw >= 100);
+      const existing = new Set(state.completedTasks.map(t => t.task_id));
+      const fresh = tasks.filter(t => !existing.has(t.task_id));
+      if (fresh.length){ state.completedTasks = [...fresh, ...state.completedTasks]; renderCompleted(); }
+      updateCounts();
+    }
+  } catch(e){}
+}
+$('#completedSearch').addEventListener('input', e => {
+  clearTimeout(state.completedSearchTimer);
+  state.completedSearchTimer = setTimeout(() => {
+    state.completedSearch = e.target.value.trim();
+    resetCompletedList();
+  }, 300);
+});
+async function refreshCompletedCount(){
+  try {
+    const d = await apiJson('/get_completed_count');
+    state.completedTotal = d.total; state.completedLastTotal = d.total;
+    updateCounts();
+  } catch(e){}
+}
+
+/* ================= Failed ================= */
+async function fetchFailed(){
+  try {
+    const d = await apiJson('/get_failed_downloads');
+    state.failedTasks = Array.isArray(d) ? d : [];
+    renderFailed(); updateCounts();
+  } catch(e){}
+}
+function failedRowHtml(t){
+  return `
+    <div class="row" data-id="${esc(t.task_id)}" data-kind="failed">
+      <input type="checkbox" class="check" aria-label="选择">
+      <div class="row-main">
+        <div class="row-title" style="font-weight:500" title="${esc(t.filename)}">${esc(t.filename)}</div>
+        <div class="row-meta">
+          <span class="badge err"><span class="bdot"></span>失败</span>
+          <span>${esc(t.chat_title || t.chat || '')}</span><span class="sep">·</span>
+          <span class="tid-wrap"><span class="num" style="font-size:11px">task ${esc(t.task_id_display || t.task_id)}</span><span class="sep">·</span></span>
+          <span>${esc(t.failed_time || '')}</span>
+        </div>
+        <div class="errline">${ICO.warn}<span>${esc(t.error_message || '')}</span></div>
+        ${t.source_link ? `<div class="srcline"><a href="${esc(t.source_link)}" target="_blank" rel="noopener">${esc(t.source_link)}</a></div>` : ''}
+      </div>
+      <div class="row-nums"></div>
+      <div class="row-act">
+        <button class="icon-btn" data-act="retry" title="重试">${ICO.retry}</button>
+        <button class="icon-btn danger" data-act="delete" title="删除">${ICO.trash}</button>
+      </div>
+    </div>`;
+}
+function renderFailed(){
+  const list = $('#listFailed');
+  $('#emptyFailed').hidden = state.failedTasks.length > 0;
+  list.innerHTML = state.failedTasks.map(failedRowHtml).join('');
+  list.dataset.sig = state.failedTasks.map(t => t.task_id).join('|');
+  updateBatchBar();
+}
+
+/* ================= 计数徽章 ================= */
+function updateCounts(){
+  const setCnt = (id, n) => { const el = document.getElementById(id); if (!el) return; el.textContent = n > 0 ? n : ''; el.hidden = !(n > 0); };
+  setCnt('cntActive', state.activeTasks.length);
+  setCnt('cntPending', state.pendingTotal);
+  setCnt('cntCompleted', state.completedTotal);
+  setCnt('cntFailed', state.failedTasks.length);
+  $('#bnActive').textContent = state.activeTasks.length > 0 ? state.activeTasks.length : '';
+  $('#bnFailed').textContent = state.failedTasks.length > 0 ? state.failedTasks.length : '';
+  $('#pendingCountLabel').textContent = state.pendingTotal > 0 ? `${state.pendingTotal} 个待下载 · 队列按消息顺序处理` : '';
+  $('#completedCountLabel').textContent = `${state.completedTotal} 条完成记录`;
+  $('#failedCountLabel').textContent = state.failedTasks.length > 0 ? `${state.failedTasks.length} 个失败任务` : '';
+}
+
+/* ================= 行内操作 ================= */
+document.addEventListener('click', async e => {
+  const btn = e.target.closest('[data-act]');
+  if (!btn) return;
+  const row = btn.closest('.row'); if (!row) return;
+  const id = row.dataset.id, kind = row.dataset.kind, act = btn.dataset.act;
+  if (act === 'pause'){
+    const d = await apiJson('/pause_task?task_id=' + encodeURIComponent(id), { method:'POST' });
+    if (d.code === '1'){ toast('任务已暂停', 'info'); fetchActive(); }
+    else toast(d.message || '暂停失败', 'error');
+  }
+  if (act === 'resume'){
+    const d = await apiJson('/resume_task?task_id=' + encodeURIComponent(id), { method:'POST' });
+    if (d.code === '1'){ toast('任务已继续'); fetchActive(); }
+    else toast(d.message || '继续失败', 'error');
+  }
+  if (act === 'retry'){
+    const d = await apiJson('/retry_task?task_id=' + encodeURIComponent(id), { method:'POST' });
+    if (d.code === '1'){ toast('已加入重试队列'); fetchActive().catch(()=>{}); fetchFailed(); fetchPending(true).catch(()=>{}); }
+    else toast(d.message || '重试失败', 'error');
+  }
+  if (act === 'remove'){ removePending(id); }
+  if (act === 'delete'){
+    if (kind === 'completed') openDeleteModal([id], false);
+    else {
+      const d = await apiJson('/delete_task?task_id=' + encodeURIComponent(id), { method:'POST' });
+      if (d.code === '1'){
+        toast('任务已删除');
+        state.selected.delete(id); updateBatchBar();
+        fetchActive(); fetchPending(true); fetchFailed(); refreshCompletedCount();
+      } else toast(d.message || '删除失败', 'error');
+    }
+  }
+});
+
+/* ================= 全局暂停 ================= */
+$('#globalPause').addEventListener('click', async () => {
+  try {
+    const wasDownloading = state.isDownloading;
+    const res = await api('/set_download_state?state=' + (wasDownloading ? 'pause' : 'continue'), { method:'POST' });
+    const s = (await res.text()).trim();
+    state.isDownloading = (s === 'pause');
+    renderGlobalPause();
+    toast(wasDownloading ? '已全部暂停' : '已全部继续', 'info');
+    fetchActive();
+  } catch(e){ toast('操作失败', 'error'); }
+});
+
+/* ================= 批量 ================= */
+async function batchDelete(){
+  const ids = [...state.selected];
+  if (!ids.length) return;
+  if (state.tab === 'completed'){ openDeleteModal(ids, true); return; }
+  try {
+    const d = await apiJson('/batch_delete', { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({ task_ids: ids }) });
+    if (d.code === '1'){
+      toast('已删除 ' + d.deleted + ' 个任务');
+      state.selected.clear(); updateBatchBar();
+      fetchActive().catch(()=>{}); fetchPending(true).catch(()=>{}); fetchFailed().catch(()=>{});
+      refreshCompletedCount();
+    } else toast(d.message || '删除失败', 'error');
+  } catch(e){ toast('网络错误: ' + (e && e.message || '未知错误'), 'error'); }
+}
+async function batchRetry(){
+  const ids = [...state.selected];
+  if (!ids.length) return;
+  try {
+    const d = await apiJson('/batch_retry', { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({ task_ids: ids }) });
+    if (d.code === '1'){
+      toast(d.message || '已加入重试队列');
+      state.selected.clear(); updateBatchBar();
+      fetchActive().catch(()=>{}); fetchFailed().catch(()=>{});
+      fetchPending(true).catch(()=>{}); refreshCompletedCount();
+    } else toast(d.message || '批量重试失败', 'error');
+  } catch(e){ toast('网络错误: ' + (e && e.message || '未知错误'), 'error'); }
+}
+
+/* ================= 删除 Modal ================= */
+async function openDeleteModal(ids, isBatch){
+  const dm = state.deleteModal;
+  dm.show = true; dm.isBatch = isBatch; dm.taskIds = ids; dm.deleteFile = false;
+  dm.fileExists = false; dm.checkFailed = false; dm.filename = ''; dm.filePath = ''; dm.loading = !isBatch;
+  $('#modalTitle').textContent = '删除任务';
+  $('#modalSub').textContent = isBatch ? `确定要删除选中的 ${ids.length} 个任务吗？删除后无法恢复` : '确定要删除此任务吗？删除后无法恢复';
+  $('#overlay').classList.add('open');
+  renderModalBody();
+  if (!isBatch){
+    try {
+      const d = await apiJson('/check_file_exists?task_id=' + encodeURIComponent(ids[0]), { method:'POST' });
+      if (d.code === '1'){
+        dm.fileExists = !!d.exists;
+        dm.filename = d.filename || '';
+        dm.filePath = d.path || '';
+        dm.deleteFile = !!d.exists;
+      }
+    } catch(e){ dm.checkFailed = true; }
+    dm.loading = false;
+    renderModalBody();
+  }
+}
+function renderModalBody(){
+  const dm = state.deleteModal;
+  let h = '';
+  if (dm.loading){
+    h = '<div class="spin-line"><span class="spinner"></span>正在检查文件…</div>';
+  } else if (dm.isBatch){
+    h = `<label class="check-row m-opt"><input type="checkbox" class="check" id="delLocal">同时删除本地文件</label>`;
+  } else {
+    if (dm.fileExists){
+      h = `<div class="m-file">${esc(dm.filename)}${dm.filePath ? `<div class="m-path">${esc(dm.filePath)}</div>` : ''}</div>
+           <div class="m-warn">${ICO.warn}<span>本地文件仍存在于下载目录</span></div>
+           <label class="check-row m-opt"><input type="checkbox" class="check" id="delLocal" ${dm.deleteFile ? 'checked' : ''}>同时删除本地文件</label>`;
+    } else {
+      h = `<div class="m-ok">${dm.checkFailed ? '文件状态检查失败（网络波动），可重试打开' : '本地文件已不存在'}</div>`;
+    }
+  }
+  $('#modalBody').innerHTML = h;
+  const cb = document.getElementById('delLocal');
+  if (cb) cb.addEventListener('change', () => { state.deleteModal.deleteFile = cb.checked; });
+}
+$('#modalCancel').addEventListener('click', () => $('#overlay').classList.remove('open'));
+$('#overlay').addEventListener('click', e => { if (e.target === $('#overlay')) $('#overlay').classList.remove('open'); });
+document.addEventListener('keydown', e => {
+  if (e.key === 'Escape'){ $('#overlay').classList.remove('open'); $('#settingsPop').classList.remove('open'); }
+});
+$('#modalConfirm').addEventListener('click', executeDelete);
+
+async function executeDelete(){
+  const dm = state.deleteModal;
+  if (dm.loading) return;
+  $('#overlay').classList.remove('open');
+  if (dm.isBatch){
+    try {
+      const body = { task_ids: dm.taskIds };
+      if (dm.deleteFile) body.delete_file = true;
+      const d = await apiJson('/batch_delete', { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify(body) });
+      if (d.code === '1'){
+        let msg = '已删除 ' + d.deleted + ' 个任务';
+        if (dm.deleteFile) msg += `（文件: 成功 ${d.files_deleted ?? 0}，不存在 ${d.files_not_found ?? 0}）`;
+        toast(msg);
+      } else toast(d.message || '删除失败', 'error');
+    } catch(e){ toast('网络错误: ' + (e && e.message || '未知错误'), 'error'); }
+  } else {
+    try {
+      let url = '/delete_task?task_id=' + encodeURIComponent(dm.taskIds[0]);
+      if (dm.deleteFile) url += '&delete_file=true';
+      const d = await apiJson(url, { method:'POST' });
+      if (d.code === '1'){
+        let msg = '任务已删除';
+        if (dm.deleteFile && d.file_deleted) msg = '任务和本地文件已删除';
+        else if (dm.deleteFile && d.file_error) msg = '任务已删除（文件: ' + d.file_error + '）';
+        toast(msg);
+      } else toast(d.message || '删除失败', 'error');
+    } catch(e){ toast('网络错误: ' + (e && e.message || '未知错误'), 'error'); }
+  }
+  const delIds = new Set(dm.taskIds);
+  dm.taskIds.forEach(id => state.selected.delete(id));
+  state.activeTasks = state.activeTasks.filter(t => !delIds.has(t.task_id));
+  state.pendingTasks = state.pendingTasks.filter(t => !delIds.has(t.task_id));
+  state.completedTasks = state.completedTasks.filter(t => !delIds.has(t.task_id));
+  state.failedTasks = state.failedTasks.filter(t => !delIds.has(t.task_id));
+  updateBatchBar();
+  if (state.tab === 'active'){ renderActive(); }
+  if (state.tab === 'pending'){ renderPending(); }
+  if (state.tab === 'completed'){
+    renderCompleted();
+    // 补 1 条空缺
+    if (state.completedHasMore && delIds.size > 0){
+      const searchParam = state.completedSearch ? `&search=${encodeURIComponent(state.completedSearch)}` : '';
+      apiJson(`/get_download_list?already_down=true&offset=${state.completedTasks.length}&limit=${Math.min(delIds.size, state.completedLimit)}${searchParam}`)
+        .then(d2 => {
+          const tasks = (d2.tasks || d2 || []).filter(t => t.download_progress_raw >= 100);
+          const existing = new Set(state.completedTasks.map(t => t.task_id));
+          const fresh = tasks.filter(t => !existing.has(t.task_id));
+          if (fresh.length){ state.completedTasks = [...state.completedTasks, ...fresh]; renderCompleted(); }
+          state.completedOffset = state.completedTasks.length;
+          state.completedTotal = d2.total || state.completedTotal;
+          state.completedLastTotal = state.completedTotal;
+          updateCounts();
+        }).catch(()=>{});
+    }
+  }
+  if (state.tab === 'failed'){ renderFailed(); }
+  fetchFailed().catch(()=>{});
+  refreshCompletedCount();
+}
+
+/* ================= 设置 popover ================= */
+$('#gearBtn').addEventListener('click', e => { e.stopPropagation(); $('#settingsPop').classList.toggle('open'); });
+document.addEventListener('click', e => {
+  if (!e.target.closest('#settingsPop') && !e.target.closest('#gearBtn')) $('#settingsPop').classList.remove('open');
+});
+$('#workersSel').addEventListener('change', async e => {
+  const n = parseInt(e.target.value, 10);
+  const sel = e.target;
+  sel.disabled = true;
+  try {
+    const d = await apiJson('/set_max_workers?n=' + n, { method:'POST' });
+    if (d.max_workers){ state.maxWorkers = d.max_workers; toast('并发任务数已设为 ' + d.max_workers); updateActiveStat(); }
+    else toast('设置失败', 'error');
+  } catch(err){ toast('设置失败', 'error'); }
+  sel.disabled = false;
+});
+
+/* ================= 主题 / 外观 ================= */
+const tw = {
+  theme: localStorage.getItem('tw-theme') || 'light',
+  density: localStorage.getItem('tw-density') || 'comfortable',
+  accent: localStorage.getItem('tw-accent') || 'teal',
+};
+function applyTw(){
+  document.documentElement.dataset.theme = tw.theme;
+  document.documentElement.dataset.density = tw.density;
+  document.documentElement.dataset.accent = tw.accent;
+  $$('.seg').forEach(g => {
+    const v = tw[g.dataset.tweak];
+    g.querySelectorAll('button').forEach(b => b.classList.toggle('on', b.dataset.val === v));
+  });
+  $('#themeIconPath').setAttribute('d', tw.theme === 'dark'
+    ? 'M21 12.8A9 9 0 1111.2 3 7 7 0 0021 12.8z'
+    : 'M12 3v1m0 16v1m9-9h-1M4 12H3m15.36 6.36l-.7-.7M6.34 6.34l-.7-.7m12.02 0l-.7.7M6.34 17.66l-.7.7M12 8a4 4 0 100 8 4 4 0 000-8z');
+  // 同步浏览器/PWA 顶栏颜色
+  let meta = document.querySelector('meta[name="theme-color"]');
+  document.querySelectorAll('meta[name="theme-color"]').forEach(m => m.remove());
+  meta = document.createElement('meta');
+  meta.name = 'theme-color';
+  meta.content = tw.theme === 'dark' ? '#0E1116' : '#F4F5F7';
+  document.head.appendChild(meta);
+}
+applyTw();
+$('#themeBtn').addEventListener('click', () => {
+  tw.theme = tw.theme === 'dark' ? 'light' : 'dark';
+  localStorage.setItem('tw-theme', tw.theme);
+  applyTw();
+});
+$$('.seg').forEach(g => {
+  g.addEventListener('click', e => {
+    const b = e.target.closest('button[data-val]'); if (!b) return;
+    tw[g.dataset.tweak] = b.dataset.val;
+    localStorage.setItem('tw-' + g.dataset.tweak, b.dataset.val);
+    applyTw();
+  });
+});
+
+/* ================= 无限滚动 ================= */
+window.addEventListener('scroll', () => {
+  const scrollTop = document.documentElement.scrollTop;
+  const scrollHeight = document.documentElement.scrollHeight;
+  const clientHeight = document.documentElement.clientHeight;
+  if (scrollTop + clientHeight < scrollHeight - 300) return;
+  if (state.tab === 'completed') loadMoreCompleted();
+  else if (state.tab === 'pending') fetchPending();
+});
+
+/* ================= 启动 ================= */
+async function init(){
+  await fetchVersion();
+  await fetchDownloadState();
+  await fetchActive();
+  await fetchPending(true);
+  await fetchFailed();
+  await fetchMaxWorkers();
+  await fetchDownloadStatus();
+  await fetchFloodWait();
+  // completed 首次进入 tab 时再拉（省首屏请求）
+  refreshCompletedCount();
+  setInterval(() => { fetchDownloadStatus(); fetchFloodWait(); fetchActive(); }, 1000);
+  setInterval(() => { pollPendingRefresh(); fetchFailed(); }, 5000);
+  setInterval(pollCompletedCount, 10000);
+}
+init();
+</script>
 </body>
 </html>
