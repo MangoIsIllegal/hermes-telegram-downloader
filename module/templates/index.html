@@ -563,11 +563,11 @@ html[data-theme="light"] .track{ background:#E8EBF0; }
     </button>
     <button class="bn-item warn" data-tab="pending">
       <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 3"/></svg>
-      待下载
+      待下载 <span class="bnum" id="bnPending"></span>
     </button>
     <button class="bn-item" data-tab="completed">
       <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M20 6L9 17l-5-5"/></svg>
-      已完成
+      已完成 <span class="bnum" id="bnCompleted"></span>
     </button>
     <button class="bn-item err" data-tab="failed">
       <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 8v4m0 4h.01"/></svg>
@@ -1120,6 +1120,8 @@ function updateCounts(){
   setCnt('cntCompleted', state.completedTotal);
   setCnt('cntFailed', state.failedTasks.length);
   $('#bnActive').textContent = state.activeTasks.length > 0 ? state.activeTasks.length : '';
+  $('#bnPending').textContent = state.pendingTotal > 0 ? state.pendingTotal : '';
+  $('#bnCompleted').textContent = state.completedTotal > 0 ? state.completedTotal : '';
   $('#bnFailed').textContent = state.failedTasks.length > 0 ? state.failedTasks.length : '';
   $('#pendingCountLabel').textContent = state.pendingTotal > 0 ? `${state.pendingTotal} 个待下载 · 队列按消息顺序处理` : '';
   $('#completedCountLabel').textContent = `${state.completedTotal} 条完成记录`;
