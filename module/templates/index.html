@@ -829,9 +829,10 @@ function activeRowHtml(t){
        </div>`;
   const spdCls = isPaused ? 'paused' : (isFetch || t.status==='waiting' ? 'off' : 'active');
   const spd = (isFetch || t.status==='waiting') ? '—' : (isPaused ? '已暂停' : (t.download_speed || '0.00 B/s'));
-  const sub = (isFetch || t.status==='waiting') ? (t.total_size && t.total_size !== '未知' ? t.total_size : '') : (t.eta ? '剩余 ' + t.eta : (t.total_size || ''));
+  const sizeTxt = (t.total_size && t.total_size !== '未知') ? t.total_size : '';
+  const sub = (t.status === 'active' && t.phase !== 'fetching' && t.eta) ? '剩余 ' + t.eta : '';
   return `
-    <div class="row" data-id="${esc(t.task_id)}" data-kind="active">
+    <div class="row" data-id="${esc(t.task_id)}" data-kind="active" data-st="${cls}">
       <input type="checkbox" class="check" aria-label="选择">
       <div class="row-main">
         <div class="row-title" title="${esc(t.filename)}">${esc(t.filename)}</div>
@@ -839,7 +840,7 @@ function activeRowHtml(t){
           <span class="badge ${cls}"><span class="bdot"></span>${label}</span>
           <span>${esc(t.chat_title || t.chat || '')}</span><span class="sep">·</span>
           <span class="tid-wrap"><span class="num" style="font-size:11px">task ${esc(t.task_id_display || t.task_id)}</span><span class="sep">·</span></span>
-          <span>创建 ${esc(t.created_at || '')}</span>
+          <span>创建 ${esc(t.created_at || '')}</span>${sizeTxt ? `<span class="sep">·</span><span class="num sz" style="font-size:11px">${esc(sizeTxt)}</span>` : ''}
         </div>
         ${progress}
       </div>
@@ -865,14 +866,11 @@ function renderActive(){
     tasks.forEach(t => {
       const row = list.querySelector(`[data-id="${CSS.escape(t.task_id)}"]`);
       if (!row) return;
-      const [cls, label] = statusInfo(t);
-      const badge = row.querySelector('.badge');
-      if (badge && (badge.className !== 'badge ' + cls)){
-        badge.className = 'badge ' + cls;
-        badge.innerHTML = '<span class="bdot"></span>' + label;
-        const act = row.querySelector('.row-act');
-        if (act) act.innerHTML = rowActions(t);
-      }
+      const [cls] = statusInfo(t);
+      // 状态类别变化（获取信息→下载、下载→暂停等）：整行重建，
+      // 保证进度条模式、文件大小等结构字段正确切换
+      if (row.dataset.st !== cls){ row.outerHTML = activeRowHtml(t); return; }
+      // 同状态：只更新数值字段
       const isFetch = t.phase === 'fetching' && t.status !== 'paused';
       const isPaused = t.status === 'paused';
       const fill = row.querySelector('.fill');
@@ -889,9 +887,10 @@ function renderActive(){
       }
       const etaEl = row.querySelector('.eta');
       if (etaEl){
-        const sub = (isFetch || t.status==='waiting') ? (t.total_size && t.total_size !== '未知' ? t.total_size : '') : (t.eta ? '剩余 ' + t.eta : (t.total_size || ''));
-        etaEl.textContent = sub;
+        etaEl.textContent = (t.status === 'active' && t.phase !== 'fetching' && t.eta) ? '剩余 ' + t.eta : '';
       }
+      const szEl = row.querySelector('.sz');
+      if (szEl && t.total_size && t.total_size !== '未知') szEl.textContent = t.total_size;
     });
     updateBatchBar();
   }
