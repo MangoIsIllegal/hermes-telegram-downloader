@@ -58,12 +58,12 @@
 
 ### 任务管理
 
-- **任务持久化** — 所有下载/转发任务写入 `log/bot_tasks.json`，容器重启不丢任务
-- **崩溃恢复** — 重启后所有未完成任务统一进入 pending 队列，逐个消费
-- **任务 ID** — `MMDD-序号` 格式（如 `0628-1`），每日序号重置，持久化计数器
-- **Pending 队列** — 任务先入 pending 状态，由消费循环逐个喂给 worker 池；queued 状态区分已入队等待 worker 的任务
+- **任务持久化** — 所有下载/转发任务经统一存储层 `module/storage/`（本地 JSON 或 PostgreSQL）持久化，容器重启不丢任务
+- **崩溃恢复** — 重启后单条未完成任务统一重置为 `pending` 逐个消费，批量/转发范围任务标记为 `interrupted`
+- **任务 ID** — `MMDD-序号` 格式（如 `0628-1`），每日序号重置，原子持久化计数器
+- **Pending 队列** — 任务先入 `pending` 状态，由 2 秒消费循环经 `claim_next_pending()`（PG 使用 `FOR UPDATE SKIP LOCKED`）逐个认领并喂给 worker 池
 - **下载进度持久化** — 每 50 条消息自动保存 `last_read_message_id`，中断不丢进度
-- **下载历史持久化** — 完成/失败记录写入 `log/download_history.json`
+- **下载历史持久化** — 完成/失败记录由统一存储层持久化（`log/download_history.json` 或 PostgreSQL `tgdown_tasks`）
 - **手动终止** — 停止任务时未完成文件记入失败列表（原因：手动终止）
 
 ### FLOOD_WAIT 处理
@@ -82,7 +82,7 @@
   - 📥 **进行中** — 活跃下载，实时进度/速度/ETA
   - ✅ **已完成** — 无限滚动，服务端搜索
   - ❌ **失败** — 失败原因 + 源消息链接，支持重试
-  - ⏳ **待执行** — pending/queued 队列，等待时间显示，区分等待中/排队中状态
+  - ⏳ **待执行** — pending 队列，等待时间显示，支持暂停状态展示与恢复继续
 - **操作** — 暂停/恢复、删除（单个/批量）、重试（单个/批量）
 - **实时数据** — 总速度 = 所有活跃任务速度之和，3 秒无回调判为过期归零
 - **粘性导航栏** — 滚动时标签页固定在顶部
@@ -129,20 +129,15 @@
 │               ▼                                      │
 │  ┌────────────────────────────┐                      │
 │  │  Pending Consumer Loop     │                      │
-│  │  (every 5s, fill workers)  │                      │
+│  │  (every 2s, fill workers)  │                      │
 │  └────────────┬───────────────┘                      │
 │               │                                      │
 │               ▼                                      │
-│  ┌────────────────────────────┐                      │
-│  │  task_store.py             │                      │
-│  │  log/bot_tasks.json        │                      │
-│  │  log/task_counter.json     │                      │
-│  └────────────────────────────┘                      │
-│                                                       │
-│  ┌────────────────────────────┐                      │
-│  │  download_stat.py          │                      │
-│  │  log/download_history.json │                      │
-│  └────────────────────────────┘                      │
+│  ┌───────────────────────────────────────┐           │
+│  │  统一存储层 (module/storage/)          │           │
+│  │  ├─ FileBackend: ./log/*.json         │           │
+│  │  └─ PostgresBackend: tgdown_tasks     │           │
+│  └───────────────────────────────────────┘           │
 │                                                       │
 │  ┌────────────────────────────┐                      │
 │  │  Downloads / Sessions      │                      │
@@ -154,25 +149,25 @@
 
 ### 核心流程
 
-1. **用户发命令** → Bot handler 创建 TaskNode → `save_task()` 持久化 → `add_download_task()` 入队
+1. **用户发命令** → Bot handler 创建 `TaskNode` → `save_task()` 持久化（`pending`）→ 消费循环认领并调用 `add_download_task()` 入队
 2. **Worker 从队列取任务** → `download_task()` → `download_media()` → Pyrogram 下载
-3. **进度回调** → `update_download_status()` 更新 `_download_result` → 20% 里程碑触发 Bot 通知
-4. **下载完成** → `complete_task()` 从持久化移除 → `save_downloads()` 写入历史
+3. **进度回调** → `update_download_status()` 仅更新内存 `_download_result` → 20% 里程碑触发 Bot 通知
+4. **下载完成** → 校验文件大小并归位后调用 `record_completed_download()` 落盘 `completed` → `complete_task()` 清理活跃记录
 5. **下载失败** → `add_failed_download()` 记入失败列表 → WebUI 可重试
-6. **容器重启** → `recover_tasks()` 读取未完成任务 → 全部重置为 pending → 消费循环逐个喂入 worker
+6. **容器重启** → `recover_interrupted_tasks()` 将单条未完成任务重置为 `pending`（批量/转发标为 `interrupted`）→ 2 秒消费循环逐个喂入 worker
 
 ### Pending 消费者机制
 
-重启时所有未完成任务统一进入 pending 队列，而非直接恢复。这解决了旧版本重启时 100+ 任务同时恢复导致 FLOOD_WAIT 风暴的问题。
+重启时所有未完成单条任务统一进入 `pending` 队列，而非直接恢复。这解决了旧版本重启时 100+ 任务同时恢复导致 FLOOD_WAIT 风暴的问题。
 
 ```
-pending task → _consume_one_pending() → get_messages(300s timeout)
-    ├─ 成功 → 创建 placeholder → add_download_task() → worker 下载
-    ├─ FloodWait → 全局冷却 → 任务保持 pending → 通知用户
-    ├─ 超时 → 记入失败列表 → 移除 pending
-    └─ 其他异常 → 记入失败列表 → 移除 pending
+pending task → claim_next_pending() (pending -> fetching) → get_messages(300s timeout)
+    ├─ 成功 → 创建 placeholder → add_download_task() → mark_downloading() → worker 下载
+    ├─ FloodWait / FloodPremiumWait → 全局冷却 → 释放回 pending → 通知用户
+    ├─ 超时 / 网络错误 → 指数退避（60s..600s）→ 释放回 pending（网络问题永不判死）
+    └─ 永久错误 / 消息已删 → 记入失败列表 → 移出活跃队列
 
-_pending_consumer_loop() 每 5 秒：
+_pending_consumer_loop() 每 2 秒：
     └─ 填充最多 max_download_task 个 pending 任务到 worker 队列
 ```
 

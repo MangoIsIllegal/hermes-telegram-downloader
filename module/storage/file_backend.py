@@ -20,7 +20,7 @@ import os
 import tempfile
 import threading
 import time
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
 from module.storage.base import (
     TaskRecord,
@@ -64,6 +64,7 @@ class FileStorageBackend:
         self._chat_titles: Dict[str, str] = {}
         self._paused: Set[str] = set()
         self._counter: Dict[str, Any] = {"date": "", "seq": 0}
+        self._next_task_id: int = 0
 
     # ------------------------------------------------------------------
     # Lifecycle & Health
@@ -129,6 +130,9 @@ class FileStorageBackend:
                 "date": str(counter.get("date", "")),
                 "seq": int(counter.get("seq", 0) or 0),
             }
+            max_id = self.get_max_task_id()
+            if max_id > self._next_task_id:
+                self._next_task_id = max_id
 
     def close(self) -> None:
         """Flush any in-memory state cleanly on shutdown."""
@@ -396,12 +400,19 @@ class FileStorageBackend:
 
     def get_max_task_id(self) -> int:
         with self._lock:
-            max_id = 0
+            max_id = self._next_task_id
             for t in self._bot_tasks:
                 tid = t.get("task_id")
                 if isinstance(tid, int) and not isinstance(tid, bool) and tid > max_id:
                     max_id = tid
             return max_id
+
+    def next_task_id(self) -> int:
+        """Allocate next monotonic internal task_id (single source of truth, S2)."""
+        with self._lock:
+            base = max(self._next_task_id, self.get_max_task_id())
+            self._next_task_id = base + 1
+            return self._next_task_id
 
     # ------------------------------------------------------------------
     # Task Writes & State Machine
@@ -437,7 +448,9 @@ class FileStorageBackend:
         with self._lock:
             task_id = task.effective_task_id
             if task_id is None:
-                task_id = self.get_max_task_id() + 1
+                task_id = self.next_task_id()
+            elif isinstance(task_id, int) and not isinstance(task_id, bool) and task_id > self._next_task_id:
+                self._next_task_id = task_id
 
             # Guard 1: refuse to overwrite a different task holding the same task_id
             for t in self._bot_tasks:
@@ -828,11 +841,32 @@ class FileStorageBackend:
         ident = str(identifier).strip()
         if not ident:
             return False
+        parsed_ckey = parse_composite_key(ident)
         removed = False
         with self._lock:
-            if ident in self._paused:
-                self._paused.discard(ident)
-                removed = True
+            keys_to_discard: Set[str] = {ident}
+            # Resolve task_id / display_id / composite_key aliases so resuming from
+            # Pending tab (by internal task_id) clears pause markers saved under chat_msg (M10).
+            for t in self._bot_tasks:
+                extra = t.get("extra_data") or {}
+                tid_str = str(t.get("task_id", ""))
+                disp = str(extra.get("task_id_display", ""))
+                mid = extra.get("message_id")
+                ckey = f"{t.get('chat_id')}_{mid}" if mid is not None else ""
+                matched = ident in (tid_str, disp, ckey)
+                if not matched and parsed_ckey is not None and mid is not None:
+                    if safe_int(t.get("chat_id")) == parsed_ckey[0] and safe_int(mid) == parsed_ckey[1]:
+                        matched = True
+                if matched:
+                    if tid_str:
+                        keys_to_discard.add(tid_str)
+                    if disp:
+                        keys_to_discard.add(disp)
+                    if ckey:
+                        keys_to_discard.add(ckey)
+            before = len(self._paused)
+            self._paused.difference_update(keys_to_discard)
+            removed = len(self._paused) < before
         if removed:
             self._flush_paused()
         return removed
@@ -934,15 +968,24 @@ class FileStorageBackend:
             return records[offset: offset + limit], total
         return records[offset:], total
 
-    def find_task(self, identifier: str) -> Optional[TaskRecord]:
+    def find_task(
+        self,
+        identifier: str,
+        *,
+        allowed_statuses: Optional[Sequence[str]] = None,
+    ) -> Optional[TaskRecord]:
         ident = str(identifier).strip()
         if not ident:
             return None
         parsed_ckey = parse_composite_key(ident)
+        allowed = set(allowed_statuses) if allowed_statuses is not None else None
 
         with self._lock:
             # 1. Check active/pending bot tasks
             for t in self._bot_tasks:
+                t_state = str(t.get("download_state") or "pending")
+                if allowed is not None and t_state not in allowed:
+                    continue
                 extra = t.get("extra_data") or {}
                 tid_str = str(t.get("task_id", ""))
                 disp = str(extra.get("task_id_display", ""))
@@ -954,26 +997,28 @@ class FileStorageBackend:
                         return self._bot_dict_to_record(t)
 
             # 2. Check completed
-            if parsed_ckey is not None:
-                comp = self._completed.get((str(parsed_ckey[0]), str(parsed_ckey[1])))
-                if comp is not None:
-                    return self._completed_dict_to_record(comp)
-            for (cid, mid), comp in self._completed.items():
-                if (
-                    f"{cid}_{mid}" == ident
-                    or str(comp.get("task_id", "")) == ident
-                    or str(comp.get("task_id_display", "")) == ident
-                ):
-                    return self._completed_dict_to_record(comp)
+            if allowed is None or "completed" in allowed:
+                if parsed_ckey is not None:
+                    comp = self._completed.get((str(parsed_ckey[0]), str(parsed_ckey[1])))
+                    if comp is not None:
+                        return self._completed_dict_to_record(comp)
+                for (cid, mid), comp in self._completed.items():
+                    if (
+                        f"{cid}_{mid}" == ident
+                        or str(comp.get("task_id", "")) == ident
+                        or str(comp.get("task_id_display", "")) == ident
+                    ):
+                        return self._completed_dict_to_record(comp)
 
             # 3. Check failed
-            for f in self._failed:
-                f_ckey = f"{f.get('chat_id', '')}_{f.get('msg_id', '')}"
-                if str(f.get("task_id", "")) == ident or f_ckey == ident:
-                    return self._failed_dict_to_record(f)
-                if parsed_ckey is not None:
-                    if safe_int(f.get("chat_id")) == parsed_ckey[0] and safe_int(f.get("msg_id")) == parsed_ckey[1]:
+            if allowed is None or "failed" in allowed:
+                for f in self._failed:
+                    f_ckey = f"{f.get('chat_id', '')}_{f.get('msg_id', '')}"
+                    if str(f.get("task_id", "")) == ident or f_ckey == ident:
                         return self._failed_dict_to_record(f)
+                    if parsed_ckey is not None:
+                        if safe_int(f.get("chat_id")) == parsed_ckey[0] and safe_int(f.get("msg_id")) == parsed_ckey[1]:
+                            return self._failed_dict_to_record(f)
         return None
 
     # ------------------------------------------------------------------
@@ -1057,17 +1102,28 @@ class FileStorageBackend:
             self._flush_history()
         return removed
 
-    def delete_task(self, identifier: str) -> Optional[TaskRecord]:
-        deleted = self.batch_delete([identifier])
+    def delete_task(
+        self,
+        identifier: str,
+        *,
+        allowed_statuses: Optional[Sequence[str]] = None,
+    ) -> Optional[TaskRecord]:
+        deleted = self.batch_delete([identifier], allowed_statuses=allowed_statuses)
         return deleted[0] if deleted else None
 
-    def batch_delete(self, identifiers: List[str]) -> List[TaskRecord]:
+    def batch_delete(
+        self,
+        identifiers: List[str],
+        *,
+        allowed_statuses: Optional[Sequence[str]] = None,
+    ) -> List[TaskRecord]:
         if not identifiers:
             return []
         id_set = {str(x).strip() for x in identifiers if x is not None and str(x).strip()}
         if not id_set:
             return []
         ckey_set = {pk for ident in id_set if (pk := parse_composite_key(ident)) is not None}
+        allowed = set(allowed_statuses) if allowed_statuses is not None else None
 
         deleted: List[TaskRecord] = []
         bot_changed = False
@@ -1075,9 +1131,13 @@ class FileStorageBackend:
         paused_changed = False
 
         with self._lock:
-            # 1. Remove from bot_tasks
+            # 1. Remove from bot_tasks (filtered by allowed_statuses if specified, S4)
             kept_bot: List[Dict[str, Any]] = []
             for t in self._bot_tasks:
+                t_state = str(t.get("download_state") or "pending")
+                if allowed is not None and t_state not in allowed:
+                    kept_bot.append(t)
+                    continue
                 extra = t.get("extra_data") or {}
                 tid_str = str(t.get("task_id", ""))
                 disp = str(extra.get("task_id_display", ""))
@@ -1095,46 +1155,52 @@ class FileStorageBackend:
             self._bot_tasks = kept_bot
 
             # 2. Remove from completed
-            for key, comp in list(self._completed.items()):
-                cid, mid = key
-                ckey = f"{cid}_{mid}"
-                matched = (
-                    ckey in id_set
-                    or str(comp.get("task_id", "")) in id_set
-                    or (comp.get("task_id_display") and str(comp.get("task_id_display")) in id_set)
-                )
-                if not matched and ckey_set:
-                    if (safe_int(cid), safe_int(mid)) in ckey_set:
-                        matched = True
-                if matched:
-                    deleted.append(self._completed_dict_to_record(comp))
-                    del self._completed[key]
-                    history_changed = True
+            if allowed is None or "completed" in allowed:
+                for key, comp in list(self._completed.items()):
+                    cid, mid = key
+                    ckey = f"{cid}_{mid}"
+                    matched = (
+                        ckey in id_set
+                        or str(comp.get("task_id", "")) in id_set
+                        or (comp.get("task_id_display") and str(comp.get("task_id_display")) in id_set)
+                    )
+                    if not matched and ckey_set:
+                        if (safe_int(cid), safe_int(mid)) in ckey_set:
+                            matched = True
+                    if matched:
+                        deleted.append(self._completed_dict_to_record(comp))
+                        del self._completed[key]
+                        history_changed = True
 
             # 3. Remove from failed
-            kept_failed: List[Dict[str, Any]] = []
-            for f in self._failed:
-                f_ckey = f"{f.get('chat_id', '')}_{f.get('msg_id', '')}"
-                matched = str(f.get("task_id", "")) in id_set or f_ckey in id_set
-                if not matched and ckey_set:
-                    if (safe_int(f.get("chat_id")), safe_int(f.get("msg_id"))) in ckey_set:
-                        matched = True
-                if matched:
-                    deleted.append(self._failed_dict_to_record(f))
-                    history_changed = True
-                else:
-                    kept_failed.append(f)
-            self._failed = kept_failed
+            if allowed is None or "failed" in allowed:
+                kept_failed: List[Dict[str, Any]] = []
+                for f in self._failed:
+                    f_ckey = f"{f.get('chat_id', '')}_{f.get('msg_id', '')}"
+                    matched = str(f.get("task_id", "")) in id_set or f_ckey in id_set
+                    if not matched and ckey_set:
+                        if (safe_int(f.get("chat_id")), safe_int(f.get("msg_id"))) in ckey_set:
+                            matched = True
+                    if matched:
+                        deleted.append(self._failed_dict_to_record(f))
+                        history_changed = True
+                    else:
+                        kept_failed.append(f)
+                self._failed = kept_failed
 
-            # 4. Clean matching pause markers
-            before_p = len(self._paused)
-            self._paused.difference_update(id_set)
-            for rec in deleted:
-                if rec.composite_key:
-                    self._paused.discard(rec.composite_key)
-                if rec.effective_task_id is not None:
-                    self._paused.discard(str(rec.effective_task_id))
-            paused_changed = len(self._paused) < before_p
+            # 4. Clean matching pause markers ONLY when active/pending tasks were deleted (or unrestricted)
+            if allowed is None or bool(allowed & {"pending", "fetching", "downloading", "interrupted"}):
+                before_p = len(self._paused)
+                if allowed is None:
+                    self._paused.difference_update(id_set)
+                for rec in deleted:
+                    if rec.composite_key:
+                        self._paused.discard(rec.composite_key)
+                    if rec.effective_task_id is not None:
+                        self._paused.discard(str(rec.effective_task_id))
+                    if rec.display_id:
+                        self._paused.discard(rec.display_id)
+                paused_changed = len(self._paused) < before_p
 
         if bot_changed:
             self._flush_bot_tasks()

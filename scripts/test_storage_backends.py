@@ -276,6 +276,140 @@ class StorageContractMixin:
         self.assertIsNone(self.backend.find_task("-100500_902"))
         self.assertIsNone(self.backend.find_task("1204-43"))
 
+    def test_08_complete_bot_task_never_pollutes_completed(self):
+        """S1: complete_bot_task must remove active tasks without writing status='completed'."""
+        r_single = self.backend.create_task(TaskRecord(
+            task_id=self.backend.next_task_id(),
+            display_id="1205-1",
+            task_type="direct",
+            status="downloading",
+            chat_id=-100600,
+            message_id=101,
+            created_at=700.0,
+        ))
+        r_batch = self.backend.create_task(TaskRecord(
+            task_id=self.backend.next_task_id(),
+            display_id="1205-2",
+            task_type="batch_download",
+            status="downloading",
+            chat_id=-100600,
+            message_id=None,
+            created_at=701.0,
+        ))
+        self.assertIsNotNone(r_single)
+        self.assertIsNotNone(r_batch)
+
+        self.backend.complete_bot_task(r_single.effective_task_id)
+        self.backend.complete_bot_task(r_batch.effective_task_id)
+
+        self.assertEqual(self.backend.count_completed(), 0)
+        comp_rows, comp_total = self.backend.list_completed()
+        self.assertEqual(comp_total, 0)
+        self.assertEqual(comp_rows, [])
+        self.assertIsNone(self.backend.find_task(str(r_single.effective_task_id)))
+        self.assertIsNone(self.backend.find_task(str(r_batch.effective_task_id)))
+
+    def test_09_next_task_id_single_source_no_pk_collision(self):
+        """S2: Interleaving id-less mark_completed/mark_failed with next_task_id never collides."""
+        self.backend.mark_completed(
+            None,
+            chat_id=-100610,
+            msg_id=1,
+            display_id="1205-10",
+            file_name="/downloads/c1.mp4",
+            save_path="/downloads/c1.mp4",
+            total_size=512,
+        )
+        self.backend.mark_failed(
+            None,
+            chat_id=-100610,
+            msg_id=2,
+            display_id="1205-11",
+            file_name="/downloads/f2.mp4",
+            error_message="boom",
+        )
+        tid1 = self.backend.next_task_id()
+        tid2 = self.backend.next_task_id()
+        self.assertGreater(tid2, tid1)
+
+        rec1 = self.backend.create_task(TaskRecord(
+            id=tid1, task_id=tid1, display_id="1205-12", task_type="direct",
+            status="pending", chat_id=-100610, message_id=3, created_at=710.0,
+        ))
+        rec2 = self.backend.create_task(TaskRecord(
+            id=tid2, task_id=tid2, display_id="1205-13", task_type="direct",
+            status="pending", chat_id=-100610, message_id=4, created_at=711.0,
+        ))
+        self.assertIsNotNone(rec1)
+        self.assertIsNotNone(rec2)
+        self.assertEqual(rec1.effective_task_id, tid1)
+        self.assertEqual(rec2.effective_task_id, tid2)
+
+    def test_10_scoped_delete_and_pending_pause_resume(self):
+        """S4 + M10: allowed_statuses prevents cross-state delete; resume by internal id unblocks pending."""
+        # Create completed + pending for the SAME (chat_id, message_id) (re-download scenario)
+        self.backend.mark_completed(
+            None,
+            chat_id=-100620,
+            msg_id=201,
+            display_id="1205-20",
+            file_name="/downloads/old.mp4",
+            save_path="/downloads/old.mp4",
+            total_size=1000,
+        )
+        tid = self.backend.next_task_id()
+        pending_rec = self.backend.create_task(TaskRecord(
+            id=tid, task_id=tid, display_id="1205-21", task_type="direct",
+            status="pending", chat_id=-100620, message_id=201, created_at=720.0,
+        ))
+        self.assertIsNotNone(pending_rec)
+
+        # Delete ONLY completed record via allowed_statuses=('completed',)
+        deleted = self.backend.batch_delete(["-100620_201"], allowed_statuses=("completed",))
+        self.assertEqual(len(deleted), 1)
+        self.assertEqual(deleted[0].status, "completed")
+        self.assertEqual(self.backend.count_completed(), 0)
+        # Active pending task MUST still exist!
+        still_pending = self.backend.find_task(str(pending_rec.effective_task_id), allowed_statuses=("pending",))
+        self.assertIsNotNone(still_pending)
+
+        # Pause by composite key, then resume by internal task_id (M10 pending tab resume flow)
+        self.assertTrue(self.backend.pause_task("-100620_201"))
+        self.assertIsNone(self.backend.claim_next_pending())
+        self.assertTrue(self.backend.resume_task(str(pending_rec.effective_task_id)))
+        claimed = self.backend.claim_next_pending()
+        self.assertIsNotNone(claimed)
+        self.assertEqual(claimed.message_id, 201)
+
+    def test_11_interleaved_next_task_id_never_rewinds_sequence(self):
+        """Round4.1a #1: create_task(explicit_id=t1) after t2=next_task_id() must never rewind sequence."""
+        t1 = self.backend.next_task_id()
+        t2 = self.backend.next_task_id()
+        self.assertGreater(t2, t1)
+
+        rec1 = self.backend.create_task(TaskRecord(
+            id=t1, task_id=t1, display_id="1205-31", task_type="direct",
+            status="pending", chat_id=-100630, message_id=301, created_at=730.0,
+        ))
+        self.assertIsNotNone(rec1)
+        self.assertEqual(rec1.effective_task_id, t1)
+
+        t3 = self.backend.next_task_id()
+        self.assertGreater(t3, t2, f"Sequence rewound: t1={t1}, t2={t2}, t3={t3}")
+
+        rec2 = self.backend.create_task(TaskRecord(
+            id=t2, task_id=t2, display_id="1205-32", task_type="direct",
+            status="pending", chat_id=-100630, message_id=302, created_at=731.0,
+        ))
+        rec3 = self.backend.create_task(TaskRecord(
+            id=t3, task_id=t3, display_id="1205-33", task_type="direct",
+            status="pending", chat_id=-100630, message_id=303, created_at=732.0,
+        ))
+        self.assertIsNotNone(rec2)
+        self.assertIsNotNone(rec3)
+        self.assertEqual(rec2.effective_task_id, t2)
+        self.assertEqual(rec3.effective_task_id, t3)
+
 
 class TestFileBackend(StorageContractMixin, unittest.TestCase):
     """Contract + file-specific tests for FileStorageBackend."""
@@ -359,17 +493,22 @@ class TestFactoryFacadesAndMigration(unittest.TestCase):
         shutdown_storage()
 
     def test_default_file_does_not_import_psycopg(self):
+        # The PG integration tests in this same process pre-import psycopg, so compare
+        # against the pre-existing set: the file backend must not import any NEW psycopg module.
+        def _psycopg_mods():
+            return {m for m in sys.modules if m == "psycopg" or m.startswith("psycopg.")}
+
+        before = _psycopg_mods()
         with tempfile.TemporaryDirectory() as tmp:
             b = init_storage({"storage": {"backend": "file", "file": {"data_dir": tmp}}})
             self.assertEqual(b.backend_name, "file")
             self.assertEqual(get_storage_backend_name(), "file")
-            self.assertNotIn("psycopg", sys.modules)
-            self.assertNotIn("psycopg_pool", sys.modules)
+            self.assertEqual(_psycopg_mods() - before, set())
 
             # Also verify omitted storage section defaults to file
             b2 = init_storage({})
             self.assertEqual(b2.backend_name, "file")
-            self.assertNotIn("psycopg", sys.modules)
+            self.assertEqual(_psycopg_mods() - before, set())
 
     def test_dsn_masking(self):
         sample_uri = "postgresql://tgdown:" + "SuperSecret123" + "@127.0.0.1:5432/tgdown"
@@ -574,21 +713,491 @@ class TestFactoryFacadesAndMigration(unittest.TestCase):
             self.assertIn("pending        : 1 (paused=1)", proc.stdout)
             self.assertIn("interrupted    : 1", proc.stdout)
 
+    def test_s5_pg_test_dbname_guard_blocks_libpq_kv_bypass(self):
+        """S5: libpq key-value DSN with 'test' in host or non-*_test/test_* dbname must be rejected."""
+        # Malicious / accidental bypasses that old urlparse().path allowed
+        self.assertEqual(_extract_pg_dbname("host=test-nas.local port=5432 dbname=tgdown user=tgdown"), "tgdown")
+        self.assertFalse(_is_safe_test_dbname(_extract_pg_dbname("host=test-nas.local dbname=tgdown")))
+        self.assertFalse(_is_safe_test_dbname(_extract_pg_dbname("postgresql://tgdown@test-host:5432/tgdown")))
+        self.assertFalse(_is_safe_test_dbname(_extract_pg_dbname("postgresql://tgdown@127.0.0.1:5432/latest")))
+        self.assertFalse(_is_safe_test_dbname(_extract_pg_dbname("postgresql://tgdown@127.0.0.1:5432/contest")))
+        self.assertFalse(_is_safe_test_dbname(""))
+        # Valid dedicated test databases
+        self.assertTrue(_is_safe_test_dbname(_extract_pg_dbname("postgresql://tgdown@127.0.0.1:5432/tgdown_test")))
+        self.assertTrue(_is_safe_test_dbname(_extract_pg_dbname("postgresql://tgdown@127.0.0.1:5432/test_tgdown")))
+        self.assertTrue(_is_safe_test_dbname(_extract_pg_dbname("host=127.0.0.1 port=5432 dbname=tgdown_test user=tgdown")))
+        self.assertTrue(_is_safe_test_dbname(_extract_pg_dbname("host=127.0.0.1 dbname=test_db")))
+
+    def test_s3_deploy_whitelist_includes_runtime_patches_storage(self):
+        """S3: deploy_whitelist.py must include runtime.py, patches/, storage/ (with 001_init.sql)."""
+        import importlib.util
+        spec = importlib.util.spec_from_file_location(
+            "deploy_whitelist", str(_REPO_ROOT / "scripts" / "deploy_whitelist.py")
+        )
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        files = {p.as_posix() for p in mod.collect_whitelist_files(_REPO_ROOT)}
+        for must_have in (
+            "media_downloader.py",
+            "module/runtime.py",
+            "module/patches/pyrogram_patches.py",
+            "module/storage/__init__.py",
+            "module/storage/base.py",
+            "module/storage/file_backend.py",
+            "module/storage/pg_backend.py",
+            "module/storage/migrations/001_init.sql",
+        ):
+            self.assertIn(must_have, files, f"deploy_whitelist missing {must_have}")
+        for forbidden in ("config.yaml", "data.yaml", "docker-compose.yaml"):
+            self.assertNotIn(forbidden, files)
+
+    def test_l17_migrate_completed_dedup_last_wins(self):
+        """L17: migrate_json_to_pg completed dedup must match FileBackend's last-wins overwrite."""
+        import importlib.util
+        spec = importlib.util.spec_from_file_location(
+            "migrate_json_to_pg", str(_REPO_ROOT / "scripts" / "migrate_json_to_pg.py")
+        )
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = mod
+        spec.loader.exec_module(mod)
+        with tempfile.TemporaryDirectory() as tmp:
+            log_dir = Path(tmp)
+            (log_dir / "download_history.json").write_text(json.dumps({
+                "completed": [
+                    {"task_id": "1", "chat_id": "-1001", "msg_id": "10", "file_name": "/downloads/old.mp4", "total_size": 100},
+                    {"task_id": "2", "chat_id": "-1001", "msg_id": "10", "file_name": "/downloads/new.mp4", "total_size": 200},
+                ],
+                "failed": [],
+                "chat_titles": {},
+            }), encoding="utf-8")
+            payload = mod.load_json_sources(log_dir)
+            self.assertEqual(len(payload.completed), 1)
+            self.assertEqual(payload.completed[0]["file_name"], "/downloads/new.mp4")
+            self.assertEqual(payload.completed[0]["total_size"], 200)
+
+    def test_s4_m7_download_stat_internal_id_and_real_path(self):
+        """S4 + M7: add_failed_download forwards internal_task_id separately from display_id,
+        and record_completed_download persists real finalized save_path (never ****.mp4)."""
+        with tempfile.TemporaryDirectory() as tmp:
+            init_storage({"storage": {"backend": "file", "file": {"data_dir": tmp}}})
+            try:
+                from module import download_stat as ds
+
+                # S4: add_failed_download forwards internal_task_id separately from display_id
+                calls = []
+                orig_mark_failed = get_storage().mark_failed
+
+                def _spy_mark_failed(task_id, **kwargs):
+                    calls.append((task_id, kwargs))
+                    return orig_mark_failed(task_id, **kwargs)
+
+                get_storage().mark_failed = _spy_mark_failed
+                try:
+                    ds.add_failed_download(
+                        chat_id=-100700, msg_id=15, task_id="1205-9",
+                        file_name="/downloads/fail.mp4", error_message="err",
+                        internal_task_id=88,
+                    )
+                finally:
+                    get_storage().mark_failed = orig_mark_failed
+                self.assertEqual(len(calls), 1)
+                self.assertEqual(calls[0][0], 88)
+                self.assertEqual(calls[0][1]["display_id"], "1205-9")
+
+                # M7: record_completed_download persists real save_path (never ****.mp4)
+                ds.record_completed_download(
+                    -100700, 16, task_id=89, display_id="1205-10",
+                    file_name="/downloads/real_movie.mp4",
+                    save_path="/downloads/real_movie.mp4",
+                    total_size=4096, chat_title="Movies",
+                )
+                comp_rows, comp_total = get_storage().list_completed()
+                self.assertEqual(comp_total, 1)
+                self.assertEqual(comp_rows[0].save_path, "/downloads/real_movie.mp4")
+
+                # Round4.1a #3: Stopped-task cleanup deletes active progress only and preserves newly written failed row
+                stop_tid = get_storage().next_task_id()
+                get_storage().create_task(TaskRecord(
+                    id=stop_tid, task_id=stop_tid, display_id="1205-12", task_type="direct",
+                    status="downloading", chat_id=-100700, message_id=18, created_at=time.time(),
+                ))
+                ds.ensure_placeholder(chat_id=-100700, msg_id=18, task_id=stop_tid, task_id_display="1205-12")
+                ds.add_failed_download(
+                    chat_id=-100700, msg_id=18, task_id="1205-12",
+                    file_name="/downloads/stopped.mp4", error_message="手动终止",
+                    total_size=1024, internal_task_id=stop_tid,
+                )
+                ds.delete_task("-100700_18", allowed_statuses=("pending", "fetching", "downloading"))
+                failed_rows, _ = get_storage().list_failed()
+                stopped_matches = [r for r in failed_rows if r.chat_id == -100700 and r.message_id == 18]
+                self.assertEqual(len(stopped_matches), 1)
+                self.assertEqual(stopped_matches[0].error_message, "手动终止")
+                self.assertNotIn(18, ds.snapshot_download_result().get("-100700", {}))
+            finally:
+                shutdown_storage()
+
+    def test_m10_m12_web_csrf_cache_and_pending_resume(self):
+        """M10 + M12: Verify CSRF Origin-before-X-Requested-With, Cache-Control, and pending is_paused + resume."""
+        try:
+            import flask  # noqa: F401
+        except ImportError:
+            self.skipTest("flask not installed in local stdlib test environment")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            init_storage({"storage": {"backend": "file", "file": {"data_dir": tmp}}})
+            try:
+                from module import web as web_mod
+
+                client = web_mod._flask_app.test_client()
+
+                # M12: '/' has Cache-Control: no-cache
+                idx_resp = client.get("/")
+                self.assertEqual(idx_resp.status_code, 200)
+                self.assertIn("no-cache", idx_resp.headers.get("Cache-Control", ""))
+
+                # M12: Cross-origin Origin + X-Requested-With: fetch MUST be rejected (403)
+                r_bad = client.post(
+                    "/pause_task?task_id=1",
+                    headers={"Origin": "https://evil.example", "X-Requested-With": "fetch"},
+                )
+                self.assertEqual(r_bad.status_code, 403)
+
+                # M12: Same-origin Origin allowed
+                r_same = client.post(
+                    "/pause_task?task_id=-100700_17",
+                    headers={"Origin": "http://localhost", "Host": "localhost"},
+                )
+                self.assertEqual(r_same.status_code, 200)
+
+                # M12: No Origin/Referer + X-Requested-With: fetch allowed
+                r_hdr = client.post(
+                    "/pause_task?task_id=-100700_17",
+                    headers={"X-Requested-With": "fetch"},
+                )
+                self.assertEqual(r_hdr.status_code, 200)
+
+                # Round4.1a #5: CSRF default port normalization (http:80 / https:443) without relaxing non-default ports
+                r_https_443 = client.post(
+                    "/pause_task?task_id=-100700_17",
+                    headers={
+                        "Origin": "https://tgdown.example.com",
+                        "Host": "127.0.0.1:5000",
+                        "X-Forwarded-Host": "tgdown.example.com:443",
+                    },
+                )
+                self.assertEqual(r_https_443.status_code, 200)
+
+                r_http_80 = client.post(
+                    "/pause_task?task_id=-100700_17",
+                    headers={
+                        "Origin": "http://tgdown.example.com:80",
+                        "Host": "127.0.0.1:5000",
+                        "X-Forwarded-Host": "tgdown.example.com",
+                    },
+                )
+                self.assertEqual(r_http_80.status_code, 200)
+
+                r_ipv6_443 = client.post(
+                    "/pause_task?task_id=-100700_17",
+                    headers={
+                        "Origin": "https://[::1]",
+                        "Host": "127.0.0.1:5000",
+                        "X-Forwarded-Host": "[::1]:443",
+                    },
+                )
+                self.assertEqual(r_ipv6_443.status_code, 200)
+
+                # Scheme/default-port mismatch MUST be rejected (403)
+                r_scheme_mismatch = client.post(
+                    "/pause_task?task_id=-100700_17",
+                    headers={
+                        "Origin": "http://tgdown.example.com",
+                        "Host": "127.0.0.1:5000",
+                        "X-Forwarded-Host": "tgdown.example.com:443",
+                    },
+                )
+                self.assertEqual(r_scheme_mismatch.status_code, 403)
+
+                # Non-default port mismatch MUST be rejected (403)
+                r_port_mismatch = client.post(
+                    "/pause_task?task_id=-100700_17",
+                    headers={
+                        "Origin": "https://tgdown.example.com",
+                        "Host": "127.0.0.1:5000",
+                        "X-Forwarded-Host": "tgdown.example.com:8443",
+                    },
+                )
+                self.assertEqual(r_port_mismatch.status_code, 403)
+
+                # Exact non-default port match MUST be allowed (200)
+                r_port_exact = client.post(
+                    "/pause_task?task_id=-100700_17",
+                    headers={
+                        "Origin": "https://tgdown.example.com:8443",
+                        "Host": "127.0.0.1:5000",
+                        "X-Forwarded-Host": "tgdown.example.com:8443",
+                    },
+                )
+                self.assertEqual(r_port_exact.status_code, 200)
+
+                # M10: Pending task paused via composite key appears with is_paused=True and resumes via internal id
+                p_tid = get_storage().next_task_id()
+                get_storage().create_task(TaskRecord(
+                    id=p_tid, task_id=p_tid, display_id="1205-11", task_type="direct",
+                    status="pending", chat_id=-100700, message_id=17, created_at=time.time(),
+                ))
+                pending_resp = client.get("/get_pending_list")
+                self.assertEqual(pending_resp.status_code, 200)
+                p_data = pending_resp.get_json()
+                self.assertEqual(p_data["total"], 1)
+                self.assertTrue(p_data["tasks"][0]["is_paused"])
+                self.assertEqual(p_data["tasks"][0]["queue_label"], "已暂停")
+
+                res_resp = client.post(
+                    f"/resume_task?task_id={p_tid}",
+                    headers={"X-Requested-With": "fetch"},
+                )
+                self.assertEqual(res_resp.status_code, 200)
+                self.assertEqual(res_resp.get_json()["code"], "1")
+                pending_resp2 = client.get("/get_pending_list")
+                self.assertFalse(pending_resp2.get_json()["tasks"][0]["is_paused"])
+
+                # Round4.1a #4: /batch_delete with scope='pending' MUST NOT delete downloading tasks
+                # and MUST clean paused markers for deleted pending tasks.
+                p_del_tid = get_storage().next_task_id()
+                d_keep_tid = get_storage().next_task_id()
+                get_storage().create_task(TaskRecord(
+                    id=p_del_tid, task_id=p_del_tid, display_id="1205-13", task_type="direct",
+                    status="pending", chat_id=-100700, message_id=21, created_at=time.time(),
+                ))
+                get_storage().create_task(TaskRecord(
+                    id=d_keep_tid, task_id=d_keep_tid, display_id="1205-14", task_type="direct",
+                    status="downloading", chat_id=-100700, message_id=22, created_at=time.time(),
+                ))
+                get_storage().pause_task("-100700_21")
+                get_storage().pause_task("-100700_22")
+
+                bd_resp = client.post(
+                    "/batch_delete",
+                    json={"task_ids": [str(p_del_tid), str(d_keep_tid)], "scope": "pending"},
+                    headers={"X-Requested-With": "fetch"},
+                )
+                self.assertEqual(bd_resp.status_code, 200)
+                bd_json = bd_resp.get_json()
+                self.assertEqual(bd_json["code"], "1")
+                self.assertEqual(bd_json["deleted"], 1)
+                self.assertIsNone(get_storage().find_task(str(p_del_tid)))
+                self.assertFalse(get_storage().is_paused("-100700_21"))
+                self.assertIsNotNone(get_storage().find_task(str(d_keep_tid), allowed_statuses=("downloading",)))
+                self.assertTrue(get_storage().is_paused("-100700_22"))
+
+                # Round4.1a #7: /check_file_exists with scope=completed ignores active downloading entry
+                from module import download_stat as ds
+                save_dir = os.path.join(tmp, "downloads")
+                os.makedirs(save_dir, exist_ok=True)
+                comp_file = os.path.join(save_dir, "done_movie.mp4")
+                with open(comp_file, "wb") as fh:
+                    fh.write(b"12345678")
+                orig_app = web_mod._app
+                web_mod._app = types.SimpleNamespace(save_path=save_dir)
+                try:
+                    get_storage().mark_completed(
+                        None, chat_id=-100700, msg_id=25, display_id="1205-15",
+                        file_name=comp_file, save_path=comp_file, total_size=8,
+                    )
+                    # Simulate concurrent re-download placeholder in _download_result (incomplete, empty file_name)
+                    ds.ensure_placeholder(chat_id=-100700, msg_id=25, task_id=999, task_id_display="1205-16")
+                    chk_resp = client.post(
+                        "/check_file_exists?task_id=-100700_25&scope=completed",
+                        headers={"X-Requested-With": "fetch"},
+                    )
+                    self.assertEqual(chk_resp.status_code, 200)
+                    chk_json = chk_resp.get_json()
+                    self.assertEqual(chk_json["code"], "1")
+                    self.assertTrue(chk_json["exists"])
+                    self.assertEqual(chk_json["filename"], "done_movie.mp4")
+                finally:
+                    web_mod._app = orig_app
+                    ds.delete_download_result_entry(-100700, 25)
+            finally:
+                shutdown_storage()
+
+    def test_round41a_bot_consume_lock_and_stopped_cleanup(self):
+        """Round4.1a #2 & #3: _consume_one_pending lock enforces max_download_task; _cleanup_stopped_task keeps failed row."""
+        try:
+            import asyncio
+            import pyrogram  # noqa: F401
+            from ruamel import yaml as _ryaml  # noqa: F401
+        except ImportError:
+            self.skipTest("pyrogram/ruamel not installed in local stdlib test environment")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            init_storage({"storage": {"backend": "file", "file": {"data_dir": tmp}}})
+            try:
+                from module import bot as bot_mod
+                from module import download_stat as ds
+                from module.runtime import runtime
+
+                # --- Part A (#3): _cleanup_stopped_task preserves '手动终止' failed row ---
+                stop_tid = get_storage().next_task_id()
+                get_storage().create_task(TaskRecord(
+                    id=stop_tid, task_id=stop_tid, display_id="1205-50", task_type="direct",
+                    status="downloading", chat_id=-100750, message_id=501, created_at=time.time(),
+                ))
+                ds.ensure_placeholder(chat_id=-100750, msg_id=501, task_id=stop_tid, task_id_display="1205-50")
+                fake_node = types.SimpleNamespace(
+                    task_id=stop_tid,
+                    task_id_display="1205-50",
+                    source_chat_id=-100750,
+                    source_message_id=501,
+                    from_user_id="",
+                )
+                bot_mod._cleanup_stopped_task(fake_node)
+                failed_rows, _ = get_storage().list_failed()
+                matched = [r for r in failed_rows if r.chat_id == -100750 and r.message_id == 501]
+                self.assertEqual(len(matched), 1)
+                self.assertEqual(matched[0].error_message, "手动终止")
+                self.assertNotIn(501, ds.snapshot_download_result().get("-100750", {}))
+
+                # --- Part B (#2): Concurrent _consume_one_pending obeys max_download_task=2 ---
+                for idx in range(1, 6):
+                    tid = get_storage().next_task_id()
+                    get_storage().create_task(TaskRecord(
+                        id=tid, task_id=tid, display_id=f"1205-6{idx}", task_type="direct",
+                        status="pending", chat_id=-100760, message_id=600 + idx, created_at=1000.0 + idx,
+                    ))
+
+                orig_claim = get_storage().claim_next_pending
+                claim_calls = 0
+
+                def _slow_claim(*args, **kwargs):
+                    nonlocal claim_calls
+                    time.sleep(0.05)
+                    res = orig_claim(*args, **kwargs)
+                    if res is not None:
+                        claim_calls += 1
+                    return res
+
+                class _FakeClient:
+                    async def get_messages(self, cid, mid):
+                        await asyncio.sleep(0.15)
+                        return types.SimpleNamespace(
+                            id=mid, empty=False,
+                            chat=types.SimpleNamespace(id=cid, title="TestChat"),
+                        )
+
+                enqueued = []
+
+                async def _fake_add_download_task(msg, node):
+                    enqueued.append(node.task_id)
+                    return True
+
+                orig_client = bot_mod._bot.client
+                orig_bot = bot_mod._bot.bot
+                orig_app = bot_mod._bot.app
+                orig_add = bot_mod._bot.add_download_task
+                orig_active = runtime.active_downloads
+                orig_in_queue = set(bot_mod._bot._in_queue)
+                orig_consuming = set(bot_mod._bot._consuming)
+
+                get_storage().claim_next_pending = _slow_claim
+                bot_mod._bot.client = _FakeClient()
+                bot_mod._bot.bot = None
+                bot_mod._bot.app = types.SimpleNamespace(max_download_task=2)
+                bot_mod._bot.add_download_task = _fake_add_download_task
+                runtime.active_downloads = 0
+                bot_mod._bot._in_queue.clear()
+                bot_mod._bot._consuming.clear()
+
+                async def _run_concurrent():
+                    await asyncio.gather(*(bot_mod._consume_one_pending() for _ in range(6)))
+
+                try:
+                    asyncio.run(_run_concurrent())
+                finally:
+                    get_storage().claim_next_pending = orig_claim
+                    bot_mod._bot.client = orig_client
+                    bot_mod._bot.bot = orig_bot
+                    bot_mod._bot.app = orig_app
+                    bot_mod._bot.add_download_task = orig_add
+                    runtime.active_downloads = orig_active
+                    bot_mod._bot._in_queue.clear()
+                    bot_mod._bot._in_queue.update(orig_in_queue)
+                    bot_mod._bot._consuming.clear()
+                    bot_mod._bot._consuming.update(orig_consuming)
+                    for mid in range(601, 606):
+                        ds.delete_download_result_entry(-100760, mid)
+
+                self.assertEqual(claim_calls, 2, f"Concurrency guard breached: claimed {claim_calls} > max_download_task=2")
+                self.assertEqual(len(enqueued), 2)
+                _, remaining_pending = get_storage().list_pending()
+                self.assertEqual(remaining_pending, 3)
+            finally:
+                shutdown_storage()
+
+
+def _extract_pg_dbname(dsn: str) -> str:
+    """Extract PostgreSQL dbname accurately from either URI or libpq key-value DSN (S5).
+
+    Prefers psycopg.conninfo.conninfo_to_dict() so libpq key-value strings like
+    'host=test-nas dbname=tgdown' can NEVER bypass the guard by having 'test' in host.
+    Falls back to a strict stdlib URI + key=value parser when psycopg is absent.
+    """
+    raw = (dsn or "").strip()
+    if not raw:
+        return ""
+    try:
+        from psycopg.conninfo import conninfo_to_dict
+        parsed = conninfo_to_dict(raw)
+        return str(parsed.get("dbname") or "").strip()
+    except ImportError:
+        pass
+    except Exception:
+        # Malformed DSN: fail closed with empty dbname
+        return ""
+
+    # Pure-stdlib fallback (URI or libpq key=value)
+    if "://" in raw:
+        from urllib.parse import urlparse as _up
+        return (_up(raw).path or "").lstrip("/").strip()
+
+    import shlex
+    try:
+        tokens = shlex.split(raw)
+    except ValueError:
+        return ""
+    for tok in tokens:
+        if "=" in tok:
+            k, v = tok.split("=", 1)
+            if k.strip().lower() == "dbname":
+                return v.strip()
+    return ""
+
+
+def _is_safe_test_dbname(dbname: str) -> bool:
+    """Strictly require dbname to be named '*_test' or 'test_*' (S5)."""
+    name = (dbname or "").strip().lower()
+    if not name:
+        return False
+    return name.endswith("_test") or name.startswith("test_")
+
 
 _DATABASE_URL = os.environ.get("TGDOWN_TEST_DATABASE_URL", "").strip()
 if _DATABASE_URL:
-    # 安全约束：测试套件会 TRUNCATE 表，只允许指向独立测试库（库名必须含 test）。
-    # 严禁用 DATABASE_URL 指向生产库，否则测试清空线上数据。
-    from urllib.parse import urlparse as _up
-    _dbname = (_up(_DATABASE_URL).path or "").lstrip("/")
-    if "test" not in _dbname.lower():
-        print(f"[FATAL] TGDOWN_TEST_DATABASE_URL points to non-test database '{_dbname}', refusing to run destructive PG tests.")
+    # 安全约束 (S5)：测试套件会 TRUNCATE 表，只允许指向独立测试库（严格 *_test / test_*）。
+    # 严禁用 TGDOWN_TEST_DATABASE_URL 指向生产库，否则测试清空线上数据。
+    _dbname = _extract_pg_dbname(_DATABASE_URL)
+    if not _is_safe_test_dbname(_dbname):
+        print(
+            f"[FATAL] TGDOWN_TEST_DATABASE_URL points to non-test database '{_dbname}' "
+            f"(must match *_test or test_*), refusing to run destructive PG tests."
+        )
         raise SystemExit(2)
 
 
-@unittest.skipUnless(_DATABASE_URL, "DATABASE_URL not set; skipping PostgreSQL backend tests")
+@unittest.skipUnless(_DATABASE_URL, "TGDOWN_TEST_DATABASE_URL not set; skipping PostgreSQL backend tests")
 class TestPostgresBackend(StorageContractMixin, unittest.TestCase):
-    """Contract + PG-specific concurrency/migration tests (runs when DATABASE_URL is provided)."""
+    """Contract + PG-specific concurrency/migration tests (runs when TGDOWN_TEST_DATABASE_URL is provided)."""
 
     def setUp(self):
         from module.storage.pg_backend import PostgresStorageBackend
@@ -604,6 +1213,16 @@ class TestPostgresBackend(StorageContractMixin, unittest.TestCase):
     def _truncate_all(self):
         def _clean(conn):
             with conn.cursor() as cur:
+                # S5 二次断言：执行 TRUNCATE 前向服务端核实 current_database()
+                cur.execute("SELECT current_database() AS db")
+                row = cur.fetchone()
+                cur_db = str((row or {}).get("db") or "")
+                if not _is_safe_test_dbname(cur_db):
+                    print(
+                        f"[FATAL] Refusing to TRUNCATE non-test database current_database()='{cur_db}' "
+                        f"(must match *_test or test_*)."
+                    )
+                    raise SystemExit(2)
                 cur.execute("TRUNCATE TABLE tgdown_tasks, tgdown_task_counter, tgdown_chat_meta RESTART IDENTITY")
             conn.commit()
         self.backend._exec_with_retry(_clean, retry_once=False)
@@ -675,5 +1294,5 @@ class TestPostgresBackend(StorageContractMixin, unittest.TestCase):
 
 if __name__ == "__main__":
     if not _DATABASE_URL:
-        print("[INFO] DATABASE_URL not set — running FileBackend + Factory/Facade tests (PG tests will be skipped).")
+        print("[INFO] TGDOWN_TEST_DATABASE_URL not set — running FileBackend + Factory/Facade tests (PG tests will be skipped).")
     unittest.main(verbosity=2)

@@ -58,6 +58,7 @@ WHITELIST_MODULE_FILES: Sequence[str] = (
     "module/get_chat_history_v2.py",
     "module/language.py",
     "module/pyrogram_extension.py",
+    "module/runtime.py",
     "module/send_media_group_v2.py",
     "module/task_store.py",
     "module/web.py",
@@ -65,9 +66,30 @@ WHITELIST_MODULE_FILES: Sequence[str] = (
 
 # Explicit subdirectories allowed to sync (filtered against forbidden rules)
 WHITELIST_DIRS: Sequence[str] = (
+    "module/patches",
+    "module/storage",
     "module/templates",
     "module/static",
     "utils",
+)
+
+# Explicit operational scripts allowed to sync (migration tooling)
+WHITELIST_SCRIPT_FILES: Sequence[str] = (
+    "scripts/migrate_json_to_pg.py",
+)
+
+# Critical files asserted to exist in the resolved deploy set (S3 guard)
+REQUIRED_CRITICAL_FILES: Sequence[str] = (
+    "media_downloader.py",
+    "Dockerfile",
+    "requirements.txt",
+    "module/runtime.py",
+    "module/patches/pyrogram_patches.py",
+    "module/storage/__init__.py",
+    "module/storage/base.py",
+    "module/storage/file_backend.py",
+    "module/storage/pg_backend.py",
+    "module/storage/migrations/001_init.sql",
 )
 
 # Hard-blocked path components & filenames (defense-in-depth)
@@ -138,16 +160,19 @@ def collect_whitelist_files(repo_root: Path) -> List[Path]:
         selected.append(rel)
 
     for rel_str in WHITELIST_ROOT_FILES:
-        if (repo_root / rel_str).is_file():
-            _add(rel_str)
+        _add(rel_str)
 
     for rel_str in WHITELIST_MODULE_FILES:
+        _add(rel_str)
+
+    for rel_str in WHITELIST_SCRIPT_FILES:
         _add(rel_str)
 
     for dir_rel in WHITELIST_DIRS:
         base = repo_root / dir_rel
         if not base.is_dir():
-            continue
+            raise FileNotFoundError(f"Whitelisted directory not found: {dir_rel}")
+        dir_count = 0
         for root, dirs, files in os.walk(base):
             # Prune forbidden directories in place
             dirs[:] = sorted(d for d in dirs if d not in FORBIDDEN_NAMES)
@@ -157,9 +182,18 @@ def collect_whitelist_files(repo_root: Path) -> List[Path]:
                 if _is_forbidden(rel_f):
                     continue
                 norm = rel_f.as_posix()
+                dir_count += 1
                 if norm not in seen:
                     seen.add(norm)
                     selected.append(rel_f)
+        if dir_count == 0:
+            raise FileNotFoundError(f"Whitelisted directory contains no deployable files: {dir_rel}")
+
+    missing_critical = [p for p in REQUIRED_CRITICAL_FILES if p not in seen]
+    if missing_critical:
+        raise FileNotFoundError(
+            f"Deploy whitelist missing critical files: {', '.join(missing_critical)}"
+        )
 
     return sorted(selected, key=lambda p: p.as_posix())
 

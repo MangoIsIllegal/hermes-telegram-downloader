@@ -14,7 +14,7 @@ import datetime as dt
 import os
 import time
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Set, Tuple, TypeVar
+from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple, TypeVar
 
 from module.storage.base import (
     StorageError,
@@ -180,6 +180,7 @@ class PostgresStorageBackend:
             if auto_migrate:
                 self._run_migrations()
             self._self_check()
+            self._sync_id_sequence()
             logger.info(f"PostgresStorageBackend ready: {self.safe_dsn_summary()}")
         except Exception:
             try:
@@ -212,6 +213,21 @@ class PostgresStorageBackend:
                     raise StorageError("tgdown_schema_migrations is empty or uninitialized")
                 cur.execute("SELECT id FROM tgdown_tasks LIMIT 1")
                 cur.fetchall()
+
+    def _sync_id_sequence(self) -> None:
+        """Ensure BIGSERIAL sequence is at least MAX(id) on startup (S2)."""
+        with self._pool.connection(timeout=float(self._cfg.get("connect_timeout", 5))) as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT setval(
+                        pg_get_serial_sequence('tgdown_tasks', 'id'),
+                        GREATEST((SELECT COALESCE(MAX(id), 1) FROM tgdown_tasks), 1),
+                        (SELECT EXISTS (SELECT 1 FROM tgdown_tasks))
+                    )
+                    """
+                )
+            conn.commit()
 
     def close(self) -> None:
         if self._pool is not None:
@@ -319,29 +335,63 @@ class PostgresStorageBackend:
         )
 
     @staticmethod
-    def _build_identifier_where(identifier: str) -> Tuple[str, List[Any]]:
-        """Build parameterized WHERE clause matching id, display_id, or (chat_id, message_id)."""
+    def _resolve_matching_ids(
+        cur: Any,
+        identifier: str,
+        allowed_statuses: Optional[Sequence[str]] = None,
+    ) -> List[int]:
+        """Resolve task row id(s) with explicit precedence (S4):
+        1. Composite key '<chat_id>_<msg_id>' -> exact (chat_id, message_id) match.
+        2. Numeric identifier -> exact primary key id FIRST; only if none found,
+           fall back to display_id, then extra_data->>'legacy_task_id'.
+        3. Non-numeric identifier (e.g. 'MMDD-N') -> display_id FIRST,
+           then extra_data->>'legacy_task_id'.
+        Optional allowed_statuses restricts matching strictly to the given states.
+        """
         ident = str(identifier).strip()
-        clauses: List[str] = []
-        params: List[Any] = []
+        if not ident:
+            return []
 
-        id_int = safe_int(ident)
-        if id_int is not None:
-            clauses.append("id = %s")
-            params.append(id_int)
+        status_sql = ""
+        status_params: List[Any] = []
+        if allowed_statuses is not None:
+            st_list = list(allowed_statuses)
+            if not st_list:
+                return []
+            status_sql = " AND status = ANY(%s::text[])"
+            status_params = [st_list]
+
+        order_sql = (
+            " ORDER BY CASE status "
+            "WHEN 'downloading' THEN 1 WHEN 'fetching' THEN 2 WHEN 'pending' THEN 3 "
+            "WHEN 'failed' THEN 4 WHEN 'completed' THEN 5 ELSE 6 END, updated_at DESC, id DESC"
+        )
+
+        def _query(where_clause: str, params: List[Any]) -> List[int]:
+            cur.execute(
+                f"SELECT id FROM tgdown_tasks WHERE {where_clause}{status_sql}{order_sql}",
+                [*params, *status_params],
+            )
+            return [int(r["id"]) for r in cur.fetchall()]
 
         parsed_ckey = parse_composite_key(ident)
         if parsed_ckey is not None:
-            clauses.append("(chat_id = %s AND message_id = %s)")
-            params.extend([parsed_ckey[0], parsed_ckey[1]])
+            return _query("chat_id = %s AND message_id = %s", [parsed_ckey[0], parsed_ckey[1]])
 
-        clauses.append("display_id = %s")
-        params.append(ident)
+        id_int = safe_int(ident)
+        if id_int is not None:
+            ids = _query("id = %s", [id_int])
+            if ids:
+                return ids
+            ids = _query("display_id = %s", [ident])
+            if ids:
+                return ids
+            return _query("extra_data->>'legacy_task_id' = %s", [ident])
 
-        clauses.append("extra_data->>'legacy_task_id' = %s")
-        params.append(ident)
-
-        return "(" + " OR ".join(clauses) + ")", params
+        ids = _query("display_id = %s", [ident])
+        if ids:
+            return ids
+        return _query("extra_data->>'legacy_task_id' = %s", [ident])
 
     # ------------------------------------------------------------------
     # Display ID Counter
@@ -404,6 +454,19 @@ class PostgresStorageBackend:
 
         return self._exec_with_retry(_op)
 
+    def next_task_id(self) -> int:
+        """Allocate next internal task_id directly from PG BIGSERIAL sequence (single source, S2)."""
+        def _op(conn: Any) -> int:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT nextval(pg_get_serial_sequence('tgdown_tasks', 'id')) AS next_id"
+                )
+                row = cur.fetchone()
+            conn.commit()
+            return int(row["next_id"])
+
+        return self._exec_with_retry(_op, retry_once=False)
+
     # ------------------------------------------------------------------
     # Task Writes & State Machine
     # ------------------------------------------------------------------
@@ -438,11 +501,16 @@ class PostgresStorageBackend:
             try:
                 with conn.cursor() as cur:
                     if replace_task_id is not None:
-                        w_sql, w_params = self._build_identifier_where(str(replace_task_id))
-                        cur.execute(
-                            f"DELETE FROM tgdown_tasks WHERE {w_sql} AND status IN ('pending', 'fetching', 'downloading')",
-                            w_params,
+                        rep_ids = self._resolve_matching_ids(
+                            cur,
+                            str(replace_task_id),
+                            allowed_statuses=("pending", "fetching", "downloading"),
                         )
+                        if rep_ids:
+                            cur.execute(
+                                "DELETE FROM tgdown_tasks WHERE id = ANY(%s::bigint[])",
+                                (rep_ids,),
+                            )
 
                     if explicit_id is not None and explicit_id > 0:
                         cur.execute(
@@ -493,14 +561,27 @@ class PostgresStorageBackend:
                             ),
                         )
                         row = cur.fetchone()
+                        # Monotonic sequence advance ONLY: never rewind BIGSERIAL below
+                        # an already-allocated value from concurrent next_task_id() calls.
                         cur.execute(
                             """
                             SELECT setval(
                                 pg_get_serial_sequence('tgdown_tasks', 'id'),
-                                GREATEST((SELECT COALESCE(MAX(id), 1) FROM tgdown_tasks), 1),
+                                %s,
                                 TRUE
                             )
-                            """
+                            WHERE %s > COALESCE(
+                                (
+                                    SELECT s.last_value
+                                    FROM pg_sequences s
+                                    JOIN pg_class c ON c.relname = s.sequencename
+                                    JOIN pg_namespace n ON n.oid = c.relnamespace AND n.nspname = s.schemaname
+                                    WHERE c.oid = pg_get_serial_sequence('tgdown_tasks', 'id')::regclass
+                                ),
+                                0
+                            )
+                            """,
+                            (explicit_id, explicit_id),
                         )
                     else:
                         cur.execute(
@@ -554,10 +635,22 @@ class PostgresStorageBackend:
                 return self._row_to_record(row) if row else None
             except self._UniqueViolation as uv:
                 conn.rollback()
-                logger.warning(
-                    f"create_task skipped (unique constraint) chat={task.chat_id} msg={msg_id}: {uv}"
+                constraint_name = getattr(getattr(uv, "diag", None), "constraint_name", "") or ""
+                if (
+                    constraint_name == "uq_tgdown_tasks_active_chat_msg"
+                    or (not constraint_name and "uq_tgdown_tasks_active_chat_msg" in str(uv))
+                ):
+                    logger.warning(
+                        f"create_task skipped (duplicate active task) chat={task.chat_id} msg={msg_id}: {uv}"
+                    )
+                    return None
+                logger.error(
+                    f"create_task unique constraint conflict ({constraint_name or 'unknown'}) "
+                    f"id={explicit_id} chat={task.chat_id} msg={msg_id}: {uv}"
                 )
-                return None
+                raise StorageError(
+                    f"create_task unique constraint conflict ({constraint_name or 'unknown'}): {uv}"
+                ) from uv
 
         return self._exec_with_retry(_op, retry_once=False)
 
@@ -608,22 +701,27 @@ class PostgresStorageBackend:
         file_name: str = "",
         total_size: int = 0,
     ) -> None:
-        w_sql, w_params = self._build_identifier_where(str(task_id))
-
         def _op(conn: Any) -> None:
             with conn.cursor() as cur:
+                ids = self._resolve_matching_ids(
+                    cur,
+                    str(task_id),
+                    allowed_statuses=("pending", "fetching", "downloading"),
+                )
+                if not ids:
+                    return
                 cur.execute(
-                    f"""
+                    """
                     UPDATE tgdown_tasks
                     SET status = 'downloading',
                         started_at = COALESCE(started_at, NOW()),
                         file_name = CASE WHEN %s <> '' THEN %s ELSE file_name END,
                         total_size = CASE WHEN %s > 0 THEN %s ELSE total_size END,
                         updated_at = NOW()
-                    WHERE {w_sql}
+                    WHERE id = ANY(%s::bigint[])
                       AND status IN ('pending', 'fetching', 'downloading')
                     """,
-                    [file_name, file_name, int(total_size or 0), int(total_size or 0), *w_params],
+                    (file_name, file_name, int(total_size or 0), int(total_size or 0), ids),
                 )
             conn.commit()
 
@@ -632,38 +730,45 @@ class PostgresStorageBackend:
     def update_download_state(self, task_id: Any, state: str) -> None:
         if state not in ("pending", "fetching", "downloading", "interrupted", "cancelled"):
             return
-        w_sql, w_params = self._build_identifier_where(str(task_id))
 
         def _op(conn: Any) -> None:
             with conn.cursor() as cur:
+                ids = self._resolve_matching_ids(
+                    cur,
+                    str(task_id),
+                    allowed_statuses=("pending", "fetching", "downloading", "interrupted", "cancelled"),
+                )
+                if not ids:
+                    return
                 cur.execute(
-                    f"""
+                    """
                     UPDATE tgdown_tasks
                     SET status = %s,
                         started_at = CASE WHEN %s IN ('fetching', 'downloading') THEN COALESCE(started_at, NOW()) ELSE started_at END,
                         updated_at = NOW()
-                    WHERE {w_sql}
+                    WHERE id = ANY(%s::bigint[])
                       AND status NOT IN ('completed', 'failed')
                     """,
-                    [state, state, *w_params],
+                    (state, state, ids),
                 )
             conn.commit()
 
         self._exec_with_retry(_op)
 
     def update_scan_cursor(self, task_id: Any, last_message_id: int) -> None:
-        w_sql, w_params = self._build_identifier_where(str(task_id))
-
         def _op(conn: Any) -> None:
             with conn.cursor() as cur:
+                ids = self._resolve_matching_ids(cur, str(task_id))
+                if not ids:
+                    return
                 cur.execute(
-                    f"""
+                    """
                     UPDATE tgdown_tasks
                     SET last_message_id = GREATEST(last_message_id, %s),
                         updated_at = NOW()
-                    WHERE {w_sql}
+                    WHERE id = ANY(%s::bigint[])
                     """,
-                    [int(last_message_id), *w_params],
+                    (int(last_message_id), ids),
                 )
             conn.commit()
 
@@ -689,7 +794,9 @@ class PostgresStorageBackend:
 
         def _op(conn: Any) -> None:
             with conn.cursor() as cur:
-                updated = False
+                completed_id: Optional[int] = None
+                resolved_cid = int(chat_id) if chat_id else 0
+                resolved_mid = msg_id
                 # 1. Try updating exact single-message row by task_id
                 tid_int = safe_int(task_id)
                 if tid_int is not None:
@@ -707,6 +814,7 @@ class PostgresStorageBackend:
                             updated_at = NOW()
                         WHERE id = %s
                           AND task_type NOT IN ('batch_download', 'forward')
+                        RETURNING id, chat_id, message_id
                         """,
                         (
                             fpath, fpath, fpath, fpath,
@@ -715,10 +823,16 @@ class PostgresStorageBackend:
                             started_dt, completed_dt, tid_int,
                         ),
                     )
-                    updated = cur.rowcount > 0
+                    r1 = cur.fetchone()
+                    if r1:
+                        completed_id = int(r1["id"])
+                        if not resolved_cid:
+                            resolved_cid = int(r1["chat_id"] or 0)
+                        if resolved_mid is None:
+                            resolved_mid = r1.get("message_id")
 
                 # 2. Fallback: update active row matching (chat_id, message_id)
-                if not updated and chat_id and msg_id is not None:
+                if completed_id is None and resolved_cid and resolved_mid is not None:
                     cur.execute(
                         """
                         UPDATE tgdown_tasks
@@ -734,6 +848,7 @@ class PostgresStorageBackend:
                             updated_at = NOW()
                         WHERE chat_id = %s AND message_id = %s
                           AND status IN ('pending', 'fetching', 'downloading')
+                        RETURNING id
                         """,
                         (
                             display_id or "", display_id or "",
@@ -741,13 +856,15 @@ class PostgresStorageBackend:
                             int(total_size or 0), int(total_size or 0),
                             chat_title or "", chat_title or "",
                             started_dt, completed_dt,
-                            int(chat_id), int(msg_id),
+                            int(resolved_cid), int(resolved_mid),
                         ),
                     )
-                    updated = cur.rowcount > 0
+                    r2 = cur.fetchone()
+                    if r2:
+                        completed_id = int(r2["id"])
 
                 # 3. Insert new completed row (e.g. config chat / batch child message)
-                if not updated and chat_id:
+                if completed_id is None and resolved_cid:
                     cur.execute(
                         """
                         INSERT INTO tgdown_tasks (
@@ -761,11 +878,12 @@ class PostgresStorageBackend:
                             %s, %s, %s,
                             COALESCE(%s, NOW()), COALESCE(%s, NOW()), %s, NOW()
                         )
+                        RETURNING id
                         """,
                         (
-                            display_id or (f"{chat_id}_{msg_id}" if msg_id is not None else str(task_id or "completed")),
-                            int(chat_id),
-                            msg_id,
+                            display_id or (f"{resolved_cid}_{resolved_mid}" if resolved_mid is not None else str(task_id or "completed")),
+                            int(resolved_cid),
+                            resolved_mid,
                             chat_title or "",
                             fpath,
                             fpath,
@@ -775,30 +893,37 @@ class PostgresStorageBackend:
                             completed_dt,
                         ),
                     )
+                    r3 = cur.fetchone()
+                    if r3:
+                        completed_id = int(r3["id"])
+
+                # 4. Deduplicate older completed rows for the same (chat_id, message_id)
+                # to match FileStorageBackend's overwrite-by-(chat_id, msg_id) semantics.
+                if completed_id is not None and resolved_cid and resolved_mid is not None:
+                    cur.execute(
+                        """
+                        DELETE FROM tgdown_tasks
+                        WHERE chat_id = %s AND message_id = %s
+                          AND status = 'completed'
+                          AND id <> %s
+                        """,
+                        (int(resolved_cid), int(resolved_mid), completed_id),
+                    )
             conn.commit()
 
         self._exec_with_retry(_op)
 
     def complete_bot_task(self, task_id: Any) -> None:
-        w_sql, w_params = self._build_identifier_where(str(task_id))
+        """Remove active bot task without writing status='completed' (S1).
 
-        def _op(conn: Any) -> None:
-            with conn.cursor() as cur:
-                cur.execute(
-                    f"""
-                    UPDATE tgdown_tasks
-                    SET status = 'completed',
-                        is_paused = FALSE,
-                        completed_at = COALESCE(completed_at, NOW()),
-                        updated_at = NOW()
-                    WHERE {w_sql}
-                      AND status IN ('pending', 'fetching', 'downloading')
-                    """,
-                    w_params,
-                )
-            conn.commit()
-
-        self._exec_with_retry(_op)
+        Aligns strictly with FileStorageBackend.complete_bot_task(): only
+        mark_completed() after verified file finalization may write
+        status='completed'. Skipped, cancelled, stopped, zombie, or batch/forward
+        parent tasks must never pollute completed history or statistics.
+        """
+        removed = self.remove_bot_task(task_id)
+        if removed:
+            logger.info(f"Removed active bot task {task_id} from postgres storage")
 
     def mark_failed(
         self,
@@ -912,16 +1037,18 @@ class PostgresStorageBackend:
 
     def retry_failed(self, identifier: str) -> Optional[TaskRecord]:
         """Atomically transition a failed task directly back to pending (NO retry_ fake tasks)."""
-        w_sql, w_params = self._build_identifier_where(identifier)
 
         def _op(conn: Any) -> Optional[TaskRecord]:
             try:
                 with conn.cursor() as cur:
+                    ids = self._resolve_matching_ids(cur, identifier, allowed_statuses=("failed",))
+                    if not ids:
+                        return None
                     cur.execute(
-                        f"""
+                        """
                         WITH target AS (
                             SELECT id FROM tgdown_tasks
-                            WHERE {w_sql} AND status = 'failed'
+                            WHERE id = ANY(%s::bigint[]) AND status = 'failed'
                             ORDER BY failed_at DESC NULLS LAST, id DESC
                             LIMIT 1
                             FOR UPDATE
@@ -939,7 +1066,7 @@ class PostgresStorageBackend:
                         WHERE t.id = target.id
                         RETURNING t.*
                         """,
-                        w_params,
+                        (ids,),
                     )
                     row = cur.fetchone()
                 conn.commit()
@@ -999,18 +1126,23 @@ class PostgresStorageBackend:
     # ------------------------------------------------------------------
 
     def pause_task(self, identifier: str) -> bool:
-        w_sql, w_params = self._build_identifier_where(identifier)
-
         def _op(conn: Any) -> bool:
             with conn.cursor() as cur:
+                ids = self._resolve_matching_ids(
+                    cur,
+                    identifier,
+                    allowed_statuses=("pending", "fetching", "downloading"),
+                )
+                if not ids:
+                    return False
                 cur.execute(
-                    f"""
+                    """
                     UPDATE tgdown_tasks
                     SET is_paused = TRUE, paused_at = NOW(), updated_at = NOW()
-                    WHERE {w_sql}
+                    WHERE id = ANY(%s::bigint[])
                       AND status IN ('pending', 'fetching', 'downloading')
                     """,
-                    w_params,
+                    (ids,),
                 )
                 affected = cur.rowcount
             conn.commit()
@@ -1019,18 +1151,23 @@ class PostgresStorageBackend:
         return self._exec_with_retry(_op)
 
     def resume_task(self, identifier: str) -> bool:
-        w_sql, w_params = self._build_identifier_where(identifier)
-
         def _op(conn: Any) -> bool:
             with conn.cursor() as cur:
+                ids = self._resolve_matching_ids(
+                    cur,
+                    identifier,
+                    allowed_statuses=("pending", "fetching", "downloading", "interrupted"),
+                )
+                if not ids:
+                    return False
                 cur.execute(
-                    f"""
+                    """
                     UPDATE tgdown_tasks
                     SET is_paused = FALSE, paused_at = NULL, updated_at = NOW()
-                    WHERE {w_sql}
+                    WHERE id = ANY(%s::bigint[])
                       AND is_paused = TRUE
                     """,
-                    w_params,
+                    (ids,),
                 )
                 affected = cur.rowcount
             conn.commit()
@@ -1039,19 +1176,24 @@ class PostgresStorageBackend:
         return self._exec_with_retry(_op)
 
     def is_paused(self, identifier: str) -> bool:
-        w_sql, w_params = self._build_identifier_where(identifier)
-
         def _op(conn: Any) -> bool:
             with conn.cursor() as cur:
+                ids = self._resolve_matching_ids(
+                    cur,
+                    identifier,
+                    allowed_statuses=("pending", "fetching", "downloading"),
+                )
+                if not ids:
+                    return False
                 cur.execute(
-                    f"""
+                    """
                     SELECT 1 FROM tgdown_tasks
-                    WHERE {w_sql}
+                    WHERE id = ANY(%s::bigint[])
                       AND is_paused = TRUE
                       AND status IN ('pending', 'fetching', 'downloading')
                     LIMIT 1
                     """,
-                    w_params,
+                    (ids,),
                 )
                 return cur.fetchone() is not None
 
@@ -1240,29 +1382,22 @@ class PostgresStorageBackend:
 
         return self._exec_with_retry(_op)
 
-    def find_task(self, identifier: str) -> Optional[TaskRecord]:
-        w_sql, w_params = self._build_identifier_where(identifier)
-
+    def find_task(
+        self,
+        identifier: str,
+        *,
+        allowed_statuses: Optional[Sequence[str]] = None,
+    ) -> Optional[TaskRecord]:
         def _op(conn: Any) -> Optional[TaskRecord]:
             with conn.cursor() as cur:
+                ids = self._resolve_matching_ids(
+                    cur, identifier, allowed_statuses=allowed_statuses
+                )
+                if not ids:
+                    return None
                 cur.execute(
-                    f"""
-                    SELECT * FROM tgdown_tasks
-                    WHERE {w_sql}
-                    ORDER BY
-                        CASE status
-                            WHEN 'downloading' THEN 1
-                            WHEN 'fetching' THEN 2
-                            WHEN 'pending' THEN 3
-                            WHEN 'failed' THEN 4
-                            WHEN 'completed' THEN 5
-                            ELSE 6
-                        END,
-                        updated_at DESC,
-                        id DESC
-                    LIMIT 1
-                    """,
-                    w_params,
+                    "SELECT * FROM tgdown_tasks WHERE id = %s LIMIT 1",
+                    (ids[0],),
                 )
                 row = cur.fetchone()
             return self._row_to_record(row) if row else None
@@ -1274,17 +1409,22 @@ class PostgresStorageBackend:
     # ------------------------------------------------------------------
 
     def remove_bot_task(self, task_id: Any) -> bool:
-        w_sql, w_params = self._build_identifier_where(str(task_id))
-
         def _op(conn: Any) -> bool:
             with conn.cursor() as cur:
+                ids = self._resolve_matching_ids(
+                    cur,
+                    str(task_id),
+                    allowed_statuses=("pending", "fetching", "downloading", "interrupted"),
+                )
+                if not ids:
+                    return False
                 cur.execute(
-                    f"""
+                    """
                     DELETE FROM tgdown_tasks
-                    WHERE {w_sql}
+                    WHERE id = ANY(%s::bigint[])
                       AND status IN ('pending', 'fetching', 'downloading', 'interrupted')
                     """,
-                    w_params,
+                    (ids,),
                 )
                 removed = cur.rowcount > 0
             conn.commit()
@@ -1300,14 +1440,20 @@ class PostgresStorageBackend:
             total_deleted = 0
             with conn.cursor() as cur:
                 for tid in task_ids:
-                    w_sql, w_params = self._build_identifier_where(str(tid))
+                    ids = self._resolve_matching_ids(
+                        cur,
+                        str(tid),
+                        allowed_statuses=("pending", "fetching", "downloading", "interrupted"),
+                    )
+                    if not ids:
+                        continue
                     cur.execute(
-                        f"""
+                        """
                         DELETE FROM tgdown_tasks
-                        WHERE {w_sql}
+                        WHERE id = ANY(%s::bigint[])
                           AND status IN ('pending', 'fetching', 'downloading', 'interrupted')
                         """,
-                        w_params,
+                        (ids,),
                     )
                     total_deleted += cur.rowcount
             conn.commit()
@@ -1337,13 +1483,16 @@ class PostgresStorageBackend:
         return self._exec_with_retry(_op, retry_once=False)
 
     def remove_failed(self, identifier: str) -> bool:
-        w_sql, w_params = self._build_identifier_where(identifier)
-
         def _op(conn: Any) -> bool:
             with conn.cursor() as cur:
+                ids = self._resolve_matching_ids(
+                    cur, identifier, allowed_statuses=("failed",)
+                )
+                if not ids:
+                    return False
                 cur.execute(
-                    f"DELETE FROM tgdown_tasks WHERE {w_sql} AND status = 'failed'",
-                    w_params,
+                    "DELETE FROM tgdown_tasks WHERE id = ANY(%s::bigint[]) AND status = 'failed'",
+                    (ids,),
                 )
                 removed = cur.rowcount > 0
             conn.commit()
@@ -1359,10 +1508,14 @@ class PostgresStorageBackend:
             total = 0
             with conn.cursor() as cur:
                 for ident in identifiers:
-                    w_sql, w_params = self._build_identifier_where(str(ident))
+                    ids = self._resolve_matching_ids(
+                        cur, str(ident), allowed_statuses=("failed",)
+                    )
+                    if not ids:
+                        continue
                     cur.execute(
-                        f"DELETE FROM tgdown_tasks WHERE {w_sql} AND status = 'failed'",
-                        w_params,
+                        "DELETE FROM tgdown_tasks WHERE id = ANY(%s::bigint[]) AND status = 'failed'",
+                        (ids,),
                     )
                     total += cur.rowcount
             conn.commit()
@@ -1370,11 +1523,21 @@ class PostgresStorageBackend:
 
         return self._exec_with_retry(_op, retry_once=False)
 
-    def delete_task(self, identifier: str) -> Optional[TaskRecord]:
-        deleted = self.batch_delete([identifier])
+    def delete_task(
+        self,
+        identifier: str,
+        *,
+        allowed_statuses: Optional[Sequence[str]] = None,
+    ) -> Optional[TaskRecord]:
+        deleted = self.batch_delete([identifier], allowed_statuses=allowed_statuses)
         return deleted[0] if deleted else None
 
-    def batch_delete(self, identifiers: List[str]) -> List[TaskRecord]:
+    def batch_delete(
+        self,
+        identifiers: List[str],
+        *,
+        allowed_statuses: Optional[Sequence[str]] = None,
+    ) -> List[TaskRecord]:
         if not identifiers:
             return []
 
@@ -1385,11 +1548,21 @@ class PostgresStorageBackend:
                     s = str(ident).strip()
                     if not s:
                         continue
-                    w_sql, w_params = self._build_identifier_where(s)
-                    cur.execute(
-                        f"DELETE FROM tgdown_tasks WHERE {w_sql} RETURNING *",
-                        w_params,
+                    ids = self._resolve_matching_ids(
+                        cur, s, allowed_statuses=allowed_statuses
                     )
+                    if not ids:
+                        continue
+                    if allowed_statuses is not None:
+                        cur.execute(
+                            "DELETE FROM tgdown_tasks WHERE id = ANY(%s::bigint[]) AND status = ANY(%s::text[]) RETURNING *",
+                            (ids, list(allowed_statuses)),
+                        )
+                    else:
+                        cur.execute(
+                            "DELETE FROM tgdown_tasks WHERE id = ANY(%s::bigint[]) RETURNING *",
+                            (ids,),
+                        )
                     rows = cur.fetchall()
                     for r in rows:
                         deleted.append(self._row_to_record(r))

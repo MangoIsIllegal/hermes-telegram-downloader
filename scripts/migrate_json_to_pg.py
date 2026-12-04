@@ -135,8 +135,9 @@ def load_json_sources(log_dir: Path) -> MigrationPayload:
     # 2. paused identifiers
     payload.paused_identifiers = {str(x).strip() for x in paused if x is not None and str(x).strip()}
 
-    # 3. completed history (deduped by (chat_id, msg_id) matching FileBackend semantics)
-    seen_completed: Set[str] = set()
+    # 3. completed history (deduped by (chat_id, msg_id) with last-wins semantics
+    # matching FileStorageBackend.reload(), L17)
+    completed_by_key: Dict[str, Dict[str, Any]] = {}
     for item in history.get("completed", []) or []:
         if not isinstance(item, dict):
             continue
@@ -145,15 +146,12 @@ def load_json_sources(log_dir: Path) -> MigrationPayload:
         if cid is None or mid is None:
             continue
         lkey = f"json:completed:{cid}:{mid}"
-        if lkey in seen_completed:
-            continue
-        seen_completed.add(lkey)
         disp = str(item.get("task_id_display") or item.get("task_id") or f"{cid}_{mid}")
         _track_display_seq(payload.max_imported_display_seq, disp)
         fname = str(item.get("file_name") or "")
         start_ts = float(item.get("start_time") or 0)
         end_ts = float(item.get("end_time") or start_ts or 0)
-        payload.completed.append({
+        completed_by_key[lkey] = {
             "legacy_key": lkey,
             "display_id": disp,
             "task_type": "direct",
@@ -173,7 +171,8 @@ def load_json_sources(log_dir: Path) -> MigrationPayload:
             "completed_at": _ts_to_dt(end_ts),
             "failed_at": None,
             "extra_data": {"legacy_task_id": str(item.get("task_id", ""))} if item.get("task_id") else {},
-        })
+        }
+    payload.completed = list(completed_by_key.values())
 
     # 4. failed downloads
     seen_failed: Set[str] = set()

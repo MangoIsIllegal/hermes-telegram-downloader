@@ -1294,8 +1294,8 @@ async def _report_bot_status(
             if not immediate_reply:
                 total = 0
                 weighted = 0
-                if node.chat_id in download_result:
-                    for idx, value in download_result[node.chat_id].items():
+                if norm_chat_id in download_result:
+                    for idx, value in download_result[norm_chat_id].items():
                         tid = str(value.get("task_id", ""))
                         if tid == str(node.task_id) or tid == str(node.task_id_display):
                             ts = value.get("total_size", 0)

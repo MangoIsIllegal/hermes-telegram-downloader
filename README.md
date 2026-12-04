@@ -58,12 +58,12 @@
 
 ### Task Management
 
-- **Task persistence** — all download/forward tasks written to `log/bot_tasks.json`, survive container restarts
-- **Crash recovery** — incomplete tasks re-enter pending queue on restart, consumed one by one
-- **Task ID** — `MMDD-N` format (e.g. `0628-1`), resets daily, persistent counter
-- **Pending queue** — tasks enter pending state first, fed to workers by consumer loop; queued state distinguishes tasks waiting for worker pickup
+- **Task persistence** — all download/forward tasks persisted via `module/storage/` (`file` JSON or `postgres`), survive container restarts
+- **Crash recovery** — single-message incomplete tasks re-enter pending queue on restart; batch/forward tasks marked `interrupted`
+- **Task ID** — `MMDD-N` format (e.g. `0628-1`), resets daily, atomic persistent counter
+- **Pending queue** — tasks enter `pending` first, claimed one by one via `claim_next_pending()` (PostgreSQL `FOR UPDATE SKIP LOCKED`) and fed to workers by the 2s consumer loop
 - **Download progress persistence** — auto-saves `last_read_message_id` every 50 messages, no progress loss on interruption
-- **Download history** — completed/failed records in `log/download_history.json`
+- **Download history** — completed/failed records stored via unified storage backend (`log/download_history.json` or PostgreSQL `tgdown_tasks`)
 - **Manual stop** — stopped tasks' incomplete files recorded as failed (reason: manually stopped)
 
 ### FLOOD_WAIT Handling
@@ -129,20 +129,15 @@
 │               ▼                                      │
 │  ┌────────────────────────────┐                      │
 │  │  Pending Consumer Loop     │                      │
-│  │  (every 5s, fill workers)  │                      │
+│  │  (every 2s, fill workers)  │                      │
 │  └────────────┬───────────────┘                      │
 │               │                                      │
 │               ▼                                      │
-│  ┌────────────────────────────┐                      │
-│  │  task_store.py             │                      │
-│  │  log/bot_tasks.json        │                      │
-│  │  log/task_counter.json     │                      │
-│  └────────────────────────────┘                      │
-│                                                       │
-│  ┌────────────────────────────┐                      │
-│  │  download_stat.py          │                      │
-│  │  log/download_history.json │                      │
-│  └────────────────────────────┘                      │
+│  ┌───────────────────────────────────────┐           │
+│  │  Unified Storage (module/storage/)    │           │
+│  │  ├─ FileBackend: ./log/*.json         │           │
+│  │  └─ PostgresBackend: tgdown_tasks     │           │
+│  └───────────────────────────────────────┘           │
 │                                                       │
 │  ┌────────────────────────────┐                      │
 │  │  Downloads / Sessions      │                      │
@@ -154,25 +149,25 @@
 
 ### Core Flow
 
-1. **User sends command** → Bot handler creates TaskNode → `save_task()` persists → `add_download_task()` enqueues
+1. **User sends command** → Bot handler creates `TaskNode` → `save_task()` persists (`pending`) → consumer claims & enqueues via `add_download_task()`
 2. **Worker dequeues** → `download_task()` → `download_media()` → Pyrogram download
-3. **Progress callback** → `update_download_status()` updates `_download_result` → 20% milestone triggers Bot notification
-4. **Download complete** → `complete_task()` removes from store → `save_downloads()` writes history
-5. **Download failed** → `add_failed_download()` records to failed list → WebUI retry available
-6. **Container restart** → `recover_tasks()` reads incomplete tasks → resets all to pending → consumer loop feeds workers
+3. **Progress callback** → `update_download_status()` updates in-memory `_download_result` → 20% milestone triggers Bot notification
+4. **Download complete** → file size verified & finalized → `record_completed_download()` persists `completed` → `complete_task()` cleans active tracking
+5. **Download failed** → `add_failed_download()` persists `failed` → WebUI retry available
+6. **Container restart** → `recover_interrupted_tasks()` resets single-message tasks to `pending` (and batch/forward to `interrupted`) → 2s consumer loop feeds workers
 
 ### Pending Consumer
 
-On restart, all incomplete tasks enter the pending queue instead of resuming directly. This prevents FLOOD_WAIT storms from 100+ tasks resuming simultaneously.
+On restart, all incomplete single-message tasks enter the `pending` queue instead of resuming directly. This prevents FLOOD_WAIT storms from 100+ tasks resuming simultaneously.
 
 ```
-pending task → _consume_one_pending() → get_messages(300s timeout)
-    ├─ success → create placeholder → add_download_task() → worker downloads
-    ├─ FloodWait → global cooldown → task stays pending → notify user
-    ├─ timeout → record as failed → remove pending
-    └─ other error → record as failed → remove pending
+pending task → claim_next_pending() (pending -> fetching) → get_messages(300s timeout)
+    ├─ success → create placeholder → add_download_task() → mark_downloading() → worker downloads
+    ├─ FloodWait / FloodPremiumWait → global cooldown → release back to pending → notify user
+    ├─ timeout / network error → exponential backoff (60s..600s) → release back to pending (never fails on network)
+    └─ permanent error / deleted msg → record as failed → remove from active queue
 
-_pending_consumer_loop() every 5s:
+_pending_consumer_loop() every 2s:
     └─ fill up to max_download_task pending tasks into worker queue
 ```
 
@@ -414,12 +409,15 @@ TGDOWN_TEST_DATABASE_URL='postgresql://tgdown@127.0.0.1:5432/tgdown_test' TGDOWN
 | `/get_flood_wait` | GET | FloodWait cooldown status + remaining seconds |
 | `/get_app_version` | GET | App version |
 | `/get_storage_backend` | GET | Active storage backend (`file` / `postgres`) |
+| `/get_max_workers` | GET | Current max concurrent workers |
+| `/set_max_workers` | POST | Dynamically adjust concurrent workers (`n=1..6`) |
 | `/check_file_exists` | POST | Check if local file exists for a completed task |
 | `/set_download_state` | POST | Global pause/resume (`state=pause` / `state=continue`) |
 | `/pause_task` | POST | Pause a task |
-| `/resume_task` | POST | Resume a task |
-| `/delete_task` | POST | Delete a task (active or failed) |
-| `/batch_delete` | POST | Batch delete (JSON: `{"task_ids": [...]}`) |
+| `/resume_task` | POST | Resume a task (active or paused pending) |
+| `/delete_task` | POST | Delete a task (supports `scope=active|pending|completed|failed`) |
+| `/batch_delete` | POST | Batch delete (JSON: `{"task_ids": [...], "scope": "..."}`) |
+| `/clear_completed` | POST | Clear all completed download history records |
 | `/retry_task` | POST | Retry a failed task |
 | `/batch_retry` | POST | Batch retry (JSON: `{"task_ids": [...]}`) |
 | `/remove_pending` | POST | Remove a pending task |

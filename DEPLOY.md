@@ -19,11 +19,12 @@
 
 1. 宿主机已安装 Docker 与 Docker Compose（v2 插件 `docker compose`）。
 2. 已准备 Telegram API 凭证（[my.telegram.org](https://my.telegram.org/apps) 的 `api_id`、`api_hash`）及 [@BotFather](https://t.me/BotFather) 的 `bot_token`。
-3. 基于仓库模板生成本机配置（均已在 `.gitignore` 中忽略，严禁入库）：
+3. 基于仓库模板准备本机配置（`config.yaml` 已在 `.gitignore` 中忽略，严禁入库；仓库跟踪的 `docker-compose.yaml` 仅为脱敏占位模板，本机个性化路径/代理/密码建议通过 `.env` 或已忽略的 `docker-compose.override.yaml` 覆盖，切勿将真实密钥或私密路径提交到 Git）：
 
 ```bash
 cp config.yaml.example config.yaml
-cp docker-compose.example.yaml docker-compose.yaml
+# 如需从模板重置 compose 文件：
+# cp docker-compose.example.yaml docker-compose.yaml
 ```
 
 4. 编辑 `config.yaml`，填入 `api_id`、`api_hash`、`bot_token`、`allowed_user_ids` 及下载过滤策略。

@@ -2784,7 +2784,12 @@ function pendingRowHtml(t, idx) {
   const sel = state.selected.has(t.task_id);
   const chatTxt = t.chat_title || t.chat || '';
   const tidTxt = t.task_id_display || t.task_id;
-  const waitTxt = [t.queue_label || '等待中', t.wait_time].filter(Boolean).join(' · ');
+  const isPaused = Boolean(t.is_paused);
+  const badgeCls = isPaused ? 'paused' : 'waiting';
+  const waitTxt = [t.queue_label || (isPaused ? '已暂停' : '等待中'), t.wait_time].filter(Boolean).join(' · ');
+  const resumeBtn = isPaused
+    ? `<button class="icon-btn primary-tint" data-act="resume" title="继续" aria-label="继续任务">${ICO.play}</button>`
+    : '';
   return `
     <div class="task-row${sel ? ' selected' : ''}" data-id="${esc(t.task_id)}" data-kind="pending">
       <label class="check-hit" aria-label="选择待下载任务 ${esc(tidTxt)}">
@@ -2796,7 +2801,7 @@ function pendingRowHtml(t, idx) {
           <div class="task-title" title="${esc(t.filename)}">${esc(t.filename)}</div>
         </div>
         <div class="task-meta">
-          <span class="st-badge waiting"><span class="bdot"></span>${esc(waitTxt)}</span>
+          <span class="st-badge ${badgeCls}"><span class="bdot"></span>${esc(waitTxt)}</span>
           ${chatTxt ? `<span class="meta-chip" title="${esc(chatTxt)}">${esc(chatTxt)}</span><span class="meta-sep">·</span>` : ''}
           <span class="meta-tid">task ${esc(tidTxt)}</span>
           <span class="meta-sep">·</span>
@@ -2805,6 +2810,7 @@ function pendingRowHtml(t, idx) {
       </div>
       <div class="task-nums"></div>
       <div class="task-actions">
+        ${resumeBtn}
         <button class="icon-btn danger" data-act="remove" title="移出队列" aria-label="移出队列">${ICO.remove}</button>
       </div>
     </div>`;
@@ -2841,7 +2847,7 @@ function renderPending() {
   const tasks = state.pendingTasks;
   $('#emptyPending').hidden = tasks.length > 0 || state.pendingLoading;
 
-  const sig = tasks.map(t => `${t.task_id}:${t.wait_time || ''}:${t.total_size || ''}:${t.filename || ''}`).join('|');
+  const sig = tasks.map(t => `${t.task_id}:${t.is_paused ? 1 : 0}:${t.wait_time || ''}:${t.total_size || ''}:${t.filename || ''}`).join('|');
   if (list.dataset.sig !== sig) {
     list.dataset.sig = sig;
     list.innerHTML = tasks.map(pendingRowHtml).join('');
@@ -3253,7 +3259,7 @@ async function batchDelete() {
       const d = await apiJson('/batch_delete', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ task_ids: ids })
+        body: JSON.stringify({ task_ids: ids, scope: 'pending' })
       });
       if (d && d.code === '1') {
         showToast(`已移出 ${d.deleted} 个待下载任务`);
@@ -3272,7 +3278,7 @@ async function batchDelete() {
     const d = await apiJson('/batch_delete', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ task_ids: ids })
+      body: JSON.stringify({ task_ids: ids, scope: state.tab })
     });
     if (d.code === '1') {
       showToast('已删除 ' + d.deleted + ' 个任务');
@@ -3352,7 +3358,7 @@ async function openDeleteModal(ids, isBatch) {
 
   if (!isBatch) {
     try {
-      const d = await apiJson('/check_file_exists?task_id=' + encodeURIComponent(ids[0]), { method: 'POST' });
+      const d = await apiJson('/check_file_exists?task_id=' + encodeURIComponent(ids[0]) + '&scope=completed', { method: 'POST' });
       if (d && d.code === '1') {
         dm.fileExists = !!d.exists;
         dm.filename = d.filename || '';
@@ -3425,49 +3431,63 @@ async function executeDelete() {
   if (dm.loading) return;
   closeDeleteModal();
 
+  // L14: Only optimistically remove rows from local state when backend returns code === '1'
+  let ok = false;
+  const scope = state.tab || 'completed';
+
   if (dm.isBatch) {
     try {
-      const body = { task_ids: dm.taskIds };
+      const body = { task_ids: dm.taskIds, scope };
       if (dm.deleteFile) body.delete_file = true;
       const d = await apiJson('/batch_delete', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(body)
       });
-      if (d.code === '1') {
+      if (d && d.code === '1') {
+        ok = true;
         let msg = '已删除 ' + d.deleted + ' 个任务';
         if (dm.deleteFile) msg += `（文件: 成功 ${d.files_deleted ?? 0}，不存在 ${d.files_not_found ?? 0}）`;
         showToast(msg);
       } else {
-        showToast(d.message || '删除失败', 'error');
+        showToast((d && d.message) || '删除失败', 'error');
       }
     } catch (e) {
       showToast('网络错误: ' + (e && e.message || '未知错误'), 'error');
     }
   } else {
     try {
-      let url = '/delete_task?task_id=' + encodeURIComponent(dm.taskIds[0]);
+      let url = '/delete_task?task_id=' + encodeURIComponent(dm.taskIds[0]) + '&scope=' + encodeURIComponent(scope);
       if (dm.deleteFile) url += '&delete_file=true';
       const d = await apiJson(url, { method: 'POST' });
-      if (d.code === '1') {
+      if (d && d.code === '1') {
+        ok = true;
         let msg = '任务已删除';
         if (dm.deleteFile && d.file_deleted) msg = '任务和本地文件已删除';
         else if (dm.deleteFile && d.file_error) msg = '任务已删除（文件: ' + d.file_error + '）';
         showToast(msg);
       } else {
-        showToast(d.message || '删除失败', 'error');
+        showToast((d && d.message) || '删除失败', 'error');
       }
     } catch (e) {
       showToast('网络错误: ' + (e && e.message || '未知错误'), 'error');
     }
   }
 
+  if (!ok) return;
+
   const delIds = new Set(dm.taskIds);
   dm.taskIds.forEach(id => state.selected.delete(id));
-  state.activeTasks = state.activeTasks.filter(t => !delIds.has(t.task_id));
-  state.pendingTasks = state.pendingTasks.filter(t => !delIds.has(t.task_id));
-  state.completedTasks = state.completedTasks.filter(t => !delIds.has(t.task_id));
-  state.failedTasks = state.failedTasks.filter(t => !delIds.has(t.task_id));
+  if (scope === 'active') state.activeTasks = state.activeTasks.filter(t => !delIds.has(t.task_id));
+  else if (scope === 'pending') state.pendingTasks = state.pendingTasks.filter(t => !delIds.has(t.task_id));
+  else if (scope === 'completed') state.completedTasks = state.completedTasks.filter(t => !delIds.has(t.task_id));
+  else if (scope === 'failed') state.failedTasks = state.failedTasks.filter(t => !delIds.has(t.task_id));
+  else {
+    state.activeTasks = state.activeTasks.filter(t => !delIds.has(t.task_id));
+    state.pendingTasks = state.pendingTasks.filter(t => !delIds.has(t.task_id));
+    state.completedTasks = state.completedTasks.filter(t => !delIds.has(t.task_id));
+    state.failedTasks = state.failedTasks.filter(t => !delIds.has(t.task_id));
+  }
   updateBatchBar();
 
   if (state.tab === 'active') renderActive();
@@ -3643,8 +3663,13 @@ document.addEventListener('click', async e => {
   } else if (act === 'resume') {
     try {
       const d = await apiJson('/resume_task?task_id=' + encodeURIComponent(id), { method: 'POST' });
-      if (d.code === '1') { showToast('任务已继续'); fetchActive(); }
-      else showToast(d.message || '继续失败', 'error');
+      if (d.code === '1') {
+        showToast('任务已继续');
+        fetchActive();
+        if (kind === 'pending') pollPendingRefresh();
+      } else {
+        showToast(d.message || '继续失败', 'error');
+      }
     } catch (err) { showToast('网络错误: ' + (err && err.message || '未知错误'), 'error'); }
   } else if (act === 'retry') {
     try {
@@ -3665,7 +3690,10 @@ document.addEventListener('click', async e => {
       openDeleteModal([id], false);
     } else {
       try {
-        const d = await apiJson('/delete_task?task_id=' + encodeURIComponent(id), { method: 'POST' });
+        const d = await apiJson(
+          '/delete_task?task_id=' + encodeURIComponent(id) + '&scope=' + encodeURIComponent(kind || state.tab || ''),
+          { method: 'POST' }
+        );
         if (d.code === '1') {
           showToast('任务已删除');
           state.selected.delete(id);
@@ -3782,13 +3810,12 @@ async function init() {
   function _startPollTimers() {
     _clearPollTimers();
     if (document.hidden) {
+      // L17: When tab is hidden, only keep lightweight status/flood/active polling;
+      // visibilitychange refreshes all 6 endpoints immediately when returning.
       _hiddenPollTimer = setInterval(() => {
         fetchDownloadStatus();
         fetchFloodWait();
         fetchActive();
-        pollPendingRefresh();
-        fetchFailed();
-        pollCompletedCount();
       }, 10000);
     } else {
       _fastPollTimer = setInterval(() => {

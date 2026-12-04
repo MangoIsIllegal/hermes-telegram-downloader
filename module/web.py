@@ -8,7 +8,7 @@ import secrets
 import threading
 from urllib.parse import urlparse
 
-from flask import Flask, jsonify, render_template, request
+from flask import Flask, jsonify, make_response, render_template, request
 from loguru import logger
 
 import utils
@@ -46,15 +46,9 @@ log.setLevel(logging.ERROR)
 
 _flask_app = Flask(__name__, static_folder='static', static_url_path='/static')
 _flask_app.secret_key = os.environ.get("WEB_SECRET_KEY") or secrets.token_hex(32)
-# Always reload templates from disk on each request — needed for NAS deployments
-# where index.html is updated by the deploy script without restarting the container.
-_flask_app.config["TEMPLATES_AUTO_RELOAD"] = True
-# Disable response caching for index.html so browser/proxy don't serve stale versions
-# after a deploy.
+# M12: Pure-image production mode keeps Jinja's default template cache enabled
+# for performance; auto-reload is enabled only when app.debug_web is True.
 _flask_app.config["SEND_FILE_MAX_AGE_DEFAULT"] = 0
-# Force Jinja to not cache (belt-and-suspenders: ensure auto-reload really works)
-_flask_app.jinja_env.auto_reload = True
-_flask_app.jinja_env.cache = {}
 
 
 def get_flask_app() -> Flask:
@@ -88,6 +82,8 @@ def init_web(app: Application):
     global _app
     _app = app
     if app.debug_web:
+        _flask_app.config["TEMPLATES_AUTO_RELOAD"] = True
+        _flask_app.jinja_env.auto_reload = True
         threading.Thread(target=run_web_server, daemon=True, args=(app,)).start()
     else:
         threading.Thread(
@@ -113,41 +109,114 @@ def _is_safe_download_file(file_path: str) -> bool:
         return False
 
 
-def _is_same_origin_url(url_str: str, expected_host: str) -> bool:
-    """Check whether Origin/Referer host matches the request Host."""
-    if not url_str or not expected_host:
+def _get_expected_hosts() -> set:
+    """Return allowed hostnames (request.host plus first X-Forwarded-Host behind reverse proxy)."""
+    hosts = set()
+    if request.host:
+        hosts.add(request.host.strip().lower())
+    xfh = request.headers.get("X-Forwarded-Host", "").strip()
+    if xfh:
+        first = xfh.split(",", 1)[0].strip().lower()
+        if first:
+            hosts.add(first)
+    return hosts
+
+
+def _normalize_host_for_scheme(raw_host: str, scheme: str):
+    """Normalize host[:port] for a given scheme ('http'/'https'), stripping only its default port (80/443)."""
+    host_str = (raw_host or "").strip().lower()
+    if not host_str or "/" in host_str or "@" in host_str or " " in host_str:
+        return None
+    try:
+        parsed = urlparse(f"{scheme}://{host_str}")
+        hostname = (parsed.hostname or "").lower()
+        if not hostname:
+            return None
+        port = parsed.port  # raises ValueError on invalid/out-of-range port
+    except ValueError:
+        return None
+    host_fmt = f"[{hostname}]" if ":" in hostname else hostname
+    default_port = 443 if scheme == "https" else 80
+    if port is None or port == default_port:
+        return host_fmt
+    return f"{host_fmt}:{port}"
+
+
+def _is_same_origin_url(url_str: str, expected_hosts) -> bool:
+    """Check whether Origin/Referer host matches the request Host (or X-Forwarded-Host).
+
+    Normalizes default ports per scheme (http:80, https:443) so reverse proxies forwarding
+    'X-Forwarded-Host: host:443' match browser 'Origin: https://host' without relaxing
+    non-default port enforcement.
+    """
+    if not url_str or not expected_hosts:
         return False
+    if isinstance(expected_hosts, str):
+        expected_hosts = {expected_hosts.strip().lower()}
     try:
         parsed = urlparse(url_str)
-        if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        scheme = (parsed.scheme or "").lower()
+        if scheme not in ("http", "https") or not parsed.netloc:
             return False
-        return parsed.netloc.lower() == expected_host.lower()
+        origin_norm = _normalize_host_for_scheme(parsed.netloc, scheme)
+        if not origin_norm:
+            return False
+        for exp in expected_hosts:
+            exp_norm = _normalize_host_for_scheme(exp, scheme)
+            if exp_norm and origin_norm == exp_norm:
+                return True
+        return False
     except Exception:
         return False
 
 
+def _scope_to_allowed_statuses(scope: str):
+    """Map optional UI tab/scope name to storage allowed_statuses tuple (S4)."""
+    s = (scope or "").strip().lower()
+    if s == "completed":
+        return ("completed",)
+    if s == "failed":
+        return ("failed",)
+    if s == "pending":
+        return ("pending", "interrupted")
+    if s == "active":
+        return ("fetching", "downloading")
+    return None
+
+
 @_flask_app.before_request
 def _csrf_same_origin_guard():
-    """S-08: Same-origin / custom-header CSRF guard for all POST write endpoints."""
+    """S-08 + M12: Strict CSRF guard for all POST write endpoints.
+
+    Priority:
+      1. If Origin header is present, ALWAYS enforce same-origin (never bypassed by X-Requested-With).
+      2. Else if Referer header is present, enforce same-origin.
+      3. Else (non-browser/stripped headers), require X-Requested-With: fetch.
+    """
     if request.method != "POST":
         return None
-    if request.headers.get("X-Requested-With", "").strip().lower() == "fetch":
-        return None
-    origin = request.headers.get("Origin", "")
+    expected_hosts = _get_expected_hosts()
+    origin = request.headers.get("Origin", "").strip()
     if origin:
-        if _is_same_origin_url(origin, request.host):
+        if _is_same_origin_url(origin, expected_hosts):
             return None
         return jsonify({"code": "0", "message": "Forbidden: cross-origin request"}), 403
-    referer = request.headers.get("Referer", "")
-    if referer and _is_same_origin_url(referer, request.host):
+    referer = request.headers.get("Referer", "").strip()
+    if referer:
+        if _is_same_origin_url(referer, expected_hosts):
+            return None
+        return jsonify({"code": "0", "message": "Forbidden: cross-origin referer"}), 403
+    if request.headers.get("X-Requested-With", "").strip().lower() == "fetch":
         return None
     return jsonify({"code": "0", "message": "Forbidden: missing same-origin or X-Requested-With header"}), 403
 
 
 @_flask_app.route("/")
 def index():
-    """Index page"""
-    return render_template("index.html")
+    """Index page (Cache-Control: no-cache so re-deployed UI assets refresh promptly, M12)."""
+    resp = make_response(render_template("index.html"))
+    resp.headers["Cache-Control"] = "no-cache"
+    return resp
 
 
 @_flask_app.route("/get_completed_count")
@@ -519,20 +588,28 @@ def web_check_file_exists():
     task_id = request.args.get("task_id")
     if not task_id:
         return jsonify({"code": "0", "message": "task_id required"})
+    scope = request.args.get("scope", "").strip().lower()
+    allowed_statuses = _scope_to_allowed_statuses(scope)
 
     file_path = None
-    download_result = snapshot_download_result()
-    for chat_id, messages in download_result.items():
-        for msg_id, value in messages.items():
-            composite_key = f"{chat_id}_{msg_id}"
-            if composite_key == str(task_id) or str(value.get("task_id", "")) == str(task_id):
-                file_path = value.get("file_name", "")
+    if allowed_statuses is None or bool(set(allowed_statuses) & {"fetching", "downloading", "completed"}):
+        download_result = snapshot_download_result()
+        for chat_id, messages in download_result.items():
+            for msg_id, value in messages.items():
+                composite_key = f"{chat_id}_{msg_id}"
+                if composite_key == str(task_id) or str(value.get("task_id", "")) == str(task_id):
+                    is_comp = value.get("total_size", 0) > 0 and value.get("down_byte", 0) >= value.get("total_size", 0)
+                    if allowed_statuses == ("completed",) and not is_comp:
+                        continue
+                    if allowed_statuses == ("fetching", "downloading") and is_comp:
+                        continue
+                    file_path = value.get("file_name", "")
+                    break
+            if file_path:
                 break
-        if file_path:
-            break
 
     if not file_path:
-        rec = get_storage().find_task(str(task_id))
+        rec = get_storage().find_task(str(task_id), allowed_statuses=allowed_statuses)
         if rec is not None:
             file_path = rec.save_path or rec.file_name or ""
 
@@ -560,20 +637,28 @@ def web_delete_task():
     if not task_id:
         return jsonify({"code": "0", "message": "task_id required"})
     delete_file = request.args.get("delete_file", "false").lower() == "true"
+    scope = request.args.get("scope", "").strip().lower()
+    allowed_statuses = _scope_to_allowed_statuses(scope)
 
     # Find file path before deleting (needed if delete_file=true)
     file_path = None
     matched_entries = []
-    download_result = snapshot_download_result()
-    for chat_id, messages in download_result.items():
-        for msg_id, value in messages.items():
-            composite_key = f"{chat_id}_{msg_id}"
-            if composite_key == str(task_id) or str(value.get("task_id", "")) == str(task_id):
-                file_path = value.get("file_name", "")
-                matched_entries.append((chat_id, msg_id))
+    if allowed_statuses is None or bool(set(allowed_statuses) & {"fetching", "downloading", "completed"}):
+        download_result = snapshot_download_result()
+        for chat_id, messages in download_result.items():
+            for msg_id, value in messages.items():
+                composite_key = f"{chat_id}_{msg_id}"
+                if composite_key == str(task_id) or str(value.get("task_id", "")) == str(task_id):
+                    is_comp = value.get("total_size", 0) > 0 and value.get("down_byte", 0) >= value.get("total_size", 0)
+                    if allowed_statuses == ("completed",) and not is_comp:
+                        continue
+                    if allowed_statuses == ("fetching", "downloading") and is_comp:
+                        continue
+                    file_path = value.get("file_name", "")
+                    matched_entries.append((chat_id, msg_id))
 
     if not file_path:
-        rec = get_storage().find_task(str(task_id))
+        rec = get_storage().find_task(str(task_id), allowed_statuses=allowed_statuses)
         if rec is not None:
             file_path = rec.save_path or rec.file_name or ""
             if rec.message_id is not None:
@@ -603,10 +688,13 @@ def web_delete_task():
     for chat_id, msg_id in matched_entries:
         remove_download_cache(chat_id, msg_id)
 
-    # Try active downloads first, then failed
-    success = delete_task(task_id)
-    if not success:
+    # S4: Respect allowed_statuses when deleting so completed/failed delete never hits active tasks
+    if allowed_statuses == ("failed",):
         success = remove_failed_download(task_id)
+    else:
+        success = delete_task(task_id, allowed_statuses=allowed_statuses)
+        if not success and allowed_statuses is None:
+            success = remove_failed_download(task_id)
     if success:
         return jsonify({
             "code": "1",
@@ -621,6 +709,8 @@ def web_delete_task():
 def web_batch_delete():
     """Batch delete tasks by task_ids (supports active/completed, failed, and pending).
     If delete_file=true in JSON body, also remove local files within app.save_path.
+    Optional JSON field `scope` ('active'|'pending'|'completed'|'failed') restricts
+    deletion strictly to matching statuses so cross-state accidental deletion cannot occur (S4).
     """
     from module.pyrogram_extension import remove_download_cache
     data = request.get_json(silent=True)
@@ -632,36 +722,44 @@ def web_batch_delete():
         return jsonify({"code": "0", "message": "task_ids must be a list"})
 
     delete_file = data.get("delete_file", False)
+    scope = str(data.get("scope", "") or "").strip().lower()
+    allowed_statuses = _scope_to_allowed_statuses(scope)
 
     # Collect file paths & download_cache keys before deletion
     files_deleted = 0
     files_not_found = 0
     handled_ids = set()
     task_id_set = {str(tid) for tid in task_ids}
-    download_result = snapshot_download_result()
-    for chat_id, messages in download_result.items():
-        for msg_id, value in messages.items():
-            composite_key = f"{chat_id}_{msg_id}"
-            val_tid = str(value.get("task_id", ""))
-            if composite_key in task_id_set or (val_tid and val_tid in task_id_set):
-                handled_ids.add(composite_key)
-                if val_tid:
-                    handled_ids.add(val_tid)
-                remove_download_cache(chat_id, msg_id)
-                if delete_file:
-                    file_path = value.get("file_name", "")
-                    if file_path:
-                        if not _is_safe_download_file(file_path):
-                            logger.warning(f"S-08 blocked batch_delete file outside save_path or symlink: {file_path}")
-                            files_not_found += 1
-                        elif os.path.isfile(file_path):
-                            try:
-                                os.remove(file_path)
-                                files_deleted += 1
-                            except Exception:
+    if allowed_statuses is None or bool(set(allowed_statuses) & {"fetching", "downloading", "completed"}):
+        download_result = snapshot_download_result()
+        for chat_id, messages in download_result.items():
+            for msg_id, value in messages.items():
+                composite_key = f"{chat_id}_{msg_id}"
+                val_tid = str(value.get("task_id", ""))
+                if composite_key in task_id_set or (val_tid and val_tid in task_id_set):
+                    is_comp = value.get("total_size", 0) > 0 and value.get("down_byte", 0) >= value.get("total_size", 0)
+                    if allowed_statuses == ("completed",) and not is_comp:
+                        continue
+                    if allowed_statuses == ("fetching", "downloading") and is_comp:
+                        continue
+                    handled_ids.add(composite_key)
+                    if val_tid:
+                        handled_ids.add(val_tid)
+                    remove_download_cache(chat_id, msg_id)
+                    if delete_file:
+                        file_path = value.get("file_name", "")
+                        if file_path:
+                            if not _is_safe_download_file(file_path):
+                                logger.warning(f"S-08 blocked batch_delete file outside save_path or symlink: {file_path}")
                                 files_not_found += 1
-                        else:
-                            files_not_found += 1
+                            elif os.path.isfile(file_path):
+                                try:
+                                    os.remove(file_path)
+                                    files_deleted += 1
+                                except Exception:
+                                    files_not_found += 1
+                            else:
+                                files_not_found += 1
 
     # Also resolve file paths from storage backend (e.g. PG completed records not in _download_result)
     if delete_file:
@@ -669,7 +767,7 @@ def web_batch_delete():
         for tid in task_id_set:
             if tid in handled_ids:
                 continue
-            rec = storage.find_task(tid)
+            rec = storage.find_task(tid, allowed_statuses=allowed_statuses)
             if rec is None:
                 continue
             if rec.message_id is not None:
@@ -688,14 +786,24 @@ def web_batch_delete():
                 else:
                     files_not_found += 1
 
-    deleted_active = batch_delete_tasks(task_ids)
-    deleted_failed = batch_delete_failed(task_ids)
-    deleted_pending = batch_remove_tasks(task_ids)
-    total = deleted_active + deleted_failed + deleted_pending
-    if total > 0:
+    if allowed_statuses is not None:
+        if allowed_statuses == ("failed",):
+            total = batch_delete_failed(task_ids)
+        else:
+            total = batch_delete_tasks(task_ids, allowed_statuses=allowed_statuses)
+    else:
+        deleted_active = batch_delete_tasks(task_ids)
+        deleted_failed = batch_delete_failed(task_ids)
+        deleted_pending = batch_remove_tasks(task_ids)
+        total = deleted_active + deleted_failed + deleted_pending
+    if total > 0 and (allowed_statuses is None or bool(set(allowed_statuses) & {"pending", "fetching", "downloading", "interrupted"})):
         try:
             from module.bot import cleanup_pending_task_memory
+            storage = get_storage()
             for tid in task_ids:
+                if allowed_statuses == ("pending", "interrupted"):
+                    if storage.find_task(str(tid), allowed_statuses=("fetching", "downloading")) is not None:
+                        continue
                 cleanup_pending_task_memory(tid)
         except Exception:
             pass
@@ -978,8 +1086,16 @@ def web_get_pending_list():
 
         task_id_display = task.get("extra_data", {}).get("task_id_display", str(task_id))
 
-        # All pending tasks show as "等待中" — no more "排队中" state
-        queue_label = "等待中"
+        # M10: Expose paused state on pending tasks (both File and PG backends)
+        # so tasks paused before restart can be visibly identified and resumed.
+        ckey = f"{_norm_id(_cid)}_{_norm_id(_mid)}" if (_cid is not None and _mid is not None) else ""
+        paused = (
+            bool(task.get("is_paused"))
+            or is_task_paused(str(task_id))
+            or (bool(ckey) and is_task_paused(ckey))
+            or (bool(task_id_display) and is_task_paused(task_id_display))
+        )
+        queue_label = "已暂停" if paused else "等待中"
 
         result.append({
             "task_id": str(task_id),
@@ -994,6 +1110,7 @@ def web_get_pending_list():
             "created_ts": created_at,
             "wait_time": wait_time,
             "queue_label": queue_label,
+            "is_paused": paused,
         })
 
     # Sort by created_at ascending (earliest first)

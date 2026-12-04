@@ -47,7 +47,7 @@ enable_download_txt: false
 language: ZH
 proxy:
   scheme: http
-  hostname: 172.17.0.1
+  hostname: your-proxy-host
   port: 20172
 log_level: DEBUG
 

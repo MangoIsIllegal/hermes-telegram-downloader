@@ -148,7 +148,9 @@ CONTENT_RULES: List[Tuple[str, re.Pattern]] = [
     ),
     (
         "Personal path/identity keyword",
-        re.compile(r"""(?:\u684c\u9762|\bHenry\b|henry\u4e2a\u4eba\u8d44\u6599)""", re.IGNORECASE),
+        # M13: Require path separator around '桌面' so UI docs discussing '桌面端/桌面布局'
+        # don't false-positive while personal Windows/Linux desktop paths are still blocked.
+        re.compile(r"""(?:[\\/]\u684c\u9762|\u684c\u9762[\\/]|\bHenry\b|henry\u4e2a\u4eba\u8d44\u6599)""", re.IGNORECASE),
     ),
 ]
 

@@ -21,6 +21,7 @@ from module.download_stat import (
     has_active_download,
     is_task_cancelled,
     load_downloads,
+    record_completed_download,
     save_downloads,
     set_chat_title,
     snapshot_download_result,
@@ -82,11 +83,13 @@ _pending_stop_task: Optional[asyncio.Task] = None
 _THROTTLE_RESTART_AFTER = 24 * 3600  # 24h 无任何下载进度
 _THROTTLE_RESTART_MAX = 3            # 连续 N 次重连无效后只告警不再自动重连
 
-# --- 动态 worker 池（9-21）：WebUI 改 max_download_task 不重启即时生效 ---
+# --- 动态 worker 池（9-21 + M9 修复扩容竞态）：WebUI 改 max_download_task 不重启即时生效 ---
 import threading as _threading
 _worker_pool_lock = _threading.Lock()
 _live_workers = 0          # 当前存活的 worker 数（启动 +1，退出 -1）
-_worker_exit_signal = False  # 缩容信号：多余 worker 在取到任务前自检退出
+_spawning_workers = 0      # 已调度但尚未进入 worker() 入口的在途 worker 数（防连续扩容多拉起）
+_target_workers = 2        # 目标并发 worker 数（锁内读写）
+_worker_exit_signal = False  # 缩容信号：多余 worker 在取到任务前自检退出（锁内读写）
 
 
 async def _spawn_one_worker(client):
@@ -96,16 +99,28 @@ async def _spawn_one_worker(client):
 
 def _worker_pool_set_target(n: int):
     """设置目标 worker 数并同步伸缩 worker 池（可能从 Flask 线程调用）。"""
-    global _worker_exit_signal, _live_workers
+    global _worker_exit_signal, _live_workers, _spawning_workers, _target_workers
+    n = max(1, int(n))
+    to_spawn = 0
+    to_wake = 0
     with _worker_pool_lock:
-        cur = _live_workers
-    if n > cur:
-        # 扩容：补足差额。可能从 Flask 线程调用，经 runtime.run_coro_threadsafe 调度到主 loop
-        _worker_exit_signal = False
+        _target_workers = n
+        cur_live = _live_workers
+        effective = _live_workers + _spawning_workers
+        if n > effective:
+            _worker_exit_signal = False
+            to_spawn = n - effective
+            _spawning_workers += to_spawn
+        elif n < effective:
+            _worker_exit_signal = True
+            to_wake = effective
+
+    if to_spawn > 0:
+        # 扩容：按锁内预占的 to_spawn 数量补足，避免连续快速调参叠加多拉起 (M9)
         added = 0
         client = runtime.main_client
         loop = runtime.loop or (client.loop if client and getattr(client, "loop", None) else None)
-        for _ in range(n - cur):
+        for _ in range(to_spawn):
             try:
                 if loop and loop.is_running():
                     fut = asyncio.run_coroutine_threadsafe(_spawn_one_worker(client), loop)
@@ -117,18 +132,21 @@ def _worker_pool_set_target(n: int):
                 logger.error(
                     f"Worker pool: failed to spawn worker: {e} "
                     f"(loop={loop}, is_running={loop.is_running() if loop else None}, "
-                    f"cur={cur}, n={n})"
+                    f"cur={cur_live}, n={n})"
                 )
                 break
-        logger.info(f"Worker pool: scaled up {cur} -> {cur + added} workers")
-    elif n < cur:
+        failed_spawns = to_spawn - added
+        if failed_spawns > 0:
+            with _worker_pool_lock:
+                _spawning_workers = max(0, _spawning_workers - failed_spawns)
+        logger.info(f"Worker pool: scaled up {cur_live} -> {cur_live + added} workers (target={n})")
+    elif to_wake > 0:
         # 缩容：置退出信号，通过 runtime.loop.call_soon_threadsafe 线程安全地投递哨兵 None (M1 + S-10)
-        _worker_exit_signal = True
-        excess = cur - n
+        excess = max(0, to_wake - n)
         q = runtime.queue or queue
         loop = runtime.loop
         if q is not None:
-            for _ in range(cur):  # 唤醒所有等待中的 worker
+            for _ in range(to_wake):  # 唤醒所有等待中的 worker
                 try:
                     if loop and loop.is_running():
                         loop.call_soon_threadsafe(q.put_nowait, None)
@@ -136,8 +154,8 @@ def _worker_pool_set_target(n: int):
                         q.put_nowait(None)
                 except Exception:
                     pass
-        logger.info(f"Worker pool: scaling down {cur} -> {n} workers ({excess} excess)")
-    return cur
+        logger.info(f"Worker pool: scaling down {to_wake} -> {n} workers ({excess} excess)")
+    return cur_live
 
 logging.getLogger("pyrogram.session.session").addFilter(LogFilter())
 logging.getLogger("pyrogram.client").addFilter(LogFilter())
@@ -540,6 +558,7 @@ def _move_task_to_failed(node, message, error_message):
                 total_size=0,
                 source_link=source_link,
                 from_user_id=str(getattr(node, "from_user_id", "")) or "",
+                internal_task_id=node.task_id,
             )
             _ddre(node.chat_id, msg_id)
             _ct(node.task_id)
@@ -675,10 +694,24 @@ async def download_task(client: pyrogram.Client, message: pyrogram.types.Message
             total_size=file_size,
             source_link=source_link,
             from_user_id=getattr(node, "from_user_id", "") or "",
+            internal_task_id=node.task_id,
         )
         # Remove from active download list so it doesn't stay in WebUI forever
         from module.download_stat import delete_download_result_entry as _ddre
         _ddre(node.chat_id, message_id)
+    elif download_status is DownloadStatus.SuccessDownload:
+        # M7: Persist completed status ONLY after file size verification & finalization
+        # succeeded, and always write the real finalized file_name/save_path (never ****.mp4).
+        record_completed_download(
+            node.chat_id,
+            message_id,
+            task_id=node.task_id,
+            display_id=getattr(node, "task_id_display", "") or "",
+            file_name=file_name or "",
+            save_path=file_name or "",
+            total_size=file_size,
+            chat_title=getattr(node, "source_chat_title", "") or "",
+        )
     elif download_status is DownloadStatus.SkipDownload:
         # Remove placeholder from active download list
         from module.download_stat import delete_download_result_entry as _ddre
@@ -706,6 +739,83 @@ async def download_task(client: pyrogram.Client, message: pyrogram.types.Message
             _ct(node.task_id)
         except Exception as e:
             logger.warning(f"Failed to complete task {node.task_id}: {e}")
+
+
+async def _safe_fetch_message(
+    client: pyrogram.client.Client,
+    message: pyrogram.types.Message,
+    *,
+    composite_key: str = "",
+    task_id=None,
+    label: str = "",
+):
+    """Safely refresh a Telegram message reference without leaking FloodWait/network errors (M8).
+
+    Returns:
+        (refreshed_msg, is_deleted)
+        - When Telegram confirms message is missing/empty -> (None, True).
+        - On FloodWait/FloodPremiumWait/timeout/network errors -> backs off and
+          returns (original message, False) so download_media continues retrying
+          instead of crashing into worker and failing the task.
+    """
+    msg_id = getattr(message, "id", 0)
+    try:
+        refreshed = await fetch_message(client, message)
+        if refreshed is None:
+            return None, True
+        return refreshed, False
+    except (
+        pyrogram.errors.exceptions.flood_420.FloodWait,
+        pyrogram.errors.FloodPremiumWait,
+    ) as fw:
+        wait_val = max(1, int(getattr(fw, "value", 60) or 60))
+        capped = min(wait_val, 600)
+        _unified_flood_wait["until"] = time.time() + wait_val + 5
+        _unified_flood_wait["reason"] = f"fetch_message FloodWait {wait_val}s (msg {msg_id})"
+        logger.warning(
+            f"Message[{msg_id}] {label}: fetch_message FloodWait {wait_val}s, sleeping {capped}s"
+        )
+        await _heartbeat_sleep(capped, composite_key, task_id=task_id)
+        return message, False
+    except (asyncio.TimeoutError, TimeoutError, ConnectionError, OSError) as net_err:
+        runtime.inc_conn_errors(1)
+        logger.warning(
+            f"Message[{msg_id}] {label}: fetch_message network/timeout error ({type(net_err).__name__}: {net_err}), "
+            f"keeping existing message for retry"
+        )
+        return message, False
+    except Exception as fetch_err:
+        logger.warning(
+            f"Message[{msg_id}] {label}: fetch_message error ({type(fetch_err).__name__}: {fetch_err}), "
+            f"keeping existing message for retry"
+        )
+        return message, False
+
+
+def _is_worker_network_error(exc: Exception) -> bool:
+    """Return True if an exception escaped to worker() is transient network/rate-limit (M8)."""
+    if isinstance(
+        exc,
+        (
+            ConnectionError,
+            TimeoutError,
+            asyncio.TimeoutError,
+            OSError,
+            pyrogram.errors.exceptions.flood_420.FloodWait,
+            pyrogram.errors.FloodPremiumWait,
+        ),
+    ):
+        return True
+    err_str = str(exc)
+    err_lower = err_str.lower()
+    return (
+        "Client has not been started" in err_str
+        or "ConnectionError" in err_str
+        or "Connection lost" in err_str
+        or "timed out" in err_lower
+        or "timeout" in err_lower
+        or "flood" in err_lower
+    )
 
 
 @record_download_status
@@ -845,15 +955,13 @@ async def download_media(
                 _resume_attempted = True
                 try:
                     # 无条件刷新消息引用：上一轮的 message 对象引用可能已过期
-                    try:
-                        _refreshed = await fetch_message(client, message)
-                        if _refreshed is None:
-                            logger.error(f"Message[{message_id}] {ui_file_name}: 消息已被删除，终止续传")
-                            error_message = "消息不存在或已被删除"
-                            break
-                        message = _refreshed
-                    except Exception as fetch_err:
-                        logger.warning(f"Message[{message_id}] {ui_file_name}: fetch_message failed: {fetch_err}")
+                    message, _msg_deleted = await _safe_fetch_message(
+                        client, message, composite_key=composite_key, task_id=node.task_id, label=ui_file_name
+                    )
+                    if _msg_deleted or message is None:
+                        logger.error(f"Message[{message_id}] {ui_file_name}: 消息已被删除，终止续传")
+                        error_message = "消息不存在或已被删除"
+                        break
                     resume_res = await _resume_download_from_temp(
                         client, message, temp_file_name, media_size,
                         node, ui_file_name, task_start_time,
@@ -1003,8 +1111,10 @@ async def download_media(
                 )
                 error_message = reason
                 await asyncio.sleep(RETRY_TIME_OUT)
-                message = await fetch_message(client, message)
-                if message is None:
+                message, _msg_deleted = await _safe_fetch_message(
+                    client, message, composite_key=composite_key, task_id=node.task_id, label=ui_file_name
+                )
+                if _msg_deleted or message is None:
                     logger.error(f"Message[{message_id}] {ui_file_name}: fetch_message returned None, message may be deleted")
                     error_message = "消息不存在或已被删除"
                     break
@@ -1037,8 +1147,10 @@ async def download_media(
                 if await _maybe_reconnect_client():
                     error_message = "文件引用过期（触发客户端重连）"
             await asyncio.sleep(RETRY_TIME_OUT)
-            message = await fetch_message(client, message)
-            if message is None:
+            message, _msg_deleted = await _safe_fetch_message(
+                client, message, composite_key=composite_key, task_id=node.task_id, label=ui_file_name
+            )
+            if _msg_deleted or message is None:
                 logger.error(f"Message[{message_id}] {ui_file_name}: fetch_message returned None (file ref expired), message may be deleted")
                 error_message = "消息不存在或已被删除（文件引用过期）"
                 break
@@ -1111,19 +1223,21 @@ async def download_media(
                     await node.bot.send_message(int(node.from_user_id), resume_text)
                 except Exception:
                     pass
-        except TypeError:
+        except TypeError as type_err:
+            # L15: Log real TypeError details with stack trace instead of misreporting as timeout
             _cleanup_temp_file(temp_file_name)
             logger.warning(
-                f"{_t('Timeout Error occurred when downloading Message')}[{message_id}], "
-                f"{_t('retrying after')} {RETRY_TIME_OUT} {_t('seconds')}"
+                f"Message[{message_id}] {ui_file_name}: unexpected TypeError ({type_err}), "
+                f"retrying after {RETRY_TIME_OUT}s (retry {retry + 1}/3)",
+                exc_info=True,
             )
-            error_message = "下载超时"
+            error_message = f"类型错误: {str(type_err)[:80]}"
             await asyncio.sleep(RETRY_TIME_OUT)
             if _check_timeout(retry, message_id):
                 logger.error(
-                    f"Message[{message_id}]: {_t('Timing out after 3 reties, download skipped.')}"
+                    f"Message[{message_id}] {ui_file_name}: TypeError persisted after 3 retries: {type_err}"
                 )
-                error_message = "下载超时（重试3次后失败）"
+                error_message = f"类型错误（重试3次后失败）: {str(type_err)[:60]}"
         except TimeoutError as e:
             _cleanup_temp_file(temp_file_name)
             backoff = [60, 120, 300][min(retry, 2)]
@@ -1145,15 +1259,14 @@ async def download_media(
                 except Exception:
                     pass
             await _heartbeat_sleep(backoff, composite_key, task_id=node.task_id)
-            try:
-                _refreshed = await fetch_message(client, message)
-                if _refreshed is None:
-                    logger.error(f"Message[{message_id}] {ui_file_name}: fetch_message returned None after timeout, message may be deleted")
-                    error_message = "消息不存在或已被删除（超时刷新）"
-                    break
-                message = _refreshed
-            except Exception as fetch_err:
-                logger.warning(f"Message[{message_id}]: fetch_message 也超时: {fetch_err}")
+            _refreshed, _msg_deleted = await _safe_fetch_message(
+                client, message, composite_key=composite_key, task_id=node.task_id, label=ui_file_name
+            )
+            if _msg_deleted or _refreshed is None:
+                logger.error(f"Message[{message_id}] {ui_file_name}: fetch_message returned None after timeout, message may be deleted")
+                error_message = "消息不存在或已被删除（超时刷新）"
+                break
+            message = _refreshed
             error_message = f"连接超时疑似限速（等待{backoff}秒后重试）"
         except OSError as e:
             _cleanup_temp_file(temp_file_name)
@@ -1173,8 +1286,10 @@ async def download_media(
             )
             error_message = f"连接错误: {str(e)[:80]}"
             await _heartbeat_sleep(backoff, composite_key, task_id=node.task_id)
-            message = await fetch_message(client, message)
-            if message is None:
+            message, _msg_deleted = await _safe_fetch_message(
+                client, message, composite_key=composite_key, task_id=node.task_id, label=ui_file_name
+            )
+            if _msg_deleted or message is None:
                 logger.error(f"Message[{message_id}] {ui_file_name}: fetch_message returned None after connection error")
                 error_message = "连接错误后消息不可用"
                 break
@@ -1193,8 +1308,10 @@ async def download_media(
                 )
                 error_message = "文件引用过期，正在刷新消息"
                 await asyncio.sleep(RETRY_TIME_OUT)
-                message = await fetch_message(client, message)
-                if message is None:
+                message, _msg_deleted = await _safe_fetch_message(
+                    client, message, composite_key=composite_key, task_id=node.task_id, label=ui_file_name
+                )
+                if _msg_deleted or message is None:
                     logger.error(f"Message[{message_id}] {ui_file_name}: fetch_message returned None (stale file ref)")
                     error_message = "文件引用过期且消息不可用"
                     break
@@ -1220,15 +1337,13 @@ async def download_media(
                 )
                 error_message = f"下载异常（重试{_unknown_retries}/1）: {error_str[:80]}"
                 await asyncio.sleep(RETRY_TIME_OUT)
-                try:
-                    _refreshed = await fetch_message(client, message)
-                    if _refreshed is None:
-                        logger.error(f"Message[{message_id}] {ui_file_name}: fetch_message returned None (unknown exception), message may be deleted")
-                        error_message = "消息不存在或已被删除"
-                        break
-                    message = _refreshed
-                except Exception:
-                    pass
+                message, _msg_deleted = await _safe_fetch_message(
+                    client, message, composite_key=composite_key, task_id=node.task_id, label=ui_file_name
+                )
+                if _msg_deleted or message is None:
+                    logger.error(f"Message[{message_id}] {ui_file_name}: fetch_message returned None (unknown exception), message may be deleted")
+                    error_message = "消息不存在或已被删除"
+                    break
                 continue
             error_message = f"下载异常: {error_str[:100]}"
             break
@@ -1313,9 +1428,11 @@ async def worker(client: pyrogram.client.Client):
     from module.download_stat import (
         _TASK_HEARTBEAT_TIMEOUT, get_task_heartbeat_age, clear_task_heartbeat,
     )
-    global _live_workers
+    global _live_workers, _spawning_workers, _target_workers, _worker_exit_signal
     with _worker_pool_lock:
         _live_workers += 1
+        if _spawning_workers > 0:
+            _spawning_workers -= 1
     try:
         while app.is_running:
             _counted = False
@@ -1325,10 +1442,12 @@ async def worker(client: pyrogram.client.Client):
                 # 动态缩容：哨兵 None 唤醒 → 若自己是多余的 worker 则退出
                 if item is None:
                     with _worker_pool_lock:
-                        target = max(1, getattr(app, "max_download_task", 2))
+                        target = max(1, _target_workers)
                         if _worker_exit_signal and _live_workers > target:
                             logger.info("Worker exiting (pool scale-down)")
                             return
+                        if _live_workers + _spawning_workers <= target:
+                            _worker_exit_signal = False
                     continue
                 message = item[0]
                 node: TaskNode = item[1]
@@ -1447,15 +1566,34 @@ async def worker(client: pyrogram.client.Client):
             except Exception as e:
                 logger.exception(f"Worker exception for task {getattr(node, 'task_id_display', '?')}: {e}")
                 error_str = str(e)
-                _worker_is_net = (
-                    "Client has not been started" in error_str
-                    or "ConnectionError" in error_str
-                    or isinstance(e, (ConnectionError, TimeoutError, OSError))
-                    or "Connection lost" in error_str
-                    or "timed out" in error_str.lower()
-                    or "timeout" in error_str.lower()
+                _is_flood = isinstance(
+                    e,
+                    (
+                        pyrogram.errors.exceptions.flood_420.FloodWait,
+                        pyrogram.errors.FloodPremiumWait,
+                    ),
                 )
-                if _worker_is_net:
+                if _is_flood:
+                    wait_val = max(1, int(getattr(e, "value", 60) or 60))
+                    capped = min(wait_val, 600)
+                    _unified_flood_wait["until"] = time.time() + wait_val + 5
+                    _unified_flood_wait["reason"] = (
+                        f"Worker FloodWait {wait_val}s ({getattr(node, 'task_id_display', '?')})"
+                    )
+                    logger.warning(
+                        f"Worker: FloodWait {wait_val}s for {node.task_id_display}, "
+                        f"sleeping {capped}s then requeue (NOT failing)"
+                    )
+                    await _reset_task_for_retry(node, message)
+                    clear_task_heartbeat(f"{node.chat_id}_{message.id}" if message else "")
+                    node.total_task = 1
+                    node.is_running = True
+                    await asyncio.sleep(capped)
+                    if message:
+                        await queue.put((message, node))
+                    _requeued = True
+                    continue
+                if _is_worker_network_error(e):
                     runtime.inc_conn_errors(3)
                     reconnect_ok = await _maybe_reconnect_client(force=True)
                     if reconnect_ok:
@@ -1892,7 +2030,7 @@ def main():
         init_web(app)
         set_max_concurrent_transmissions(client, app.max_concurrent_transmissions)
         app.loop.run_until_complete(start_server(client))
-        global queue, _live_workers
+        global queue, _live_workers, _spawning_workers, _target_workers, _worker_exit_signal
         queue = asyncio.Queue()
         runtime.queue = queue
         logger.success(_t("Successfully started (Press Ctrl+C to stop)"))
@@ -1903,6 +2041,9 @@ def main():
         logger.info(f"Starting {_MAX_WORKERS} workers (max_download_task={_MAX_WORKERS})")
         with _worker_pool_lock:
             _live_workers = 0  # 重置计数；存活数由 worker() 入口/退出唯一维护（11-10）
+            _spawning_workers = _MAX_WORKERS
+            _target_workers = _MAX_WORKERS
+            _worker_exit_signal = False
         for _ in range(_MAX_WORKERS):
             tasks.append(app.loop.create_task(worker(client)))
         # 9-24 S1+ 静默限速重启器（方案改动 3）
@@ -1915,18 +2056,48 @@ def main():
     except Exception as e:
         logger.exception("{}", e)
     finally:
+        # M9: Isolate every shutdown step so an error in stop_download_bot/stop_server
+        # can NEVER skip task cancellation, config flush, or shutdown_storage() (PG pool close).
         app.is_running = False
-        save_downloads()
+        try:
+            save_downloads()
+        except Exception as e:
+            logger.warning(f"Shutdown save_downloads error: {e}")
         if app.bot_token:
-            app.loop.run_until_complete(stop_download_bot())
-        app.loop.run_until_complete(stop_server(client))
+            try:
+                app.loop.run_until_complete(stop_download_bot())
+            except Exception as e:
+                logger.warning(f"Shutdown stop_download_bot error: {e}")
+        try:
+            app.loop.run_until_complete(stop_server(client))
+        except Exception as e:
+            logger.warning(f"Shutdown stop_server error: {e}")
         for task in tasks:
-            task.cancel()
-        app.executor.shutdown(wait=False)
+            try:
+                task.cancel()
+            except Exception:
+                pass
+        if tasks and not app.loop.is_closed():
+            try:
+                app.loop.run_until_complete(
+                    asyncio.wait_for(asyncio.gather(*tasks, return_exceptions=True), timeout=5)
+                )
+            except Exception as e:
+                logger.warning(f"Shutdown task gather warning: {e}")
+        try:
+            app.executor.shutdown(wait=False)
+        except Exception as e:
+            logger.warning(f"Shutdown executor error: {e}")
         logger.info(_t("Stopped!"))
         logger.info(f"{_t('update config')}......")
-        app.update_config()
-        shutdown_storage()
+        try:
+            app.update_config()
+        except Exception as e:
+            logger.warning(f"Shutdown update_config error: {e}")
+        try:
+            shutdown_storage()
+        except Exception as e:
+            logger.warning(f"Shutdown storage error: {e}")
         logger.success(
             f"{_t('Updated last read message_id to config file')},"
             f"{_t('total download')} {app.total_download_task}, "
