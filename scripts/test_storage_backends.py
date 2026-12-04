@@ -8,11 +8,11 @@ Runs:
      fallback_file policy, zero-psycopg-import check under backend=file, and
      scripts/migrate_json_to_pg.py --dry-run test.
   3. Full identical contract tests + PG concurrency & migration idempotency tests on
-     PostgresStorageBackend when DATABASE_URL is provided (skipped cleanly with exit 0 if unset).
+     PostgresStorageBackend when TGDOWN_TEST_DATABASE_URL is provided (skipped cleanly with exit 0 if unset).
 
 Usage:
   python scripts/test_storage_backends.py
-  DATABASE_URL=postgresql://tgdown@127.0.0.1:5432/tgdown_test python scripts/test_storage_backends.py
+  TGDOWN_TEST_DATABASE_URL=postgresql://tgdown@127.0.0.1:5432/tgdown_test python scripts/test_storage_backends.py
 """
 
 from __future__ import annotations
@@ -575,7 +575,15 @@ class TestFactoryFacadesAndMigration(unittest.TestCase):
             self.assertIn("interrupted    : 1", proc.stdout)
 
 
-_DATABASE_URL = os.environ.get("DATABASE_URL", "").strip()
+_DATABASE_URL = os.environ.get("TGDOWN_TEST_DATABASE_URL", "").strip()
+if _DATABASE_URL:
+    # 安全约束：测试套件会 TRUNCATE 表，只允许指向独立测试库（库名必须含 test）。
+    # 严禁用 DATABASE_URL 指向生产库，否则测试清空线上数据。
+    from urllib.parse import urlparse as _up
+    _dbname = (_up(_DATABASE_URL).path or "").lstrip("/")
+    if "test" not in _dbname.lower():
+        print(f"[FATAL] TGDOWN_TEST_DATABASE_URL points to non-test database '{_dbname}', refusing to run destructive PG tests.")
+        raise SystemExit(2)
 
 
 @unittest.skipUnless(_DATABASE_URL, "DATABASE_URL not set; skipping PostgreSQL backend tests")
