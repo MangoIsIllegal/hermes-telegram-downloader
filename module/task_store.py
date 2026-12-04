@@ -191,14 +191,6 @@ def get_pending_tasks() -> list:
                 and t.get("download_state", "pending") == "pending"]
 
 
-def get_downloading_tasks() -> list:
-    """Get all tasks with download_state='downloading' (actively downloading)."""
-    with _lock:
-        tasks = _load_all()
-        return [t for t in tasks if t.get("status") == "running"
-                and t.get("download_state") == "downloading"]
-
-
 def update_download_state(task_id, state: str):
     """Update the download_state of a task ('pending' or 'downloading')."""
     with _lock:

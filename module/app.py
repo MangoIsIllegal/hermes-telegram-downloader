@@ -5,6 +5,7 @@ import functools
 import os
 import time
 from asyncio import Lock
+from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import datetime
@@ -413,8 +414,8 @@ class Application:
         self.session_file_path = os.path.join(os.path.abspath("."), "sessions")
         self.cloud_drive_config = CloudDriveConfig()
         self.hide_file_name = False
-        self.caption_name_dict: dict = {}
-        self.caption_entities_dict: dict = {}
+        self._max_caption_cache: int = 10000
+        self.caption_name_dict: OrderedDict = OrderedDict()
         self.max_concurrent_transmissions: int = 1
         self.web_host: str = "0.0.0.0"
         self.web_port: int = 5000
@@ -975,7 +976,7 @@ class Application:
     def set_caption_name(
         self, chat_id: Union[int, str], media_group_id: Optional[str], caption: str
     ):
-        """set caption name map
+        """set caption name map (bounded LRU cache)
 
         Parameters
         ----------
@@ -991,44 +992,25 @@ class Application:
         if not media_group_id:
             return
 
-        if chat_id in self.caption_name_dict:
-            self.caption_name_dict[chat_id][media_group_id] = caption
-        else:
-            self.caption_name_dict[chat_id] = {media_group_id: caption}
+        key = (chat_id, media_group_id)
+        self.caption_name_dict[key] = caption
+        self.caption_name_dict.move_to_end(key)
+        while len(self.caption_name_dict) > self._max_caption_cache:
+            self.caption_name_dict.popitem(last=False)
 
     def get_caption_name(
         self, chat_id: Union[int, str], media_group_id: Optional[str]
     ) -> Optional[str]:
-        """set caption name map
-                media_group_id: Optional[str]
-            The unique identifier of a media message group this message belongs to.
-
-        caption: str
-            Caption for the audio, document, photo, video or voice, 0-1024 characters.
-        """
-
-        if (
-            not media_group_id
-            or chat_id not in self.caption_name_dict
-            or media_group_id not in self.caption_name_dict[chat_id]
-        ):
+        """get caption name from bounded LRU cache"""
+        if not media_group_id:
             return None
 
-        return str(self.caption_name_dict[chat_id][media_group_id])
+        key = (chat_id, media_group_id)
+        if key not in self.caption_name_dict:
+            return None
 
-    def set_caption_entities(
-        self, chat_id: Union[int, str], media_group_id: Optional[str], caption_entities
-    ):
-        """
-        set caption entities map
-        """
-        if not media_group_id:
-            return
-
-        if chat_id in self.caption_entities_dict:
-            self.caption_entities_dict[chat_id][media_group_id] = caption_entities
-        else:
-            self.caption_entities_dict[chat_id] = {media_group_id: caption_entities}
+        self.caption_name_dict.move_to_end(key)
+        return str(self.caption_name_dict[key])
 
     def set_download_id(
         self, node: TaskNode, message_id: int, download_status: DownloadStatus

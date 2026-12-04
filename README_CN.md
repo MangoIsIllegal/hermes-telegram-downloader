@@ -323,7 +323,6 @@ proxy:
 | `/forward_to_comments <src> <dst> <start> <end>` | Forward to comments | `/forward_to_comments https://t.me/c/A https://t.me/c/B 1 10` |
 | `/listen_forward <src> <dst> [filter]` | Listen and auto-forward | `/listen_forward https://t.me/c/A https://t.me/c/B` |
 | `/get_info <link>` | Get chat/message info | `/get_info https://t.me/c/123/456` |
-| `/add_filter <filter>` | Set download filter | `/add_filter message_date >= 2024-01-01` |
 | `/add_ad <keyword>` | Add ad keyword (skip during forward) | `/add_ad 推广` |
 | `/remove_ad <keyword>` | Remove ad keyword | `/remove_ad 推广` |
 | `/add_replace_ad <msg_link> <keyword>` | Add replacement rule (remove from caption) | `/add_replace_ad https://t.me/c/123/456 广告` |

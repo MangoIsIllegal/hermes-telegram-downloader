@@ -154,10 +154,10 @@ def replace_date_time(text: str, fmt: str = "%Y-%m-%d %H:%M:%S") -> str:
     if not res.match:
         return text
     if res.left_str:
-        res_str += replace_date_time(res.left_str)
+        res_str += replace_date_time(res.left_str, fmt)
     res_str += res.value
     if res.right_str:
-        res_str += replace_date_time(res.right_str)
+        res_str += replace_date_time(res.right_str, fmt)
 
     return res_str
 
@@ -267,9 +267,13 @@ def validate_title(title: str) -> str:
         Chat title
 
     """
-
-    r_str = r"[/\\:*?\"<>|\n]"  # '/ \ : * ? " < > |'
+    if not title:
+        return "_"
+    r_str = r"[/\\:*?\"<>|\x00-\x1f\x7f]"  # '/ \ : * ? " < > |' and control chars
     new_title = re.sub(r_str, "_", title)
+    stripped = new_title.strip()
+    if not stripped or all(ch == "." for ch in stripped):
+        return "_"
     return new_title
 
 

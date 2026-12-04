@@ -72,3 +72,40 @@ config.yaml
 data.yaml
 *.scss
 *.css.map
+
+# === Round 0: Sanitization & Local Runtime Baseline ===
+config.*.yaml
+!config.yaml.example
+data.*.yaml
+bot.yaml
+.env
+.env.*
+!.env.example
+deploy.local.json
+deploy.local.yaml
+docker-compose.override.yaml
+docker-compose.nas.yaml
+docker-compose.local.yaml
+docker-compose.yaml.bak*
+
+# Telegram sessions & SQLite sidecar files
+sessions/
+*.session-wal
+*.session-shm
+
+# Runtime outputs, exports, caches & backup archives
+**/__pycache__/
+exports/
+*.zip
+*.log
+*.bak
+backup_pre_pg_*/
+
+# Personal / local notes & docs
+*_private*.md
+*_nas*.md
+docs/*_private*.md
+docs/*_personal*.md
+docs/*_nas*.md
+docs/local/
+

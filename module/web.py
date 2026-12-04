@@ -6,6 +6,7 @@ import os
 import threading
 
 from flask import Flask, jsonify, render_template, request
+from loguru import logger
 
 import utils
 from module.app import Application
@@ -75,13 +76,8 @@ def init_web(app: Application):
     """
     global _app
     _app = app
-    # Load download history into memory so WebUI shows completed tasks
-    from module.download_stat import load_downloads
-    load_downloads()
-    logger = logging.getLogger("web.init")
-    logger.info("download_history loaded into memory")
     if app.debug_web:
-        threading.Thread(target=run_web_server, args=(app,)).start()
+        threading.Thread(target=run_web_server, daemon=True, args=(app,)).start()
     else:
         threading.Thread(
             target=get_flask_app().run, daemon=True, args=(app.web_host, app.web_port)

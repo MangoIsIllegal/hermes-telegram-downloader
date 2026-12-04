@@ -600,6 +600,8 @@ async def update_download_status(
         await report_bot_status(node.bot, node)
 
     # Report progress at every 20% milestone during active download
+    elif node.bot and node.initial_progress_reported and down_byte > 0:
+        from module.pyrogram_extension import report_bot_status
         dl_result = _download_result.get(chat_id, {})
         total = 0
         weighted = 0
@@ -628,6 +630,7 @@ async def update_download_status(
 
 
 _HISTORY_FILE = os.path.join(os.path.abspath("."), "log", "download_history.json")
+_downloads_loaded: bool = False
 
 
 def save_downloads():
@@ -667,11 +670,14 @@ def save_downloads():
         logger.warning(f"Failed to save download history: {e}")
 
 
-def load_downloads():
+def load_downloads(force: bool = False):
     """Load completed and failed downloads from file."""
-    global _download_result, _failed_downloads, _chat_titles
+    global _download_result, _failed_downloads, _chat_titles, _downloads_loaded
+    if _downloads_loaded and not force:
+        return
     try:
         if not os.path.exists(_HISTORY_FILE):
+            _downloads_loaded = True
             return
 
         with open(_HISTORY_FILE, "r", encoding="utf-8") as f:
@@ -702,6 +708,7 @@ def load_downloads():
 
         # Restore failed downloads
         _failed_downloads = data.get("failed", [])
+        _downloads_loaded = True
 
         logger.info(f"Loaded {len(data.get('completed', []))} completed, {len(_failed_downloads)} failed downloads")
     except Exception as e:

@@ -1,0 +1,32 @@
+# 复制为 docker-compose.yaml 后按本机修改；个性化映射不入库
+# Copy this file to docker-compose.yaml and adjust paths/env for your machine.
+# Never commit your real docker-compose.yaml, config.yaml, data.yaml, sessions/, log/, or temp/ to Git.
+
+services:
+  hermes-telegram-downloader:
+    build: .
+    container_name: hermes-telegram-downloader
+    network_mode: bridge
+    stdin_open: true
+    tty: true
+    ports:
+      - "5000:5000"
+    environment:
+      - TZ=Asia/Shanghai
+      # Optional proxy settings (uncomment and replace with your proxy endpoint)
+      # - http_proxy=socks5://your-proxy-host:1080
+      # - https_proxy=socks5://your-proxy-host:1080
+      # Optional WebUI session signing key
+      # - WEB_SECRET_KEY=<your-random-hex-key>
+      # Optional PostgreSQL password (used when storage.backend is postgres)
+      # - TGDOWN_PG_PASSWORD=<your-db-password>
+    volumes:
+      # Download directory (replace /path/to/downloads with your actual host/NAS path)
+      - "/path/to/downloads:/app/downloads/"
+      # Persistent configuration & runtime state
+      - "./config.yaml:/app/config.yaml"
+      - "./data.yaml:/app/data.yaml"
+      - "./log:/app/log/"
+      - "./sessions:/app/sessions"
+      - "./temp:/app/temp"
+    restart: unless-stopped

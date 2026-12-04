@@ -21,6 +21,7 @@ from module.get_chat_history_v2 import get_chat_history_v2
 from module.language import _t
 from module.pyrogram_extension import (
     HookClient,
+    _unified_flood_wait,
     fetch_message,
     get_extension,
     record_download_status,
@@ -196,8 +197,10 @@ def _check_timeout(retry: int, _: int):
 def _can_download(_type: str, file_formats: dict, file_format: Optional[str]) -> bool:
     """Check if the given file format can be downloaded."""
     if _type in ["audio", "document", "video"]:
-        allowed_formats: list = file_formats[_type]
-        if not file_format in allowed_formats and allowed_formats[0] != "all":
+        allowed_formats: list = file_formats.get(_type) or []
+        if not allowed_formats or (
+            file_format not in allowed_formats and "all" not in allowed_formats
+        ):
             return False
     return True
 
@@ -396,8 +399,9 @@ async def _get_media_meta(
     _type: str,
 ) -> Tuple[str, str, Optional[str]]:
     """Extract file name and file id from media object."""
+    mime_type: str = getattr(media_obj, "mime_type", None) or ""
     if _type in ["audio", "document", "video"]:
-        file_format: Optional[str] = media_obj.mime_type.split("/")[-1]
+        file_format: Optional[str] = mime_type.split("/")[-1] if mime_type else None
     else:
         file_format = None
 
@@ -413,7 +417,8 @@ async def _get_media_meta(
         datetime_dir_name = "0"
 
     if _type in ["voice", "video_note"]:
-        file_format = media_obj.mime_type.split("/")[-1]
+        default_ext = "ogg" if _type == "voice" else "mp4"
+        file_format = mime_type.split("/")[-1] if mime_type else default_ext
         file_save_path = app.get_file_save_path(_type, dirname, datetime_dir_name)
         file_name = "{} - {}_{}.{}".format(
             message.id, _type, media_obj.date.isoformat(), file_format,
@@ -428,22 +433,19 @@ async def _get_media_meta(
         file_name_suffix = ".unknown"
         if not file_name:
             file_name_suffix = get_extension(
-                media_obj.file_id, getattr(media_obj, "mime_type", "")
+                media_obj.file_id, mime_type
             )
         else:
             _, file_name_without_suffix = os.path.split(os.path.normpath(file_name))
             file_name, file_name_suffix = os.path.splitext(file_name_without_suffix)
             if not file_name_suffix:
                 file_name_suffix = get_extension(
-                    media_obj.file_id, getattr(media_obj, "mime_type", "")
+                    media_obj.file_id, mime_type
                 )
 
         if caption:
             caption = validate_title(caption)
             app.set_caption_name(chat_id, message.media_group_id, caption)
-            app.set_caption_entities(
-                chat_id, message.media_group_id, message.caption_entities
-            )
         else:
             caption = app.get_caption_name(chat_id, message.media_group_id)
 
@@ -556,7 +558,7 @@ async def save_msg_to_file(app, chat_id: Union[int, str], message: pyrogram.type
     datetime_dir_name = message.date.strftime(app.date_format) if message.date else "0"
     file_save_path = app.get_file_save_path("msg", dirname, datetime_dir_name)
     file_name = os.path.join(
-        app.temp_save_path, file_save_path,
+        file_save_path,
         f"{app.get_file_name(message.id, None, None)}.txt",
     )
     os.makedirs(os.path.dirname(file_name), exist_ok=True)
@@ -569,6 +571,7 @@ async def save_msg_to_file(app, chat_id: Union[int, str], message: pyrogram.type
 
 async def download_task(client: pyrogram.Client, message: pyrogram.types.Message, node: TaskNode):
     """Download and Forward media"""
+    message_id = message.id if message else getattr(node, "source_message_id", 0)
     download_status, file_name, error_message = await download_media(
         client, message, app.media_types, app.file_formats, node
     )
@@ -578,11 +581,11 @@ async def download_task(client: pyrogram.Client, message: pyrogram.types.Message
         cached = _gct(node.source_chat_id)
         if cached:
             node.source_chat_title = cached
-    if app.enable_download_txt and message.text and not message.media:
+    if app.enable_download_txt and message and message.text and not message.media:
         download_status, file_name = await save_msg_to_file(app, node.chat_id, message)
     if not node.bot:
-        app.set_download_id(node, message.id, download_status)
-    node.download_status[message.id] = download_status
+        app.set_download_id(node, message_id, download_status)
+    node.download_status[message_id] = download_status
     file_size = os.path.getsize(file_name) if file_name else 0
     # Record failed downloads to the failed list for webui display
     if download_status is DownloadStatus.FailedDownload:
@@ -602,16 +605,16 @@ async def download_task(client: pyrogram.Client, message: pyrogram.types.Message
             # For direct messages, use current message link
             chat_id_for_link = message.chat.id
             if hasattr(message.chat, 'username') and message.chat.username:
-                source_link = f"https://t.me/{message.chat.username}/{message.id}"
+                source_link = f"https://t.me/{message.chat.username}/{message_id}"
             else:
                 if str(chat_id_for_link).startswith("-100"):
                     link_id = str(chat_id_for_link)[4:]
                 else:
                     link_id = str(chat_id_for_link)
-                source_link = f"https://t.me/c/{link_id}/{message.id}"
+                source_link = f"https://t.me/c/{link_id}/{message_id}"
         _add_failed_download(
             chat_id=node.chat_id,
-            msg_id=message.id if message else message_id,
+            msg_id=message_id,
             task_id=task_id_display,
             file_name=file_name or "",
             error_message=error_message or "下载失败",
@@ -621,11 +624,11 @@ async def download_task(client: pyrogram.Client, message: pyrogram.types.Message
         )
         # Remove from active download list so it doesn't stay in WebUI forever
         from module.download_stat import delete_download_result_entry as _ddre
-        _ddre(node.chat_id, message.id if message else message_id)
+        _ddre(node.chat_id, message_id)
     elif download_status is DownloadStatus.SkipDownload:
         # Remove placeholder from active download list
         from module.download_stat import delete_download_result_entry as _ddre
-        _ddre(node.chat_id, message.id if message else message_id)
+        _ddre(node.chat_id, message_id)
     await upload_telegram_chat(
         client, node.upload_user if node.upload_user else client,
         app, node, message, download_status, file_name,
@@ -634,7 +637,7 @@ async def download_task(client: pyrogram.Client, message: pyrogram.types.Message
         ui_file_name = file_name
         if app.hide_file_name:
             ui_file_name = f"****{os.path.splitext(file_name)[-1]}"
-        if await app.upload_file(file_name, update_cloud_upload_stat, (node, message.id, ui_file_name)):
+        if await app.upload_file(file_name, update_cloud_upload_stat, (node, message_id, ui_file_name)):
             node.upload_success_count += 1
     await report_bot_download_status(node.bot, node, download_status, file_size)
     # Send final status with full stats immediately for single downloads
@@ -668,8 +671,9 @@ async def download_media(
     media_size = 0
     _media = None
     error_message = ""  # Track specific error reason
+    message_id = message.id if message else 0
     # 心跳 key：与 update_download_status / worker watchdog 一致
-    composite_key = f"{node.chat_id}_{message.id}" if message else ""
+    composite_key = f"{node.chat_id}_{message_id}" if message else ""
     # Skip the initial fetch_message — the pending consumer already called
     # get_messages seconds ago, so the file reference is fresh. The extra
     # get_messages call here was causing indefinite blocks when TG rate-limits
@@ -699,7 +703,7 @@ async def download_media(
                     file_size = os.path.getsize(file_name)
                     if media_size > 0 and file_size >= media_size:
                         logger.info(
-                            f"id={message.id} {ui_file_name} "
+                            f"id={message_id} {ui_file_name} "
                             f"{_t('already download,download skipped')}."
                         )
                         return DownloadStatus.SkipDownload, None, ""
@@ -708,7 +712,7 @@ async def download_media(
                         backup_path = file_name + ".bak"
                         os.replace(file_name, backup_path)
                         logger.info(
-                            f"id={message.id} {ui_file_name} "
+                            f"id={message_id} {ui_file_name} "
                             f"{_t('File exists but size mismatch')}: "
                             f"{file_size} != {media_size}, {_t('re-downloading')}."
                         )
@@ -717,13 +721,13 @@ async def download_media(
             break
     except Exception as e:
         logger.error(
-            f"Message[{message.id}]: "
+            f"Message[{message_id}]: "
             f"{_t('could not be downloaded due to following exception')}:\n[{e}].",
             exc_info=True,
         )
         return DownloadStatus.SkipDownload, None, ""
     if _media is None:
-        logger.warning(f"Message[{message.id}]: no media found in message, skipping download")
+        logger.warning(f"Message[{message_id}]: no media found in message, skipping download")
         return DownloadStatus.SkipDownload, None, ""
     # Build source link from message for failed downloads
     source_link = ""
@@ -731,7 +735,7 @@ async def download_media(
         chat_id_for_link = message.chat.id
         # For private chats (user bot), use username if available
         if hasattr(message.chat, 'username') and message.chat.username:
-            source_link = f"https://t.me/{message.chat.username}/{message.id}"
+            source_link = f"https://t.me/{message.chat.username}/{message_id}"
         else:
             # For channels/supergroups, use c/ prefix
             # Remove -100 prefix for channels
@@ -739,9 +743,8 @@ async def download_media(
                 link_id = str(chat_id_for_link)[4:]
             else:
                 link_id = str(chat_id_for_link)
-            source_link = f"https://t.me/c/{link_id}/{message.id}"
+            source_link = f"https://t.me/c/{link_id}/{message_id}"
 
-    message_id = message.id
     total_wait = 0
     # 9-23 重构（Jayinne 2小时下载被3秒抖动判死）：for→while，
     # retry 显式管理——stream ended early 断流走独立退避（不消耗
@@ -766,10 +769,12 @@ async def download_media(
                     # 无条件刷新消息引用：上一轮的 message 对象引用可能已过期
                     # （FILE_REFERENCE_EXPIRED 正是这么发生的），fetch 幂等且便宜
                     try:
-                        message = await fetch_message(client, message)
-                        if message is None:
+                        _refreshed = await fetch_message(client, message)
+                        if _refreshed is None:
                             logger.error(f"Message[{message_id}] {ui_file_name}: 消息已被删除，终止续传")
+                            error_message = "消息不存在或已被删除"
                             break
+                        message = _refreshed
                     except Exception as fetch_err:
                         logger.warning(f"Message[{message_id}] {ui_file_name}: fetch_message failed: {fetch_err}")
                     resumed = await _resume_download_from_temp(
@@ -781,18 +786,18 @@ async def download_media(
                         await asyncio.sleep(0.5)
                         _move_to_download_path(temp_file_name, file_name)
                         _client_conn_errors["count"] = 0
-                        logger.info(f"Message[{message.id}] {ui_file_name}: 断点续传完成（pre-loop）")
+                        logger.info(f"Message[{message_id}] {ui_file_name}: 断点续传完成（pre-loop）")
                         return DownloadStatus.SuccessDownload, file_name, ""
                 except pyrogram.errors.exceptions.bad_request_400.BadRequest:
                     # 续传后大小仍不符 → 保留 temp 继续重试循环
-                    logger.warning(f"Message[{message.id}]: resume pre-loop size mismatch, will retry")
+                    logger.warning(f"Message[{message_id}]: resume pre-loop size mismatch, will retry")
                     error_message = "续传后大小不符"
                 except Exception as resume_err:
                     # 关键：绝不回落到 client.download_media —— 它 open("wb")
                     # 会把断点文件截断为 0，销毁全部进度（16:36 事故根因）。
                     # 保留 .temp，跳到下一轮 retry，用新引用继续续传。
                     logger.warning(
-                        f"Message[{message.id}] {ui_file_name}: pre-loop resume failed: "
+                        f"Message[{message_id}] {ui_file_name}: pre-loop resume failed: "
                         f"{type(resume_err).__name__}: {str(resume_err)[:100]}, "
                         f"retry with fresh reference (temp preserved)"
                     )
@@ -825,19 +830,19 @@ async def download_media(
                             _fw = int(_fw_m.group(1) or _fw_m.group(2))
                             _fw = min(_fw + 5, 3600)
                             logger.warning(
-                                f"Message[{message.id}] {ui_file_name}: "
+                                f"Message[{message_id}] {ui_file_name}: "
                                 f"resume FloodWait {_fw}s — sleeping, no retry counted"
                             )
                             _unified_flood_wait["until"] = time.time() + _fw + 5
                             _unified_flood_wait["reason"] = (
-                                f"续传 FloodWait (msg {message.id})"
+                                f"续传 FloodWait (msg {message_id})"
                             )
                             await _heartbeat_sleep(_fw, composite_key)
                             retry -= 1
                             continue
                         _backoff = min(15 * (2 ** (_net_retry - 1)), 600)
                         logger.warning(
-                            f"Message[{message.id}] {ui_file_name}: "
+                            f"Message[{message_id}] {ui_file_name}: "
                             f"resume network error (retry {_net_retry}), "
                             f"backoff {_backoff}s (does NOT consume download retries)"
                         )
@@ -922,7 +927,7 @@ async def download_media(
                 # without raising. Log details and set error_message for user.
                 reason = "下载返回为空" if temp_download_path is None else f"下载返回类型异常: {type(temp_download_path).__name__}"
                 logger.warning(
-                    f"Message[{message.id}] {ui_file_name}: "
+                    f"Message[{message_id}] {ui_file_name}: "
                     f"client.download_media returned {repr(temp_download_path)}, "
                     f"retry {retry + 1}/3"
                 )
@@ -933,9 +938,9 @@ async def download_media(
                     logger.error(f"Message[{message_id}] {ui_file_name}: fetch_message returned None, message may be deleted")
                     error_message = "消息不存在或已被删除"
                     break
-                if _check_timeout(retry, message.id):
+                if _check_timeout(retry, message_id):
                     logger.error(
-                        f"Message[{message.id}] {ui_file_name}: "
+                        f"Message[{message_id}] {ui_file_name}: "
                         f"download_media returned None/empty after 3 retries."
                     )
                     if error_message:
@@ -943,7 +948,7 @@ async def download_media(
         except pyrogram.errors.exceptions.bad_request_400.BadRequest:
             # 断点续传（9-21 修复）：保留 .temp，刷新消息引用后从断点续传
             logger.warning(
-                f"Message[{message.id}]: {_t('file reference expired, refetching')}..."
+                f"Message[{message_id}]: {_t('file reference expired, refetching')}..."
             )
             error_message = "文件引用过期"
             _client_conn_errors["count"] += 1
@@ -967,7 +972,7 @@ async def download_media(
                         await asyncio.sleep(0.5)
                         _move_to_download_path(temp_file_name, file_name)
                         _client_conn_errors["count"] = 0
-                        logger.info(f"Message[{message.id}] {ui_file_name}: 断点续传完成")
+                        logger.info(f"Message[{message_id}] {ui_file_name}: 断点续传完成")
                         return DownloadStatus.SuccessDownload, file_name, ""
                 except pyrogram.errors.exceptions.bad_request_400.BadRequest:
                     # 续传后大小仍不符 → 下一轮 retry；temp 已保留
@@ -975,16 +980,16 @@ async def download_media(
                     continue
                 except Exception as resume_err:
                     logger.warning(
-                        f"Message[{message.id}] {ui_file_name}: resume failed: "
+                        f"Message[{message_id}] {ui_file_name}: resume failed: "
                         f"{type(resume_err).__name__}: {str(resume_err)[:100]}, "
                         f"retry with fresh reference (temp preserved)"
                     )
                     error_message = f"续传失败: {str(resume_err)[:60]}"
                     # 不删除 temp，不回落到 download_media（会截断 .temp）
                     await asyncio.sleep(RETRY_TIME_OUT)
-            if _check_timeout(retry, message.id):
+            if _check_timeout(retry, message_id):
                 logger.error(
-                    f"Message[{message.id}]: {_t('file reference expired for 3 retries, download skipped.')}"
+                    f"Message[{message_id}]: {_t('file reference expired for 3 retries, download skipped.')}"
                 )
                 error_message = "文件引用过期（重试3次后失败）"
         except (pyrogram.errors.exceptions.flood_420.FloodWait,
@@ -997,14 +1002,13 @@ async def download_media(
             total_wait += wait_err.value
             if total_wait > 600:
                 logger.error(
-                    f"Message[{message.id}]: {_t('FloodWait total timeout exceeded, download skipped.')}"
+                    f"Message[{message_id}]: {_t('FloodWait total timeout exceeded, download skipped.')}"
                 )
                 error_message = f"频率限制总超时，累计等待{total_wait}秒"
                 break
             # Set unified cooldown so edit_message and pending consumer pause too
-            from module.pyrogram_extension import _unified_flood_wait
             _unified_flood_wait["until"] = time.time() + wait_err.value + 5
-            _unified_flood_wait["reason"] = f"download_media FloodWait {wait_err.value}s (msg {message.id})"
+            _unified_flood_wait["reason"] = f"download_media FloodWait {wait_err.value}s (msg {message_id})"
             # First FloodWait for this file: notify user so they know progress is paused
             if total_wait == wait_err.value and node and node.bot and getattr(node, "from_user_id", ""):
                 try:
@@ -1018,9 +1022,9 @@ async def download_media(
                 except Exception:
                     pass
             await _heartbeat_sleep(wait_err.value, composite_key)
-            logger.info("Message[{}]: FlowWait {}s, waiting (total={}s)", message.id, wait_err.value, total_wait)
+            logger.info("Message[{}]: FlowWait {}s, waiting (total={}s)", message_id, wait_err.value, total_wait)
             error_message = f"频率限制，等待{wait_err.value}秒"
-            _check_timeout(retry, message.id)
+            _check_timeout(retry, message_id)
             # Notify user that download has resumed after FloodWait
             if node and node.bot and getattr(node, "from_user_id", ""):
                 try:
@@ -1035,14 +1039,14 @@ async def download_media(
         except TypeError:
             _cleanup_temp_file(temp_file_name)
             logger.warning(
-                f"{_t('Timeout Error occurred when downloading Message')}[{message.id}], "
+                f"{_t('Timeout Error occurred when downloading Message')}[{message_id}], "
                 f"{_t('retrying after')} {RETRY_TIME_OUT} {_t('seconds')}"
             )
             error_message = "下载超时"
             await asyncio.sleep(RETRY_TIME_OUT)
-            if _check_timeout(retry, message.id):
+            if _check_timeout(retry, message_id):
                 logger.error(
-                    f"Message[{message.id}]: {_t('Timing out after 3 reties, download skipped.')}"
+                    f"Message[{message_id}]: {_t('Timing out after 3 reties, download skipped.')}"
                 )
                 error_message = "下载超时（重试3次后失败）"
         except TimeoutError as e:
@@ -1051,9 +1055,8 @@ async def download_media(
             _cleanup_temp_file(temp_file_name)
             # 递增退避：第1次60s，第2次120s，第3次300s
             backoff = [60, 120, 300][min(retry, 2)]
-            from module.pyrogram_extension import _unified_flood_wait
             _unified_flood_wait["until"] = time.time() + backoff + 5
-            _unified_flood_wait["reason"] = f"连接超时疑似限速 (msg {message.id})"
+            _unified_flood_wait["reason"] = f"连接超时疑似限速 (msg {message_id})"
             _client_conn_errors["count"] += 1
             if await _maybe_reconnect_client():
                 backoff = 5  # Short backoff after reconnect
@@ -1073,9 +1076,14 @@ async def download_media(
             await _heartbeat_sleep(backoff, composite_key)
             # 刷新消息引用（可能已过期），用 try-except 防止二次超时
             try:
-                message = await fetch_message(client, message)
+                _refreshed = await fetch_message(client, message)
+                if _refreshed is None:
+                    logger.error(f"Message[{message_id}] {ui_file_name}: fetch_message returned None after timeout, message may be deleted")
+                    error_message = "消息不存在或已被删除（超时刷新）"
+                    break
+                message = _refreshed
             except Exception as fetch_err:
-                logger.warning(f"Message[{message.id}]: fetch_message 也超时: {fetch_err}")
+                logger.warning(f"Message[{message_id}]: fetch_message 也超时: {fetch_err}")
             error_message = f"连接超时疑似限速（等待{backoff}秒后重试）"
         except OSError as e:
             # 连接级错误（网络断连、代理断开等）
@@ -1087,7 +1095,7 @@ async def download_media(
                 # 看起来像超时，用长退避 + 设 cooldown
                 backoff = [60, 120, 300][min(retry, 2)]
                 _unified_flood_wait["until"] = time.time() + backoff + 5
-                _unified_flood_wait["reason"] = f"连接超时疑似限速 (msg {message.id})"
+                _unified_flood_wait["reason"] = f"连接超时疑似限速 (msg {message_id})"
             else:
                 # 普通连接错误，指数退避：10s, 60s, 300s
                 # 9-23 判死审计批次2：上限从 40s 提到 300s——代理故障恢复
@@ -1099,7 +1107,7 @@ async def download_media(
             if await _maybe_reconnect_client():
                 backoff = 5  # Short backoff after reconnect
             logger.warning(
-                f"Message[{message.id}] {ui_file_name}: connection error ({type(e).__name__}), "
+                f"Message[{message_id}] {ui_file_name}: connection error ({type(e).__name__}), "
                 f"retry {retry + 1}/3 after {backoff}s backoff"
             )
             error_message = f"连接错误: {str(e)[:80]}"
@@ -1109,9 +1117,9 @@ async def download_media(
                 logger.error(f"Message[{message_id}] {ui_file_name}: fetch_message returned None after connection error")
                 error_message = "连接错误后消息不可用"
                 break
-            if _check_timeout(retry, message.id):
+            if _check_timeout(retry, message_id):
                 logger.error(
-                    f"Message[{message.id}] {ui_file_name}: connection failed after 3 retries"
+                    f"Message[{message_id}] {ui_file_name}: connection failed after 3 retries"
                 )
                 error_message = f"连接错误（重试3次后失败）"
         except Exception as e:
@@ -1122,7 +1130,7 @@ async def download_media(
             # of breaking immediately.
             if "doesn't contain any downloadable media" in error_str:
                 logger.warning(
-                    f"Message[{message.id}] {ui_file_name}: stale file reference "
+                    f"Message[{message_id}] {ui_file_name}: stale file reference "
                     f"(no downloadable media), refreshing message (retry {retry + 1}/3)"
                 )
                 error_message = "文件引用过期，正在刷新消息"
@@ -1132,15 +1140,15 @@ async def download_media(
                     logger.error(f"Message[{message_id}] {ui_file_name}: fetch_message returned None (stale file ref)")
                     error_message = "文件引用过期且消息不可用"
                     break
-                if _check_timeout(retry, message.id):
+                if _check_timeout(retry, message_id):
                     logger.error(
-                        f"Message[{message.id}] {ui_file_name}: "
+                        f"Message[{message_id}] {ui_file_name}: "
                         f"still no downloadable media after 3 retries with message refresh"
                     )
                     error_message = "文件引用过期（刷新消息后重试3次仍失败）"
                 continue
             logger.error(
-                f"Message[{message.id}]: "
+                f"Message[{message_id}]: "
                 f"{_t('could not be downloaded due to following exception')}:\n[{e}].",
                 exc_info=True,
             )
@@ -1151,14 +1159,19 @@ async def download_media(
             node._unknown_err_retries = _unknown_retries
             if _unknown_retries <= 1 and retry < 2:
                 logger.warning(
-                    f"Message[{message.id}] {ui_file_name}: "
+                    f"Message[{message_id}] {ui_file_name}: "
                     f"unknown exception, retrying once before giving up "
                     f"(temp preserved, {_unknown_retries}/1)"
                 )
                 error_message = f"下载异常（重试{_unknown_retries}/1）: {error_str[:80]}"
                 await asyncio.sleep(RETRY_TIME_OUT)
                 try:
-                    message = await fetch_message(client, message)
+                    _refreshed = await fetch_message(client, message)
+                    if _refreshed is None:
+                        logger.error(f"Message[{message_id}] {ui_file_name}: fetch_message returned None (unknown exception), message may be deleted")
+                        error_message = "消息不存在或已被删除"
+                        break
+                    message = _refreshed
                 except Exception:
                     pass  # 刷新失败不影响重试本身
                 continue
@@ -1171,20 +1184,20 @@ async def download_media(
         if media_size > 0 and temp_size >= media_size:
             try:
                 _move_to_download_path(temp_file_name, file_name)
-                logger.info(f"Message[{message.id}] {ui_file_name}: 下载实际已完成(temp {temp_size}字节)")
+                logger.info(f"Message[{message_id}] {ui_file_name}: 下载实际已完成(temp {temp_size}字节)")
                 return DownloadStatus.SkipDownload, file_name, ""
             except Exception as e:
-                logger.warning(f"Message[{message.id}]: 移动已完成文件失败: {e}")
+                logger.warning(f"Message[{message_id}]: 移动已完成文件失败: {e}")
     _cleanup_temp_file(temp_file_name)
     # 场景2: 目标文件已存在（可能被并发任务或之前的成功下载写入）
     if file_name and _is_exist(file_name):
         file_size = os.path.getsize(file_name)
         if media_size > 0 and file_size >= media_size:
-            logger.info(f"Message[{message.id}] {ui_file_name}: 文件已存在({file_size}字节)，标记为跳过")
+            logger.info(f"Message[{message_id}] {ui_file_name}: 文件已存在({file_size}字节)，标记为跳过")
             return DownloadStatus.SkipDownload, None, ""
     # Log the specific failure reason before returning
     final_reason = error_message or "下载失败（未知原因）"
-    logger.warning(f"Message[{message.id}] {ui_file_name}: download failed after 3 retries, reason: {final_reason}")
+    logger.warning(f"Message[{message_id}] {ui_file_name}: download failed after 3 retries, reason: {final_reason}")
     return DownloadStatus.FailedDownload, None, final_reason
 
 
@@ -1300,8 +1313,8 @@ async def worker(client: pyrogram.client.Client):
                 watchdog_triggered = False
                 try:
                     while not dl_task.done():
-                        await asyncio.sleep(30)
-                        if dl_task.done():
+                        done, _ = await asyncio.wait({dl_task}, timeout=30)
+                        if dl_task in done:
                             break
                         age = get_task_heartbeat_age(composite_key)
                         # pickup 已 seed 心跳，age 恒 >= 0；无 -1 分支
@@ -1369,6 +1382,8 @@ async def worker(client: pyrogram.client.Client):
                             )
                             _move_task_to_failed(node, message, err_msg)
                     else:
+                        if not dl_task.done():
+                            dl_task.cancel()
                         raise
                 finally:
                     clear_task_heartbeat(composite_key)
@@ -1476,7 +1491,6 @@ async def download_chat_task(client: pyrogram.Client, chat_download_config: Chat
         if caption:
             caption = validate_title(caption)
             app.set_caption_name(node.chat_id, message.media_group_id, caption)
-            app.set_caption_entities(node.chat_id, message.media_group_id, message.caption_entities)
         else:
             caption = app.get_caption_name(node.chat_id, message.media_group_id)
         set_meta_data(meta_data, message, caption)
@@ -1507,28 +1521,14 @@ async def download_chat_task(client: pyrogram.Client, chat_download_config: Chat
 
 async def download_all_chat(client: pyrogram.Client):
     """Download All chat"""
-    from module.task_store import save_task as _save_task
     for key, value in app.chat_download_config.items():
         value.node = TaskNode(chat_id=key)
-        _save_task(
-            task_id=value.node.task_id,
-            chat_id=key,
-            url="",
-            start_offset_id=value.last_read_message_id,
-            end_offset_id=0,
-            limit=0,
-            download_filter=value.download_filter,
-            from_user_id=0,
-            task_type="config",
-        )
         try:
             await download_chat_task(client, value, value.node)
         except Exception as e:
             logger.warning(f"Download {key} error: {e}")
         finally:
-                    value.need_check = True
-                    from module.task_store import complete_task
-                    complete_task(value.node.task_id)
+            value.need_check = True
 
 
 async def run_until_all_task_finish():
@@ -1934,7 +1934,7 @@ def main():
         # correct loop. Creating asyncio.Queue at module import time (before
         # loop starts) can cause put/get to use different loop references,
         # resulting in workers never receiving items.
-        global queue
+        global queue, _live_workers
         queue = asyncio.Queue()
         logger.success(_t("Successfully started (Press Ctrl+C to stop)"))
         app.loop.create_task(download_all_chat(client))
@@ -1963,6 +1963,7 @@ def main():
         app.loop.run_until_complete(stop_server(client))
         for task in tasks:
             task.cancel()
+        app.executor.shutdown(wait=False)
         logger.info(_t("Stopped!"))
         logger.info(f"{_t('update config')}......")
         app.update_config()

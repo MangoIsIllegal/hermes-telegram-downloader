@@ -387,109 +387,6 @@ class DownloadBot:
         except Exception as e:
             logger.warning(f"Failed to update task counter after recovery: {e}")
 
-    async def _recover_forward_task(self, task_data, node, offset_id):
-        """Recover a forward task from last checkpoint."""
-        from module.pyrogram_extension import report_bot_status
-        forward_failed = False
-        try:
-            async for item in get_chat_history_v2(
-                self.client, node.chat_id,
-                limit=node.limit, max_id=node.end_offset_id,
-                offset_id=offset_id, reverse=True,
-            ):
-                if not node.has_protected_content:
-                    await forward_normal_content(self.client, node, item)
-                else:
-                    await self.add_download_task(item, node)
-                update_task_progress(node.task_id, item.id)
-                if node.is_stop_transmission:
-                    break
-        except Exception as e:
-            forward_failed = True
-            logger.warning(f"Forward recovery failed for task {node.task_id}: {e}")
-        finally:
-            await report_bot_status(self.bot, node, immediate_reply=True)
-            # Only mark as stopped if forward actually failed (exception thrown).
-            # For non-protected content, total_task stays 0 because forward_normal_content
-            # doesn't use add_download_task — that's normal, not a failure.
-            if forward_failed:
-                node.stop_transmission()
-            complete_task(node.task_id)
-
-    async def _recover_direct_task(self, task_data, node):
-        """Recover a direct download task (single message)."""
-        from module.pyrogram_extension import report_bot_status
-        extra_data = task_data.get("extra_data", {})
-        message_id = extra_data.get("message_id", 0)
-        source_chat_id = extra_data.get("source_chat_id", 0)
-        source_message_id = extra_data.get("source_message_id", 0)
-
-        if not message_id and not source_message_id:
-            logger.warning(f"Direct recovery failed: no message_id for task {node.task_id}")
-            complete_task(node.task_id)
-            return
-
-        success = False
-        msg = None
-        try:
-            # Try source channel first (more reliable for forwarded messages)
-            if source_chat_id and source_message_id:
-                msg = await self.client.get_messages(source_chat_id, source_message_id)
-                if msg and msg.media:
-                    logger.info(f"Recovery: re-downloading from source {source_chat_id}/{source_message_id} for task {node.task_id}")
-                else:
-                    logger.info(f"Recovery: source message has no media, trying original chat")
-                    msg = None
-
-            # Fallback: try original chat_id + message_id
-            if not msg and message_id:
-                msg = await self.client.get_messages(node.chat_id, message_id)
-
-            if msg and msg.media:
-                # Check if file already exists in download history
-                from module.download_stat import get_download_result
-                _dlr = get_download_result()
-                _exists = False
-                if node.chat_id in _dlr:
-                    for _mid, _val in _dlr[node.chat_id].items():
-                        if str(_val.get("task_id")) == str(node.task_id) and _val.get("down_byte", 0) > 0 and _val.get("down_byte") == _val.get("total_size"):
-                            _exists = True
-                            break
-                if not _exists:
-                    logger.info(f"Recovery: re-downloading message {message_id} for task {node.task_id}")
-                    await self.add_download_task(msg, node)
-                    node.is_running = True
-                    # Wait for download to finish (no timeout — large files may take hours)
-                    while node.total_task == 0 or node.total_download_task < node.total_task:
-                        await asyncio.sleep(3)
-                        if node.is_stop_transmission:
-                            break
-                else:
-                    logger.info(f"Recovery: file already exists for task {node.task_id}, marking complete")
-                    node.total_task = 1
-                    node.total_download_task = 1
-                    node.success_download_task = 1
-                    success = True
-                # Check if download actually succeeded
-                if node.success_download_task > 0:
-                    success = True
-                else:
-                    logger.warning(f"Recovery: task {node.task_id} completed but 0 successful downloads (total={node.total_task}, success={node.success_download_task})")
-            else:
-                logger.warning(f"Direct recovery: message not found or has no media (msg={msg is not None}, media={getattr(msg, 'media', None) if msg else None})")
-        except Exception as e:
-            logger.warning(f"Direct recovery failed for task {node.task_id}: {e}")
-        finally:
-            await report_bot_status(self.bot, node, immediate_reply=True)
-            if not success:
-                node.stop_transmission()
-            if success:
-                complete_task(node.task_id)
-            else:
-                # Cleanup temp files from failed recovery
-                _cleanup_task_temp_files(node.chat_id)
-                logger.info(f"Recovery task {node.task_id} not completed, will retry next restart")
-
     def assign_config(self, _config: dict):
         """assign config from str.
 
@@ -623,7 +520,6 @@ class DownloadBot:
                     "Listen forward, use the method to directly enter /listen_forward to view"
                 ),
             ),
-            types.BotCommand("add_filter", _t("Add download filter, use the method to directly enter /add_filter to view")),
             types.BotCommand("add_ad", "Add advertisement filter (keyword to skip on forward)"),
             types.BotCommand("remove_ad", "Remove advertisement filter"),
             types.BotCommand("add_replace_ad", "Add replace advertisement (message_link keyword)"),
@@ -756,13 +652,6 @@ class DownloadBot:
                 & pyrogram.filters.user(self.allowed_user_ids),
             )
         )
-        self.bot.add_handler(
-            MessageHandler(
-                add_filter,
-                filters=pyrogram.filters.command(["add_filter"])
-                & pyrogram.filters.user(self.allowed_user_ids),
-            )
-        )
 
         self.bot.add_handler(
             MessageHandler(
@@ -871,30 +760,6 @@ _pending_timeout_counts: dict = {}
 _bot = DownloadBot()
 
 
-def _cleanup_task_temp_files(chat_id: int):
-    """Remove temp files for a specific chat from temp directory."""
-    temp_dir = os.path.join(os.path.abspath("."), "temp")
-    chat_dir = os.path.join(temp_dir, str(chat_id))
-    if not os.path.isdir(chat_dir):
-        return
-    removed = 0
-    for f in os.listdir(chat_dir):
-        if f.endswith('.temp'):
-            try:
-                os.remove(os.path.join(chat_dir, f))
-                removed += 1
-            except OSError:
-                pass
-    # Remove directory if empty
-    try:
-        if not os.listdir(chat_dir):
-            os.rmdir(chat_dir)
-    except OSError:
-        pass
-    if removed:
-        logger.info(f"Cleanup: removed {removed} stale temp files for chat {chat_id}")
-
-
 async def start_download_bot(
     app: Application,
     client: pyrogram.Client,
@@ -970,8 +835,7 @@ async def send_help_str(client: pyrogram.Client, chat_id):
             f"/forward_to_comments <src_link> <dst_link> <start_id> <end_id> - {_t('转发媒体到评论区')}\n"
             f"/listen_forward <src_link> <dst_link> [filter] - {_t('实时监听并自动转发新消息')}\n"
             f"/stop - {_t('停止下载/转发/监听转发（交互式按钮选择）')}\n"
-            f"/set_language en|ru|zh|ua - {_t('设置语言')}\n"
-            f"/add_filter <filter> - {_t('设置下载过滤器')}\n\n"
+            f"/set_language en|ru|zh|ua - {_t('设置语言')}\n\n"
             f"{_t('**快捷操作（无需命令）：**')}\n"
             f"• {_t('发送 Telegram 消息链接')} - {_t('下载单条消息')}\n"
             f"• {_t('转发一条媒体消息给机器人')} - {_t('下载或重新上传该媒体')}\n\n"
@@ -1080,40 +944,6 @@ async def get_info(client: pyrogram.Client, message: pyrogram.types.Message):
         message.from_user.id,
         msg,
     )
-
-
-async def add_filter(client: pyrogram.Client, message: pyrogram.types.Message):
-    """
-    Set the download filter of the bot.
-
-    Parameters:
-        client (pyrogram.Client): The pyrogram client.
-        message (pyrogram.types.Message): The message containing the command.
-
-    Returns:
-        None
-    """
-
-    args = message.text.split(maxsplit=1)
-    if len(args) != 2:
-        await client.send_message(
-            message.from_user.id,
-            _t("Invalid command format. Please use /add_filter your filter"),
-        )
-        return
-
-    filter_str = replace_date_time(args[1])
-    res, err = _bot.filter.check_filter(filter_str)
-    if res:
-        _bot.app.down = args[1]
-        await client.send_message(
-            message.from_user.id, f"{_t('Add download filter')} : {args[1]}"
-        )
-    else:
-        await client.send_message(
-            message.from_user.id, f"{err}\n{_t('Check error, please add again!')}"
-        )
-    return
 
 
 async def add_filter_advertisement_filter(
@@ -1587,6 +1417,7 @@ async def download_from_link(client: pyrogram.Client, message: pyrogram.types.Me
         await client.send_message(
             message.from_user.id, msg, parse_mode=pyrogram.enums.ParseMode.HTML
         )
+        return
 
     chat_id, message_id, _ = await parse_link(_bot.client, text[0])
 
@@ -1651,9 +1482,13 @@ async def download_from_bot(client: pyrogram.Client, message: pyrogram.types.Mes
     limit = 0
     if end_offset_id:
         if end_offset_id < start_offset_id:
-            raise ValueError(
-                f"end_offset_id < start_offset_id, {end_offset_id} < {start_offset_id}"
+            await client.send_message(
+                message.from_user.id,
+                f"end_offset_id({end_offset_id}) < start_offset_id({start_offset_id}), "
+                f"end_offset_id {_t('must be greater than')} start_offset_id",
+                reply_to_message_id=message.id,
             )
+            return
 
         limit = end_offset_id - start_offset_id + 1
 
@@ -1666,6 +1501,7 @@ async def download_from_bot(client: pyrogram.Client, message: pyrogram.types.Mes
             await client.send_message(
                 message.from_user.id, err, reply_to_message_id=message.id
             )
+            return None
             return
     entity = None
     try:
@@ -1788,6 +1624,7 @@ async def get_forward_task_node(
             await client.send_message(
                 message.from_user.id, err, reply_to_message_id=message.id
             )
+            return None
 
     last_reply_message = await client.send_message(
         message.from_user.id,
@@ -2399,6 +2236,10 @@ async def stop_task(
     task_type: TaskType,
 ):
     """Stop task"""
+    try:
+        await query.answer()
+    except Exception:
+        pass
     if query.data == queryHandler:
         buttons: List[InlineKeyboardButton] = []
         temp_buttons: List[InlineKeyboardButton] = []
@@ -2425,21 +2266,21 @@ async def stop_task(
                 ],
             )
             await client.edit_message_text(
-                query.message.from_user.id,
+                query.message.chat.id,
                 query.message.id,
                 f"{_t('Stop')} {_t(task_type.name)}...",
                 reply_markup=InlineKeyboardMarkup(buttons),
             )
         else:
             await client.edit_message_text(
-                query.message.from_user.id,
+                query.message.chat.id,
                 query.message.id,
                 f"{_t('No Task')}",
             )
     else:
         task_id = query.data.split(" ")[2]
         await client.edit_message_text(
-            query.message.from_user.id,
+            query.message.chat.id,
             query.message.id,
             f"{_t('Stop')} {_t(task_type.name)}...",
         )

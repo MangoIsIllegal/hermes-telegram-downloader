@@ -6,7 +6,6 @@ import inspect
 import os
 import re
 from asyncio import subprocess
-from subprocess import Popen
 from typing import Callable
 from zipfile import ZipFile
 
@@ -57,15 +56,23 @@ class CloudDrive:
             drive_config.aligo = Aligo()
 
     @staticmethod
-    def rclone_mkdir(drive_config: CloudDriveConfig, remote_dir: str):
+    async def rclone_mkdir(drive_config: CloudDriveConfig, remote_dir: str) -> bool:
         """mkdir in remote"""
-        with Popen(
-            f'"{drive_config.rclone_path}" mkdir "{remote_dir}/"',
-            shell=True,
+        proc = await asyncio.create_subprocess_exec(
+            drive_config.rclone_path,
+            "mkdir",
+            f"{remote_dir}/",
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
-        ):
-            pass
+        )
+        stdout, _ = await proc.communicate()
+        if proc.returncode != 0:
+            err_msg = stdout.decode(errors="replace").strip() if stdout else ""
+            logger.error(
+                f"rclone mkdir failed (rc={proc.returncode}) for {remote_dir}: {err_msg}"
+            )
+            return False
+        return True
 
     @staticmethod
     def aligo_mkdir(drive_config: CloudDriveConfig, remote_dir: str):
@@ -107,60 +114,78 @@ class CloudDrive:
             ).replace("\\", "/")
 
             if not drive_config.dir_cache.get(remote_dir):
-                CloudDrive.rclone_mkdir(drive_config, remote_dir)
-                drive_config.dir_cache[remote_dir] = True
+                if await CloudDrive.rclone_mkdir(drive_config, remote_dir):
+                    drive_config.dir_cache[remote_dir] = True
 
             zip_file_path: str = ""
             file_path = local_file_path
             if drive_config.before_upload_file_zip:
-                zip_file_path = CloudDrive.zip_file(local_file_path)
+                zip_file_path = await asyncio.to_thread(
+                    CloudDrive.zip_file, local_file_path
+                )
                 file_path = zip_file_path
             else:
                 file_path = local_file_path
 
-            cmd = (
-                f'"{drive_config.rclone_path}" copy "{file_path}" '
-                f'"{remote_dir}/" --create-empty-src-dirs --ignore-existing --progress'
+            proc = await asyncio.create_subprocess_exec(
+                drive_config.rclone_path,
+                "copy",
+                file_path,
+                f"{remote_dir}/",
+                "--create-empty-src-dirs",
+                "--ignore-existing",
+                "--progress",
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
             )
-            proc = await asyncio.create_subprocess_shell(
-                cmd, shell=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT
-            )
+            transferred_done = False
             if proc.stdout:
                 async for output in proc.stdout:
                     s = output.decode(errors="replace")
-                    print(s)
                     if "Transferred" in s and "100%" in s and "1 / 1" in s:
-                        logger.info(f"upload file {local_file_path} success")
-                        drive_config.total_upload_success_file_count += 1
-                        if drive_config.after_upload_file_delete:
-                            os.remove(local_file_path)
-                        if drive_config.before_upload_file_zip:
-                            os.remove(zip_file_path)
-                        upload_status = True
+                        transferred_done = True
                     else:
                         pattern = (
                             r"Transferred: (.*?) / (.*?), (.*?)%, (.*?/s)?, ETA (.*?)$"
                         )
                         transferred_match = re.search(pattern, s)
 
-                        if transferred_match:
-                            if progress_callback:
-                                func = functools.partial(
-                                    progress_callback,
-                                    transferred_match.group(1),
-                                    transferred_match.group(2),
-                                    transferred_match.group(3),
-                                    transferred_match.group(4),
-                                    transferred_match.group(5),
-                                    *progress_args,
-                                )
+                        if transferred_match and progress_callback:
+                            func = functools.partial(
+                                progress_callback,
+                                transferred_match.group(1),
+                                transferred_match.group(2),
+                                transferred_match.group(3),
+                                transferred_match.group(4),
+                                transferred_match.group(5),
+                                *progress_args,
+                            )
 
                             if inspect.iscoroutinefunction(progress_callback):
                                 await func()
                             else:
                                 func()
 
-            await proc.wait()
+            rc = await proc.wait()
+            if rc != 0:
+                logger.error(
+                    f"rclone upload failed (rc={rc}) for {local_file_path}"
+                )
+                return False
+            if transferred_done:
+                logger.info(f"upload file {local_file_path} success")
+            else:
+                logger.info(f"rclone copy exited 0 for {local_file_path}")
+            drive_config.total_upload_success_file_count += 1
+            if drive_config.after_upload_file_delete and os.path.exists(
+                local_file_path
+            ):
+                os.remove(local_file_path)
+            if drive_config.before_upload_file_zip and zip_file_path and os.path.exists(
+                zip_file_path
+            ):
+                os.remove(zip_file_path)
+            upload_status = True
         except Exception as e:
             logger.error(f"{e.__class__} {e}")
             return False
@@ -220,37 +245,3 @@ class CloudDrive:
             return False
 
         return upload_status
-
-    @staticmethod
-    async def upload_file(
-        drive_config: CloudDriveConfig, save_path: str, local_file_path: str
-    ) -> bool:
-        """Upload file
-        Parameters
-        ----------
-        drive_config: CloudDriveConfig
-            see @CloudDriveConfig
-
-        save_path: str
-            Local file save path config
-
-        local_file_path: str
-            Local file path
-
-        Returns
-        -------
-        bool
-            True or False
-        """
-        if not drive_config.enable_upload_file:
-            return False
-
-        ret: bool = False
-        if drive_config.upload_adapter == "rclone":
-            ret = await CloudDrive.rclone_upload_file(
-                drive_config, save_path, local_file_path
-            )
-        elif drive_config.upload_adapter == "aligo":
-            ret = CloudDrive.aligo_upload_file(drive_config, save_path, local_file_path)
-
-        return ret

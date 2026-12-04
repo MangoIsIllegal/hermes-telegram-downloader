@@ -323,7 +323,6 @@ proxy:
 | `/forward_to_comments <src> <dst> <start> <end>` | 转发媒体到评论区 | `/forward_to_comments https://t.me/c/A https://t.me/c/B 1 10` |
 | `/listen_forward <src> <dst> [filter]` | 实时监听并自动转发 | `/listen_forward https://t.me/c/A https://t.me/c/B` |
 | `/get_info <link>` | 获取群组/频道/消息信息 | `/get_info https://t.me/c/123/456` |
-| `/add_filter <filter>` | 设置下载过滤器 | `/add_filter message_date >= 2024-01-01` |
 | `/add_ad <keyword>` | 添加广告关键词（转发时跳过） | `/add_ad 推广` |
 | `/remove_ad <keyword>` | 移除广告关键词 | `/remove_ad 推广` |
 | `/add_replace_ad <msg_link> <keyword>` | 添加替换规则（从 caption 删除） | `/add_replace_ad https://t.me/c/123/456 广告` |

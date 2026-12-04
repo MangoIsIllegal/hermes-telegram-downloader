@@ -61,8 +61,10 @@ def remove_download_cache(chat_id, message_id):
         logger.warning(f"Failed to remove download cache ({chat_id}, {message_id}): {e}")
 
 
-def _guess_extension(mime_type: str) -> Optional[str]:
+def _guess_extension(mime_type: Optional[str]) -> Optional[str]:
     """Guess extension"""
+    if not mime_type:
+        return None
     return _mimetypes.guess_extension(mime_type)
 
 
@@ -555,19 +557,20 @@ def truncate_caption(
             right = mid - 1
 
     truncated_text = text[:left]
+    truncated_utf16_len = get_utf16_length(truncated_text)
 
     # If there are entities, need to adjust entity list
     if entities:
         truncated_entities = []
         for entity in entities:
-            if entity.offset >= left:
+            if entity.offset >= truncated_utf16_len:
                 continue
-            if entity.offset + entity.length <= left:
+            if entity.offset + entity.length <= truncated_utf16_len:
                 truncated_entities.append(entity)
             else:
                 # For entities that cross the truncation point, adjust length
                 new_entity = deepcopy(entity)
-                new_entity.length = left - entity.offset
+                new_entity.length = truncated_utf16_len - entity.offset
                 truncated_entities.append(new_entity)
         return truncated_text, truncated_entities
 
@@ -729,9 +732,6 @@ async def _upload_telegram_chat_message(
 
     if message.caption and message.media_group_id:
         app.set_caption_name(node.chat_id, message.media_group_id, message.caption)
-        app.set_caption_entities(
-            node.chat_id, message.media_group_id, message.caption_entities
-        )
 
     if not message.media_group_id:
         if not node.has_protected_content:
