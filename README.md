@@ -1,7 +1,7 @@
 <h1 align="center">Hermes Telegram Downloader</h1>
 
 <p align="center">
-<strong>Telegram 媒体下载 / 转发 / 监听工具，带任务持久化 + 崩溃恢复 + 现代 WebUI</strong>
+<strong>Telegram media download / forward / listen tool with task persistence, crash recovery, and modern WebUI</strong>
 </p>
 
 <p align="center">
@@ -12,99 +12,102 @@
 </p>
 
 <p align="center">
-  <a href="#功能特性">功能特性</a> ·
-  <a href="#架构设计">架构设计</a> ·
-  <a href="#快速开始">快速开始</a> ·
-  <a href="#配置说明">配置说明</a> ·
-  <a href="#bot-命令">Bot 命令</a> ·
+  <a href="./README_CN.md">中文</a> ·
+  <a href="#features">Features</a> ·
+  <a href="#architecture">Architecture</a> ·
+  <a href="#quick-start">Quick Start</a> ·
+  <a href="#configuration">Configuration</a> ·
+  <a href="#storage-backend">Storage Backend</a> ·
+  <a href="#bot-commands">Bot Commands</a> ·
   <a href="#web-api">Web API</a> ·
-  <a href="#相比上游的改动">相比上游的改动</a>
+  <a href="./DEPLOY.md">Deploy Guide</a> ·
+  <a href="#changes-from-upstream">Changes from Upstream</a>
 </p>
 
 ---
 
-## 功能特性
+## Features
 
-### 下载
+### Download
 
-- **多类型媒体下载** — audio / document / photo / video / voice / animation / video_note
-- **批量下载** — 指定消息 ID 范围 `[start, end]`，支持过滤器
-- **单条下载** — 直接发送 `t.me` 链接给 Bot 即可下载
-- **转发媒体下载** — 转发一条媒体消息给 Bot，自动从源频道下载
-- **断点续传** — 文件大小 ≥ 已下载大小即判定为已完成，跳过重复下载
-- **大小不匹配重下** — 已有文件但大小不符时，备份原文件后重新下载
-- **3 次重试** — 每个文件最多重试 3 次，含指数退避（连接错误 10s/20s/40s）
-- **文件引用过期处理** — BadRequest 时自动 fetch_message 刷新引用
-- **临时文件清理** — 下载失败自动清理 `.temp` 文件，启动时清理残留
+- **Multi-type media** — audio / document / photo / video / voice / animation / video_note
+- **Batch download** — specify message ID range `[start, end]` with optional filter
+- **Single download** — send a `t.me` link to the Bot
+- **Forwarded media** — forward a media message to the Bot, downloads from source channel
+- **Skip detection** — file size ≥ downloaded size = already complete, skip
+- **Size mismatch** — backs up existing file (.bak), re-downloads, deletes backup on success
+- **3 retries** — per file, with exponential backoff for connection errors (10s/20s/40s)
+- **File reference refresh** — auto fetch_message on BadRequest
+- **Temp file cleanup** — failed downloads clean up `.temp` files, stale files removed on startup
 
-### 转发
+### Forward
 
-- **跨频道转发** — 支持普通频道和受保护频道（has_protected_content）
-- **受保护频道** — 自动切换为下载再上传模式
-- **评论区转发** — `/forward_to_comments` 转发媒体到指定帖子评论区
-- **实时监听转发** — `/listen_forward` 基于 NewMessage 事件驱动，频道有新消息立即触发下载/转发（非轮询）
-- **config.yaml 频道监控** — 配置文件中的 chat 列表也会自动监听新消息，启动后实时更新
+- **Cross-channel forward** — normal and protected channels (has_protected_content)
+- **Protected channels** — auto-switch to download-then-upload mode
+- **Comments forward** — `/forward_to_comments` forwards media to a post's comment section
+- **Listen forward** — `/listen_forward` uses NewMessage event-driven, triggers download/forward immediately on new channel messages (not polling)
+- **Config.yaml monitoring** — chats in config file also auto-monitor new messages, real-time updates after startup
 
-### 广告过滤
+### Ad Filtering
 
-- **关键词过滤** — `/add_ad` 添加广告关键词，转发时自动跳过包含这些关键词的消息
-- **关键词移除** — `/remove_ad` 移除广告关键词
-- **内容替换** — `/add_replace_ad` 添加替换规则，自动从 caption 中删除匹配的广告文字
-- **替换移除** — `/remove_replace_ad` 移除替换规则
-- **群组广告** — `/set_ad` 为特定群组设置追加广告文字，转发时自动添加到 caption 末尾
+- **Keyword filtering** — `/add_ad` adds ad keywords, auto-skips messages containing these keywords during forwarding
+- **Keyword removal** — `/remove_ad` removes ad keywords
+- **Content replacement** — `/add_replace_ad` adds replacement rules, auto-removes matching ad text from caption
+- **Replacement removal** — `/remove_replace_ad` removes replacement rules
+- **Group ads** — `/set_ad` sets appended ad text for specific groups, auto-added to caption during forwarding
 
-### 任务管理
+### Task Management
 
-- **任务持久化** — 所有下载/转发任务写入 `log/bot_tasks.json`，容器重启不丢任务
-- **崩溃恢复** — 重启后所有未完成任务统一进入 pending 队列，逐个消费
-- **任务 ID** — `MMDD-序号` 格式（如 `0628-1`），每日序号重置，持久化计数器
-- **Pending 队列** — 任务先入 pending 状态，由消费循环逐个喂给 worker 池；queued 状态区分已入队等待 worker 的任务
-- **下载进度持久化** — 每 50 条消息自动保存 `last_read_message_id`，中断不丢进度
-- **下载历史持久化** — 完成/失败记录写入 `log/download_history.json`
-- **手动终止** — 停止任务时未完成文件记入失败列表（原因：手动终止）
+- **Task persistence** — all download/forward tasks written to `log/bot_tasks.json`, survive container restarts
+- **Crash recovery** — incomplete tasks re-enter pending queue on restart, consumed one by one
+- **Task ID** — `MMDD-N` format (e.g. `0628-1`), resets daily, persistent counter
+- **Pending queue** — tasks enter pending state first, fed to workers by consumer loop; queued state distinguishes tasks waiting for worker pickup
+- **Download progress persistence** — auto-saves `last_read_message_id` every 50 messages, no progress loss on interruption
+- **Download history** — completed/failed records in `log/download_history.json`
+- **Manual stop** — stopped tasks' incomplete files recorded as failed (reason: manually stopped)
 
-### FLOOD_WAIT 处理
+### FLOOD_WAIT Handling
 
-- **非阻塞式等待** — 设置冷却时间戳，不 sleep，不卡死整个队列
-- **Pending 消费者限速** — get_messages 遇到 FloodWait 时全局冷却，任务保持 pending
-- **下载限速** — 累计 FloodWait > 600 秒则跳过该文件
-- **消息编辑限速** — edit_message 遇到 FloodWait 时设置 node 级冷却
-- **用户通知** — 限速暂停时发送 Telegram 通知告知用户
-- **静默限速检测** — 检测 TG 静默限速（速度 < 200 KB/s 持续 120 秒），无 FloodWait 错误码也能识别，WebUI 横幅显示已限速时长 + TG 通知（触发和解除各一次）
+- **Non-blocking** — sets a cooldown timestamp instead of sleeping, doesn't block the queue
+- **Pending consumer throttling** — get_messages FloodWait triggers global cooldown, task stays pending
+- **Download throttling** — cumulative FloodWait > 600s = skip file
+- **Message edit throttling** — edit_message FloodWait sets node-level cooldown
+- **User notification** — sends Telegram message when rate-limited
+- **Silent throttle detection** — detects TG silent rate-limiting (speed < 200 KB/s for 120s) without explicit FloodWait error, shows WebUI banner with elapsed timer + sends TG notification (trigger & recovery, once each)
 
 ### WebUI
 
-- **现代浅色主题** — 移除 layui，纯原生 HTML/CSS/JS，响应式设计
-- **四个标签页**：
-  - 📥 **进行中** — 活跃下载，实时进度/速度/ETA
-  - ✅ **已完成** — 无限滚动，服务端搜索
-  - ❌ **失败** — 失败原因 + 源消息链接，支持重试
-  - ⏳ **待执行** — pending/queued 队列，等待时间显示，区分等待中/排队中状态
-- **操作** — 暂停/恢复、删除（单个/批量）、重试（单个/批量）
-- **实时数据** — 总速度 = 所有活跃任务速度之和，3 秒无回调判为过期归零
-- **粘性导航栏** — 滚动时标签页固定在顶部
+- **Modern light theme** — no layui, pure HTML/CSS/JS, responsive
+- **Four tabs**:
+  - 📥 **Active** — live progress / speed / ETA
+  - ✅ **Completed** — infinite scroll, server-side search
+  - ❌ **Failed** — error reason + source link, retry supported
+  - ⏳ **Pending** — queue with wait time
+- **Actions** — pause/resume, delete (single/batch), retry (single/batch)
+- **Real-time** — total speed = sum of active task speeds, 3s stale check
+- **Sticky nav** — tabs stay visible while scrolling
 
-### 通知
+### Notifications
 
-- **进度通知** — 每 20% 进度里程碑发送一次 Bot 消息更新
-- **完成通知** — 任务完成时立即发送最终状态（从 _download_result 重新计数，避免竞态）
-- **失败通知** — 列出每个失败文件及具体错误原因
-- **限速通知** — FLOOD_WAIT 暂停时通知用户等待时长
-- **静默限速** — TG 静默限速检测（速度 < 200 KB/s 持续 120 秒），WebUI 横幅显示已限速时长 + TG 通知（触发和解除各一次）
-- **恢复通知** — 重启后恢复中断/待执行任务时通知用户
-- **重试通知** — WebUI 重试任务加入队列时通知用户
+- **Progress** — Bot message update at every 20% milestone
+- **Completion** — immediate final status (re-counted from _download_result to avoid races)
+- **Failure** — lists each failed file with specific error reason
+- **Rate limit** — FLOOD_WAIT pause notification with wait duration
+- **Silent throttle** — TG silent rate-limit detection (speed < 200 KB/s for 120s), WebUI banner with elapsed timer + TG notification (trigger & recovery, once each)
+- **Recovery** — notifies user when interrupted/pending tasks are restored on restart
+- **Retry** — notifies user when a retried task enters the download queue
 
-### 其他
+### Other
 
-- **多语言** — 中文 / 英文 / 俄语 / 乌克兰语
-- **rclone 云盘上传** — 下载完成后可选上传到云盘
-- **代理支持** — Pyrogram 原生代理 + Docker 环境变量代理
-- **本地开发模式** — `run_local.py` 无需 Telegram 账号，Mock 数据调试 WebUI
-- **日志分离** — `tdl.log`（主日志）+ `download.log`（下载日志），10MB 轮转，保留 30 天
+- **Multilingual** — Chinese / English / Russian / Ukrainian
+- **rclone cloud upload** — optional post-download cloud drive upload
+- **Proxy** — Pyrogram native proxy + Docker environment variable proxy
+- **Local dev mode** — `run_local.py` with mock data, no Telegram account needed
+- **Log separation** — `tdl.log` + `download.log`, 10MB rotation, 30-day retention
 
 ---
 
-## 架构设计
+## Architecture
 
 ```
 ┌─────────────────────────────────────────────────────┐
@@ -149,33 +152,33 @@
 └─────────────────────────────────────────────────────┘
 ```
 
-### 核心流程
+### Core Flow
 
-1. **用户发命令** → Bot handler 创建 TaskNode → `save_task()` 持久化 → `add_download_task()` 入队
-2. **Worker 从队列取任务** → `download_task()` → `download_media()` → Pyrogram 下载
-3. **进度回调** → `update_download_status()` 更新 `_download_result` → 20% 里程碑触发 Bot 通知
-4. **下载完成** → `complete_task()` 从持久化移除 → `save_downloads()` 写入历史
-5. **下载失败** → `add_failed_download()` 记入失败列表 → WebUI 可重试
-6. **容器重启** → `recover_tasks()` 读取未完成任务 → 全部重置为 pending → 消费循环逐个喂入 worker
+1. **User sends command** → Bot handler creates TaskNode → `save_task()` persists → `add_download_task()` enqueues
+2. **Worker dequeues** → `download_task()` → `download_media()` → Pyrogram download
+3. **Progress callback** → `update_download_status()` updates `_download_result` → 20% milestone triggers Bot notification
+4. **Download complete** → `complete_task()` removes from store → `save_downloads()` writes history
+5. **Download failed** → `add_failed_download()` records to failed list → WebUI retry available
+6. **Container restart** → `recover_tasks()` reads incomplete tasks → resets all to pending → consumer loop feeds workers
 
-### Pending 消费者机制
+### Pending Consumer
 
-重启时所有未完成任务统一进入 pending 队列，而非直接恢复。这解决了旧版本重启时 100+ 任务同时恢复导致 FLOOD_WAIT 风暴的问题。
+On restart, all incomplete tasks enter the pending queue instead of resuming directly. This prevents FLOOD_WAIT storms from 100+ tasks resuming simultaneously.
 
 ```
 pending task → _consume_one_pending() → get_messages(300s timeout)
-    ├─ 成功 → 创建 placeholder → add_download_task() → worker 下载
-    ├─ FloodWait → 全局冷却 → 任务保持 pending → 通知用户
-    ├─ 超时 → 记入失败列表 → 移除 pending
-    └─ 其他异常 → 记入失败列表 → 移除 pending
+    ├─ success → create placeholder → add_download_task() → worker downloads
+    ├─ FloodWait → global cooldown → task stays pending → notify user
+    ├─ timeout → record as failed → remove pending
+    └─ other error → record as failed → remove pending
 
-_pending_consumer_loop() 每 5 秒：
-    └─ 填充最多 max_download_task 个 pending 任务到 worker 队列
+_pending_consumer_loop() every 5s:
+    └─ fill up to max_download_task pending tasks into worker queue
 ```
 
-### TCP 超时补丁
+### TCP Timeout Patch
 
-Pyrogram 默认 `TCP.TIMEOUT=10s`，在 TG 限速时导致连接拆除 + MTProto 重新握手，产生大量上传流量。补丁改为 900 秒：
+Pyrogram's default `TCP.TIMEOUT=10s` causes reconnect storms when Telegram throttles downloads. Patched to 900s:
 
 ```python
 from pyrogram.connection.transport.tcp import TCP as _TCP
@@ -184,29 +187,38 @@ _TCP.TIMEOUT = 900
 
 ---
 
-## 快速开始
+## Quick Start
 
-### Docker 部署（推荐）
+### Docker (Recommended, Pure Image)
+
+Uses a **pure-image workflow** (code is baked into the image at build time; no per-file code bind mounts): edit code → `DOCKER_BUILDKIT=0 docker compose build` → `docker compose up -d`.
+
+> In environments with restricted Docker Hub access (e.g., NAS), pass `DOCKER_BUILDKIT=0` to use the classic builder and avoid BuildKit metadata timeouts.
 
 ```bash
 git clone https://github.com/MangoIsIllegal/hermes-telegram-downloader.git
 cd hermes-telegram-downloader
 
-# 复制配置
 cp config.yaml.example config.yaml
-# 编辑 config.yaml，填入 api_id / api_hash / bot_token
+cp docker-compose.example.yaml docker-compose.yaml
+# Edit config.yaml with your api_id / api_hash / bot_token
 
-# 首次运行（前台，用于登录 Telegram）
-docker-compose run --rm hermes-telegram-downloader
+# Build image (classic builder)
+DOCKER_BUILDKIT=0 docker compose build
 
-# 后续后台运行
-docker-compose up -d
+# First run (foreground, for Telegram session authorization)
+docker compose run --rm hermes-telegram-downloader
 
-# 查看日志
-docker-compose logs -f
+# Subsequent runs (background)
+docker compose up -d
+
+# View logs
+docker compose logs -f
 ```
 
-### 手动安装
+See [DEPLOY.md](./DEPLOY.md) for the full deployment, PostgreSQL switch/rollback, and backup runbook.
+
+### Manual Install
 
 ```bash
 git clone https://github.com/MangoIsIllegal/hermes-telegram-downloader.git
@@ -214,32 +226,32 @@ cd hermes-telegram-downloader
 pip install -r requirements.txt
 
 cp config.yaml.example config.yaml
-# 编辑 config.yaml...
+# Edit config.yaml...
 
 python media_downloader.py
 ```
 
-### 本地开发模式
+### Local Dev Mode
 
 ```bash
-# 无需 Telegram 账号，Mock 数据启动 WebUI
+# No Telegram account needed, mock data for WebUI debugging
 python run_local.py
-# 访问 http://localhost:5000
+# Open http://localhost:5000
 ```
 
 ---
 
-## 配置说明
+## Configuration
 
 ### config.yaml
 
 ```yaml
-# Telegram API 凭证（必填）
+# Telegram API credentials (required)
 api_id: your_api_id
 api_hash: your_api_hash
-bot_token: your_bot_token  # Bot Token，用于 Bot 命令交互
+bot_token: your_bot_token
 
-# 媒体类型
+# Media types
 media_types:
   - audio
   - document
@@ -248,7 +260,7 @@ media_types:
   - voice
   - animation
 
-# 文件格式过滤（all = 所有格式）
+# File format filter (all = all formats)
 file_formats:
   audio:
     - all
@@ -258,7 +270,7 @@ file_formats:
   video:
     - mp4
 
-# 下载设置
+# Download settings
 save_path: /app/downloads
 file_path_prefix:
   - chat_title
@@ -267,180 +279,228 @@ file_name_prefix:
   - file_name
 hide_file_name: false
 
-# 并发控制
-max_download_task: 5  # worker 数量
+# Concurrency
+max_download_task: 5  # number of workers
 
 # WebUI
 web_host: 0.0.0.0
 web_port: 5000
 
-# 权限
+# Permissions
 allowed_user_ids:
-  - 'me'  # 'me' = 当前登录账号
+  - 'me'  # 'me' = currently logged-in account
 
-# 其他
+# Other
 language: ZH
 date_format: '%Y_%m'
 enable_download_txt: false
 log_level: DEBUG
 
-# 代理（Docker 内访问宿主机代理）
+# Proxy (optional, host proxy from inside Docker)
 proxy:
   scheme: http
-  hostname: 172.17.0.1
+  hostname: your-proxy-host
   port: 20172
 ```
 
-### 配置参数说明
+### Parameters
 
-| 参数 | 说明 | 默认值 |
-|------|------|--------|
-| `api_id` | Telegram API ID（[my.telegram.org](https://my.telegram.org/apps)） | — |
+| Parameter | Description | Default |
+|-----------|-------------|---------|
+| `api_id` | Telegram API ID ([my.telegram.org](https://my.telegram.org/apps)) | — |
 | `api_hash` | Telegram API Hash | — |
-| `bot_token` | Bot Token（[@BotFather](https://t.me/BotFather)） | — |
-| `media_types` | 下载的媒体类型列表 | — |
-| `file_formats` | 各类型文件格式过滤 | — |
-| `save_path` | 文件保存路径 | `./downloads` |
-| `max_download_task` | 并发下载 worker 数 | `5` |
-| `web_port` | WebUI 端口 | `5000` |
-| `allowed_user_ids` | 允许使用 Bot 的用户 ID（`'me'` = 自己） | `[]` |
-| `language` | 界面语言（`ZH` / `EN` / `RU` / `UA`） | `EN` |
-| `proxy` | 代理配置（scheme / hostname / port） | `{}` |
-| `log_level` | 日志级别 | `INFO` |
-| `hide_file_name` | 隐藏文件名（UI 显示 `****.mp4`） | `false` |
-| `enable_download_txt` | 纯文本消息保存为 .txt | `false` |
-| `date_format` | 日期目录格式 | `%Y_%m` |
+| `bot_token` | Bot Token ([@BotFather](https://t.me/BotFather)) | — |
+| `media_types` | Media types to download | — |
+| `file_formats` | Format filter per type | — |
+| `save_path` | File save path | `./downloads` |
+| `max_download_task` | Concurrent download workers | `5` |
+| `web_port` | WebUI port | `5000` |
+| `allowed_user_ids` | Allowed Bot users (`'me'` = self) | `[]` |
+| `language` | UI language (`ZH` / `EN` / `RU` / `UA`) | `EN` |
+| `proxy` | Proxy config (scheme / hostname / port) | `{}` |
+| `log_level` | Log level | `INFO` |
+| `hide_file_name` | Hide filenames in UI | `false` |
+| `enable_download_txt` | Save text-only messages as .txt | `false` |
+| `date_format` | Date directory format | `%Y_%m` |
+| `storage.backend` | Persistence backend (`file` / `postgres`) | `file` |
 
 ---
 
-## Bot 命令
+## Storage Backend
 
-| 命令 | 说明 | 示例 |
-|------|------|------|
-| `/download <link> <start> <end> [filter]` | 批量下载消息 | `/download https://t.me/c/123 1 100` |
-| `/forward <src> <dst> <start> <end> [filter]` | 转发消息到目标群组 | `/forward https://t.me/c/A https://t.me/c/B 1 500` |
-| `/forward_to_comments <src> <dst> <start> <end>` | 转发媒体到评论区 | `/forward_to_comments https://t.me/c/A https://t.me/c/B 1 10` |
-| `/listen_forward <src> <dst> [filter]` | 实时监听并自动转发 | `/listen_forward https://t.me/c/A https://t.me/c/B` |
-| `/get_info <link>` | 获取群组/频道/消息信息 | `/get_info https://t.me/c/123/456` |
-| `/add_ad <keyword>` | 添加广告关键词（转发时跳过） | `/add_ad 推广` |
-| `/remove_ad <keyword>` | 移除广告关键词 | `/remove_ad 推广` |
-| `/add_replace_ad <msg_link> <keyword>` | 添加替换规则（从 caption 删除） | `/add_replace_ad https://t.me/c/123/456 广告` |
-| `/remove_replace_ad <msg_link> <keyword>` | 移除替换规则 | `/remove_replace_ad https://t.me/c/123/456 广告` |
-| `/set_ad <msg_link> <ad_text>` | 设置群组追加广告（空文本删除） | `/set_ad https://t.me/c/123 关注我` |
-| `/set_language <lang>` | 设置语言（en/ru/zh/ua） | `/set_language zh` |
-| `/stop` | 停止下载/转发/监听（交互式按钮） | `/stop` |
-| `/help` `/start` | 显示帮助 | — |
+`storage.backend` supports `file` (default, local `./log/*.json`) or `postgres` (PostgreSQL via `psycopg3` pool with automatic idempotent DDL).
 
-### 快捷操作（无需命令）
+```yaml
+storage:
+  backend: postgres  # file (default) | postgres
+  file:
+    data_dir: ./log
+  postgres:
+    host: 127.0.0.1
+    port: 5432
+    dbname: tgdown
+    user: tgdown
+    password: ""               # Leave empty and inject via TGDOWN_PG_PASSWORD
+    sslmode: prefer
+    pool_min: 2
+    pool_max: 8
+    connect_timeout: 5
+    statement_timeout_ms: 10000
+    auto_migrate: true
+    on_startup_failure: fail_fast
+```
 
-- **发送 `t.me` 链接** → 下载单条消息
-- **转发媒体消息给 Bot** → 下载该媒体（优先从源频道下载）
+- **Switch to PostgreSQL**: stop container → run migration (`--dry-run` then `--verify`) → set `storage.backend: postgres` and `TGDOWN_PG_PASSWORD` → start container.
+- **Rollback to `file`**: stop container → set `storage.backend: file` (restore `./log/backup_pre_pg_*` if needed) → start container.
 
-### 消息 ID 说明
+```bash
+# Migrate local JSON -> PostgreSQL (idempotent; auto-backs up JSON to log/backup_pre_pg_*)
+python scripts/migrate_json_to_pg.py --config config.yaml --dry-run
+TGDOWN_PG_PASSWORD='<your-password>' python scripts/migrate_json_to_pg.py --config config.yaml --verify
 
-- `start_id = 1` → 从最早的消息开始
-- `end_id = 0` → 直到最新消息
-- `[filter]` 可选，支持日期/文件名等过滤
+# Run storage contract tests (TGDOWN_TEST_DATABASE_URL MUST point to a *_test DB; tables are TRUNCATEd)
+python scripts/test_storage_backends.py
+TGDOWN_TEST_DATABASE_URL='postgresql://tgdown@127.0.0.1:5432/tgdown_test' TGDOWN_PG_PASSWORD='<your-password>' \
+  python scripts/test_storage_backends.py
+```
+
+---
+
+## Bot Commands
+
+| Command | Description | Example |
+|---------|-------------|---------|
+| `/download <link> <start> <end> [filter]` | Batch download | `/download https://t.me/c/123 1 100` |
+| `/forward <src> <dst> <start> <end> [filter]` | Forward messages | `/forward https://t.me/c/A https://t.me/c/B 1 500` |
+| `/forward_to_comments <src> <dst> <start> <end>` | Forward to comments | `/forward_to_comments https://t.me/c/A https://t.me/c/B 1 10` |
+| `/listen_forward <src> <dst> [filter]` | Listen and auto-forward | `/listen_forward https://t.me/c/A https://t.me/c/B` |
+| `/get_info <link>` | Get chat/message info | `/get_info https://t.me/c/123/456` |
+| `/add_ad <keyword>` | Add ad keyword (skip during forward) | `/add_ad 推广` |
+| `/remove_ad <keyword>` | Remove ad keyword | `/remove_ad 推广` |
+| `/add_replace_ad <msg_link> <keyword>` | Add replacement rule (remove from caption) | `/add_replace_ad https://t.me/c/123/456 广告` |
+| `/remove_replace_ad <msg_link> <keyword>` | Remove replacement rule | `/remove_replace_ad https://t.me/c/123/456 广告` |
+| `/set_ad <msg_link> <ad_text>` | Set group append ad (empty to delete) | `/set_ad https://t.me/c/123 关注我` |
+| `/set_language <lang>` | Set language (en/ru/zh/ua) | `/set_language zh` |
+| `/stop` | Stop download/forward/listen (interactive) | `/stop` |
+| `/help` `/start` | Show help | — |
+
+### Shortcuts (no command needed)
+
+- **Send a `t.me` link** → downloads single message
+- **Forward media to Bot** → downloads from source channel
+
+### Message IDs
+
+- `start_id = 1` → from the earliest message
+- `end_id = 0` → up to the latest message
+- `[filter]` is optional
 
 ---
 
 ## Web API
 
-| 端点 | 方法 | 说明 |
-|------|------|------|
-| `/` | GET | WebUI 主页 |
-| `/get_download_list` | GET | 下载列表（`already_down=true` 已完成，`false` 进行中） |
-| `/get_download_list?offset=0&limit=50&search=keyword` | GET | 已完成列表（分页 + 搜索） |
-| `/get_pending_list` | GET | Pending 队列 |
-| `/get_failed_downloads` | GET | 失败列表 |
-| `/get_download_status` | GET | 总下载速度 |
-| `/get_download_state` | GET | 全局下载状态（downloading / paused） |
-| `/get_completed_count` | GET | 已完成数量（轻量轮询） |
-| `/get_flood_wait` | GET | FloodWait 冷却状态 + 剩余秒数 |
-| `/get_app_version` | GET | 应用版本 |
-| `/check_file_exists` | POST | 检查已完成任务的本地文件是否存在 |
-| `/set_download_state` | POST | 全局暂停/恢复（`state=pause` / `state=continue`） |
-| `/pause_task` | POST | 暂停单个任务 |
-| `/resume_task` | POST | 恢复单个任务 |
-| `/delete_task` | POST | 删除任务（活跃或失败） |
-| `/batch_delete` | POST | 批量删除（JSON: `{"task_ids": [...]}`） |
-| `/retry_task` | POST | 重试失败任务 |
-| `/batch_retry` | POST | 批量重试（JSON: `{"task_ids": [...]}`） |
-| `/remove_pending` | POST | 移除 pending 任务 |
+> **Security boundary**: WebUI has no built-in authentication and is designed for localhost/LAN use with same-origin enforcement on all `POST` endpoints (`Origin`/`Referer` or `X-Requested-With: fetch`). **Do not expose it directly to the public internet**; place it behind a VPN or an authenticating reverse proxy (Nginx / Caddy / Authelia).
+
+| Endpoint | Method | Description |
+|----------|--------|-------------|
+| `/` | GET | WebUI page |
+| `/get_download_list` | GET | Download list (`already_down=true` completed, `false` active) |
+| `/get_download_list?offset=0&limit=50&search=keyword` | GET | Completed list (pagination + search) |
+| `/get_pending_list` | GET | Pending queue |
+| `/get_failed_downloads` | GET | Failed list |
+| `/get_download_status` | GET | Total download speed |
+| `/get_download_state` | GET | Global state (downloading / paused) |
+| `/get_completed_count` | GET | Completed count (lightweight polling) |
+| `/get_flood_wait` | GET | FloodWait cooldown status + remaining seconds |
+| `/get_app_version` | GET | App version |
+| `/get_storage_backend` | GET | Active storage backend (`file` / `postgres`) |
+| `/check_file_exists` | POST | Check if local file exists for a completed task |
+| `/set_download_state` | POST | Global pause/resume (`state=pause` / `state=continue`) |
+| `/pause_task` | POST | Pause a task |
+| `/resume_task` | POST | Resume a task |
+| `/delete_task` | POST | Delete a task (active or failed) |
+| `/batch_delete` | POST | Batch delete (JSON: `{"task_ids": [...]}`) |
+| `/retry_task` | POST | Retry a failed task |
+| `/batch_retry` | POST | Batch retry (JSON: `{"task_ids": [...]}`) |
+| `/remove_pending` | POST | Remove a pending task |
 
 ---
 
-## Docker 管理
+## Docker Management
+
+Pure-image deployment (no per-file code mounts): edit code → `DOCKER_BUILDKIT=0 docker compose build` → `docker compose up -d`.
 
 ```bash
-# 构建镜像
-docker-compose build
+# Build (use DOCKER_BUILDKIT=0 on restricted networks such as NAS)
+DOCKER_BUILDKIT=0 docker compose build
 
-# 启动
-docker-compose up -d
+# Start
+docker compose up -d
 
-# 查看日志
-docker-compose logs -f
+# Logs
+docker compose logs -f
 
-# 停止
-docker-compose down
+# Stop
+docker compose down
 
-# 重启
-docker-compose restart
+# Restart
+docker compose restart
 
-# 更新代码后重新构建
-git pull && docker-compose build && docker-compose up -d
+# Rebuild and restart after code updates
+DOCKER_BUILDKIT=0 docker compose build && docker compose up -d
 ```
 
-### 数据持久化
+### Data Persistence
 
-| 路径 | 说明 |
-|------|------|
-| `./downloads/` | 下载的文件 |
-| `./config.yaml` | 配置文件 |
-| `./data.yaml` | 运行时数据（ids_to_retry 等） |
-| `./log/` | 日志 + 任务持久化（bot_tasks.json / task_counter.json / download_history.json） |
-| `./sessions/` | Telegram session 文件 |
-| `./temp/` | 下载临时文件 |
+Only 6 host-specific config/data mounts are used (see [DEPLOY.md](./DEPLOY.md)):
+
+| Path | Description |
+|------|-------------|
+| `./downloads/` | Downloaded files |
+| `./config.yaml` | Config file |
+| `./data.yaml` | Runtime data (ids_to_retry, etc.) |
+| `./log/` | Logs + `file` backend JSON persistence + pre-PG backups (`backup_pre_pg_*`) |
+| `./sessions/` | Telegram session files |
+| `./temp/` | Download temp files |
 
 ---
 
-## 相比上游的改动
+## Changes from Upstream
 
-基于 [tangyoha/telegram_media_downloader](https://github.com/tangyoha/telegram_media_downloader) v2.2.6 深度改造。
+Based on [tangyoha/telegram_media_downloader](https://github.com/tangyoha/telegram_media_downloader) v2.2.6, heavily modified.
 
-### 新增模块
+### New Modules
 
-| 模块 | 说明 |
-|------|------|
-| `module/task_store.py` | 任务持久化 + 崩溃恢复，JSON 存储，原子写入，线程安全 |
-| `run_local.py` | 本地开发模式，Mock 数据，无需 Telegram |
+| Module | Description |
+|--------|-------------|
+| `module/task_store.py` | Task persistence + crash recovery, JSON storage, atomic writes, thread-safe |
+| `run_local.py` | Local dev mode with mock data, no Telegram needed |
 
-### 核心改动
+### Core Changes
 
-| 改动 | 上游 | 本项目 |
-|------|------|--------|
-| **任务持久化** | 无（重启丢任务） | `bot_tasks.json` + `task_counter.json`，崩溃后自动恢复 |
-| **下载历史** | 无 | `download_history.json`，完成/失败记录持久化 |
-| **任务 ID** | 纯递增整数 | `MMDD-序号` 格式，每日重置，持久化计数器 |
-| **Web UI** | layui 框架 | 纯原生 HTML/CSS/JS，浅色主题，响应式 |
-| **WebUI 功能** | 基础列表 | 4 标签页 + 暂停/恢复 + 删除 + 重试 + 搜索 + 无限滚动 |
-| **Pending 队列** | 无 | 重启任务统一入 pending，逐个消费，防 FLOOD_WAIT 风暴 |
-| **FLOOD_WAIT** | 阻塞 sleep | 非阻塞冷却时间戳，不卡死队列 |
-| **静默限速** | 不检测 | 速度 < 200 KB/s 持续 120 秒 → WebUI 横幅 + TG 通知（触发和解除各一次） |
-| **并发任务数** | 固定（config） | WebUI 下拉框动态调整 1-6，实时生效 |
-| **进度通知** | 定时轮询 | 20% 里程碑触发 + 完成立即通知 + 从 _download_result 重计数 |
-| **失败处理** | 仅日志 | 失败列表持久化 + 错误原因 + 源链接 + WebUI 重试 |
-| **停止任务** | 直接停止 | 未完成文件记入失败列表（手动终止），不留残留 |
-| **TCP 超时** | 10s（默认） | 900s，防止限速时 reconnect 风暴 |
-| **下载重试** | 3 次 5s 间隔 | 3 次，OSError 指数退避（10s/20s/40s） |
-| **大小不匹配** | 直接覆盖 | 备份 .bak 后重下，成功删备份 |
-| **文件引用过期** | 日志记录 | 自动 fetch_message 刷新引用 |
-| **Queue 初始化** | 模块导入时 | 事件循环启动后，避免 loop 不匹配 |
-| **日志** | 单文件 | `tdl.log` + `download.log`，10MB 轮转，30 天保留 |
-| **Bot 通知** | 简单状态 | 下载进度 + 完成文件列表 + 失败原因 + 限速暂停 + 恢复通知 |
-| **Docker** | 单阶段 | 多阶段构建（alpine），rclone 内置 |
-| **版本号** | v2.2.6 | v1.0.0（独立版本线） |
+| Change | Upstream | This Project |
+|--------|---------|--------------|
+| **Task persistence** | None (lost on restart) | `bot_tasks.json` + `task_counter.json`, auto-recovery |
+| **Download history** | None | `download_history.json`, completed/failed records |
+| **Task ID** | Incrementing int | `MMDD-N` format, daily reset, persistent counter |
+| **Web UI** | layui framework | Pure HTML/CSS/JS, light theme, responsive |
+| **WebUI features** | Basic list | 4 tabs + pause/resume + delete + retry + search + infinite scroll |
+| **Pending queue** | None | Restart tasks enter pending, consumed one by one, prevents FLOOD_WAIT storm |
+| **FLOOD_WAIT** | Blocking sleep | Non-blocking cooldown timestamp |
+| **Silent throttle** | Not detected | Speed < 200 KB/s for 120s → WebUI banner + TG notification (trigger & recovery) |
+| **Worker count** | Fixed (config) | WebUI dropdown 1-6, dynamically adjusts concurrency |
+| **Progress notification** | Timed polling | 20% milestone + immediate completion + re-counted from _download_result |
+| **Failure handling** | Log only | Failed list persisted + error reason + source link + WebUI retry |
+| **Stop task** | Direct stop | Incomplete files recorded as failed (manually stopped) |
+| **TCP timeout** | 10s (default) | 900s, prevents reconnect storm during throttling |
+| **Download retry** | 3x 5s interval | 3x, OSError exponential backoff (10s/20s/40s) |
+| **Size mismatch** | Overwrite | Backup .bak, re-download, delete backup on success |
+| **File reference** | Log only | Auto fetch_message to refresh |
+| **Queue init** | Module import time | After event loop starts, avoids loop mismatch |
+| **Logging** | Single file | `tdl.log` + `download.log`, 10MB rotation, 30-day retention |
+| **Bot notifications** | Simple status | Progress + completed file list + failure reasons + rate limit + recovery |
+| **Docker** | Single stage | Multi-stage build (alpine), rclone built-in |
+| **Version** | v2.2.6 | v1.0.0 (independent line) |
 
 ---
 
@@ -448,7 +508,7 @@ git pull && docker-compose build && docker-compose up -d
 
 [MIT](./LICENSE)
 
-## 致谢
+## Acknowledgements
 
-- 原项目：[tangyoha/telegram_media_downloader](https://github.com/tangyoha/telegram_media_downloader)
-- Pyrogram：[pyrogram](https://github.com/pyrogram/pyrogram)
+- Upstream: [tangyoha/telegram_media_downloader](https://github.com/tangyoha/telegram_media_downloader)
+- Pyrogram: [pyrogram](https://github.com/pyrogram/pyrogram)

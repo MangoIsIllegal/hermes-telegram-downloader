@@ -94,12 +94,14 @@ sessions/
 *.session-shm
 
 # Runtime outputs, exports, caches & backup archives
+__pycache__/
 **/__pycache__/
 exports/
 *.zip
 *.log
 *.bak
 backup_pre_pg_*/
+log/backup_pre_pg_*
 
 # Personal / local notes & docs
 *_private*.md
