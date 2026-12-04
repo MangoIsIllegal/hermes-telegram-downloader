@@ -39,6 +39,7 @@ from module.app import (
     UploadStatus,
 )
 from module.download_stat import (
+    _norm_id,
     get_download_result,
     snapshot_download_result,
     snapshot_failed_downloads,
@@ -62,7 +63,7 @@ _download_cache = Cache(10000)
 def remove_download_cache(chat_id, message_id):
     """Remove a specific entry from download cache."""
     try:
-        _download_cache.store.pop((chat_id, message_id), None)
+        _download_cache.store.pop((_norm_id(chat_id), _norm_id(message_id)), None)
     except Exception as e:
         logger.warning(f"Failed to remove download cache ({chat_id}, {message_id}): {e}")
 
@@ -983,7 +984,7 @@ def record_download_status(func):
         file_formats: dict,
         node: TaskNode,
     ):
-        cache_key = (node.chat_id, message.id)
+        cache_key = (_norm_id(node.chat_id), _norm_id(message.id))
         if _download_cache[cache_key] is DownloadStatus.Downloading:
             return DownloadStatus.Downloading, None, ""
 
@@ -1123,8 +1124,9 @@ async def _report_bot_status(
 
         download_result_str = ""
         download_result = snapshot_download_result()
-        if node.chat_id in download_result:
-            messages = download_result[node.chat_id]
+        norm_chat_id = _norm_id(node.chat_id)
+        if norm_chat_id in download_result:
+            messages = download_result[norm_chat_id]
             for idx, value in messages.items():
                 task_id = str(value["task_id"])
                 task_id_display = str(value.get("task_id_display", ""))
@@ -1179,8 +1181,8 @@ async def _report_bot_status(
         # Build completed files list
         completed_files_str = ""
         failed_files_str = ""
-        if node.chat_id in download_result:
-            for idx, value in download_result[node.chat_id].items():
+        if norm_chat_id in download_result:
+            for idx, value in download_result[norm_chat_id].items():
                 task_id = value.get("task_id", "")
                 if str(task_id) == str(node.task_id) and value["down_byte"] == value["total_size"]:
                     fname = os.path.basename(value["file_name"])
@@ -1213,8 +1215,8 @@ async def _report_bot_status(
         actual_total = 0
         actual_success = 0
         actual_failed = 0
-        if node.chat_id in download_result:
-            for mid, val in download_result[node.chat_id].items():
+        if norm_chat_id in download_result:
+            for mid, val in download_result[norm_chat_id].items():
                 if str(val.get("task_id", "")) == str(node.task_id):
                     actual_total += 1
                     if val["down_byte"] == val["total_size"] and val["total_size"] > 0:

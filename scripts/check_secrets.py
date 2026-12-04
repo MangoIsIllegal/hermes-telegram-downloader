@@ -103,14 +103,14 @@ CONTENT_RULES: List[Tuple[str, re.Pattern]] = [
     (
         "Hardcoded password/secret/token assignment",
         re.compile(
-            r"""\b(?:password|passwd|web_login_secret|secret_key|api_secret|access_token|bot_token)\s*[:=]\s*['"]([^'"]{4,})['"]""",
+            r"""\b(?:password|passwd|[a-z0-9_]*_secret|secret_key|access_token|bot_token)\s*[:=]\s*['"]([^'"]{4,})['"]""",
             re.IGNORECASE,
         ),
     ),
     (
         "Hardcoded YAML password/secret value",
         re.compile(
-            r"""^\s*(?:password|passwd|web_login_secret|secret_key)\s*:\s*(?!['"]\s*['"]|["']?$|\s*#)(\S{4,})""",
+            r"""^\s*(?:password|passwd|[a-z0-9_]*_secret|secret_key)\s*:\s*(?!['"]\s*['"]|["']?$|\s*#)(\S{4,})""",
             re.IGNORECASE,
         ),
     ),

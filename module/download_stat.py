@@ -73,6 +73,13 @@ _SLOW_SUSTAIN_SEC = 120            # 持续 120 秒触发
 _SLOW_CLEAR_SUSTAIN_SEC = 15       # 速度恢复持续 15 秒才解除
 
 
+def _norm_id(v) -> str:
+    """Normalize chat_id / msg_id to canonical str key so loaded history and runtime match (M-01)."""
+    if v is None:
+        return ""
+    return str(v).strip()
+
+
 def _atomic_write_json(target_path: str, payload, indent: Optional[int] = 2):
     """Write JSON atomically inside _io_lock using same-directory NamedTemporaryFile + os.replace."""
     parent_dir = os.path.dirname(os.path.abspath(target_path))
@@ -268,17 +275,25 @@ def ensure_placeholder(
     source_chat_id=0,
     source_message_id: int = 0,
 ) -> bool:
-    """Create a placeholder entry in _download_result under _sync_lock if absent.
+    """Create a placeholder entry in _download_result under _sync_lock if absent
+    (or if an existing entry is already completed and is being re-downloaded).
 
-    Returns True if a new placeholder was inserted, False if an entry already existed.
+    Returns True if a new placeholder was inserted, False if an active entry already existed.
     """
     now = time.time()
+    cid = _norm_id(chat_id)
+    mid = _norm_id(msg_id)
     with _sync_lock:
-        if chat_id not in _download_result:
-            _download_result[chat_id] = {}
-        if msg_id in _download_result[chat_id]:
-            return False
-        _download_result[chat_id][msg_id] = {
+        if cid not in _download_result:
+            _download_result[cid] = {}
+        existing = _download_result[cid].get(mid)
+        if existing is not None:
+            ex_total = existing.get("total_size", 0)
+            ex_down = existing.get("down_byte", 0)
+            is_completed = ex_total > 0 and ex_down >= ex_total
+            if not is_completed:
+                return False
+        _download_result[cid][mid] = {
             "down_byte": 0,
             "total_size": 1,  # Non-zero so web.py doesn't hide this entry
             "progress": 0,
@@ -423,16 +438,24 @@ def _reset_throttle_state():
 
 
 def pause_task(task_id) -> bool:
-    """Pause a specific download task by task_id and immediately zero its speed."""
+    """Pause a specific download task by task_id and immediately zero its speed (L-02(3))."""
     task_id_str = str(task_id)
     with _sync_lock:
         _paused_tasks.add(task_id_str)
-        # Immediately zero out the paused task's speed (O(1) single-pass on pause event)
-        for chat_id, messages in _download_result.items():
-            for msg_id, value in messages.items():
-                composite_key = f"{chat_id}_{msg_id}"
-                if composite_key == task_id_str or str(value.get("task_id", "")) == task_id_str:
-                    value["download_speed"] = 0
+        # O(1) direct lookup when task_id is composite key "<chat_id>_<msg_id>"
+        zeroed = False
+        if "_" in task_id_str:
+            raw_cid, raw_mid = task_id_str.rsplit("_", 1)
+            entry = _download_result.get(_norm_id(raw_cid), {}).get(_norm_id(raw_mid))
+            if entry is not None:
+                entry["download_speed"] = 0
+                zeroed = True
+        if not zeroed:
+            for chat_id, messages in _download_result.items():
+                for msg_id, value in messages.items():
+                    composite_key = f"{chat_id}_{msg_id}"
+                    if composite_key == task_id_str or str(value.get("task_id", "")) == task_id_str:
+                        value["download_speed"] = 0
         _throttle_state["notified"] = False
         _throttle_state["since"] = 0.0
         _throttle_state["recovery_since"] = 0.0
@@ -496,11 +519,13 @@ def delete_task(task_id) -> bool:
 def delete_download_result_entry(chat_id, msg_id) -> bool:
     """Delete a specific entry from _download_result by (chat_id, msg_id)."""
     found = False
+    cid = _norm_id(chat_id)
+    mid = _norm_id(msg_id)
     with _sync_lock:
-        if chat_id in _download_result and msg_id in _download_result[chat_id]:
-            del _download_result[chat_id][msg_id]
-            if not _download_result[chat_id]:
-                del _download_result[chat_id]
+        if cid in _download_result and mid in _download_result[cid]:
+            del _download_result[cid][mid]
+            if not _download_result[cid]:
+                del _download_result[cid]
             found = True
     if found:
         save_downloads()
@@ -629,8 +654,9 @@ async def update_download_status(
     if node.is_stop_transmission:
         client.stop_transmission()
 
-    chat_id = node.chat_id
-    composite_key = f"{chat_id}_{message_id}"
+    cid = _norm_id(node.chat_id)
+    mid = _norm_id(message_id)
+    composite_key = f"{cid}_{mid}"
 
     # Check if this task has been cancelled (deleted from UI)
     if is_task_cancelled(composite_key) or is_task_cancelled(node.task_id):
@@ -666,11 +692,23 @@ async def update_download_status(
     _throttle_action = None  # None / "notify" / "clear"
 
     with _sync_lock:
-        if not _download_result.get(chat_id):
-            _download_result[chat_id] = {}
+        if not _download_result.get(cid):
+            _download_result[cid] = {}
 
-        if _download_result[chat_id].get(message_id):
-            entry = _download_result[chat_id][message_id]
+        existing = _download_result[cid].get(mid)
+        _existing_completed = (
+            existing is not None
+            and existing.get("total_size", 0) > 0
+            and existing.get("down_byte", 0) >= existing.get("total_size", 0)
+        )
+        # M-01: When re-downloading a previously completed message, reset timing/byte counters
+        # so we never compute a negative byte delta or inherit stale start_time.
+        _is_redownload = _existing_completed and (
+            down_byte < total_size or str(existing.get("task_id", "")) != str(node.task_id)
+        )
+
+        if existing is not None and not _is_redownload:
+            entry = existing
             last_download_byte = entry["down_byte"]
             last_time = entry["end_time"]
             download_speed = entry["download_speed"]
@@ -681,7 +719,7 @@ async def update_download_status(
             _prev_total = entry.get("total_size", 0)
             _placeholder_resolved = _prev_total <= 1 and total_size > 1
 
-            each_second_total_download += down_byte - last_download_byte
+            each_second_total_download += max(0, down_byte - last_download_byte)
 
             if cur_time - last_time >= 1.0:
                 download_speed = int(each_second_total_download / (cur_time - last_time))
@@ -709,7 +747,7 @@ async def update_download_status(
         else:
             each_second_total_download = down_byte
             _progress = round(down_byte / total_size * 100, 1) if total_size > 0 else 0
-            _download_result[chat_id][message_id] = {
+            _download_result[cid][mid] = {
                 "down_byte": down_byte,
                 "total_size": total_size,
                 "progress": _progress,
@@ -725,12 +763,12 @@ async def update_download_status(
                 "source_message_id": getattr(node, "source_message_id", 0),
             }
             if down_byte >= total_size and total_size > 0:
-                _download_result[chat_id][message_id]["download_speed"] = 0
+                _download_result[cid][mid]["download_speed"] = 0
                 _need_save = True
 
         # === 静默限速检测（锁内只设 flag，锁外发通知）===
         _throttle_state["last_active_time"] = cur_time
-        dl_entry = _download_result.get(chat_id, {}).get(message_id)
+        dl_entry = _download_result.get(cid, {}).get(mid)
         if dl_entry:
             cur_speed = dl_entry.get("download_speed", 0)
             dl_total = dl_entry.get("total_size", 0)
@@ -812,7 +850,7 @@ async def update_download_status(
         total = 0
         weighted = 0
         with _sync_lock:
-            dl_result = _download_result.get(chat_id, {})
+            dl_result = _download_result.get(cid, {})
             for _v in dl_result.values():
                 if str(_v.get("task_id")) == str(node.task_id):
                     ts = _v.get("total_size", 0)
@@ -887,8 +925,8 @@ def load_downloads(force: bool = False):
         with _sync_lock:
             _chat_titles = dict(titles) if isinstance(titles, dict) else {}
             for item in completed_items:
-                chat_id = item.get("chat_id", "")
-                msg_id = item.get("msg_id", "")
+                chat_id = _norm_id(item.get("chat_id", ""))
+                msg_id = _norm_id(item.get("msg_id", ""))
                 if chat_id and msg_id:
                     if chat_id not in _download_result:
                         _download_result[chat_id] = {}

@@ -2081,7 +2081,14 @@ const $ = s => document.querySelector(s);
 const $$ = s => document.querySelectorAll(s);
 const esc = s => String(s == null ? '' : s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 
-async function api(url, opts) { return fetch(url, opts); }
+async function api(url, opts) {
+  const o = opts ? { ...opts } : {};
+  const method = (o.method || 'GET').toUpperCase();
+  if (method !== 'GET' && method !== 'HEAD') {
+    o.headers = Object.assign({ 'X-Requested-With': 'fetch' }, o.headers || {});
+  }
+  return fetch(url, o);
+}
 async function apiJson(url, opts) { const r = await api(url, opts); return r.json(); }
 
 function fmtFlood(s) {
@@ -3217,17 +3224,18 @@ async function batchDelete() {
   }
   if (state.tab === 'pending') {
     try {
-      const results = await Promise.allSettled(
-        ids.map(id => apiJson('/remove_pending?task_id=' + encodeURIComponent(id), { method: 'POST' }))
-      );
-      const ok = results.filter(r => r.status === 'fulfilled' && r.value && r.value.code === '1').length;
-      if (ok > 0) {
-        showToast(`已移出 ${ok} 个待下载任务`);
+      const d = await apiJson('/batch_delete', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ task_ids: ids })
+      });
+      if (d && d.code === '1') {
+        showToast(`已移出 ${d.deleted} 个待下载任务`);
         state.selected.clear();
         updateBatchBar();
         fetchPending(true);
       } else {
-        showToast('移出队列失败', 'error');
+        showToast((d && d.message) || '移出队列失败', 'error');
       }
     } catch (e) {
       showToast('网络错误: ' + (e && e.message || '未知错误'), 'error');
@@ -3732,16 +3740,55 @@ async function init() {
   // Completed list loads lazily on first tab visit; fetch count upfront
   refreshCompletedCount();
 
-  setInterval(() => {
-    fetchDownloadStatus();
-    fetchFloodWait();
-    fetchActive();
-  }, 1000);
-  setInterval(() => {
-    pollPendingRefresh();
-    fetchFailed();
-  }, 5000);
-  setInterval(pollCompletedCount, 10000);
+  let _fastPollTimer = null;
+  let _midPollTimer = null;
+  let _slowPollTimer = null;
+  let _hiddenPollTimer = null;
+
+  function _clearPollTimers() {
+    if (_fastPollTimer) { clearInterval(_fastPollTimer); _fastPollTimer = null; }
+    if (_midPollTimer) { clearInterval(_midPollTimer); _midPollTimer = null; }
+    if (_slowPollTimer) { clearInterval(_slowPollTimer); _slowPollTimer = null; }
+    if (_hiddenPollTimer) { clearInterval(_hiddenPollTimer); _hiddenPollTimer = null; }
+  }
+
+  function _startPollTimers() {
+    _clearPollTimers();
+    if (document.hidden) {
+      _hiddenPollTimer = setInterval(() => {
+        fetchDownloadStatus();
+        fetchFloodWait();
+        fetchActive();
+        pollPendingRefresh();
+        fetchFailed();
+        pollCompletedCount();
+      }, 10000);
+    } else {
+      _fastPollTimer = setInterval(() => {
+        fetchDownloadStatus();
+        fetchFloodWait();
+        fetchActive();
+      }, 1000);
+      _midPollTimer = setInterval(() => {
+        pollPendingRefresh();
+        fetchFailed();
+      }, 5000);
+      _slowPollTimer = setInterval(pollCompletedCount, 10000);
+    }
+  }
+
+  _startPollTimers();
+  document.addEventListener('visibilitychange', () => {
+    _startPollTimers();
+    if (!document.hidden) {
+      fetchDownloadStatus();
+      fetchFloodWait();
+      fetchActive();
+      pollPendingRefresh();
+      fetchFailed();
+      pollCompletedCount();
+    }
+  });
 }
 init();
 </script>

@@ -94,18 +94,28 @@ def _save_all(tasks: list):
 
 def save_task(task_id, chat_id, url, start_offset_id, end_offset_id,
               limit, download_filter, from_user_id, task_type="download",
-              extra_data=None):
+              extra_data=None, replace_task_id=None, download_state="pending") -> bool:
     """Save a new bot task to the store.
 
     防覆盖保险：同 task_id 已有任务且消息不同 → 拒绝写入；
     同 (chat, message_id) 已有 pending/downloading 任务 → 拒绝写入。
+    若提供 replace_task_id，在同一把 _lock 内跳过该占位条目的重复检查，
+    并在写入新任务时原子移除该旧占位（S-01）。
     """
     with _lock:
         tasks = _load_all()
         new_mid = (extra_data or {}).get("message_id")
+        replace_tid_str = str(replace_task_id) if replace_task_id is not None else None
+
+        def _is_replaced(t) -> bool:
+            if replace_task_id is None:
+                return False
+            tid = t.get("task_id")
+            return tid == replace_task_id or str(tid) == replace_tid_str
+
         # Guard 1: refuse to overwrite a different task that holds the same id
         for t in tasks:
-            if t.get("task_id") == task_id:
+            if t.get("task_id") == task_id and not _is_replaced(t):
                 old_mid = (t.get("extra_data") or {}).get("message_id")
                 if str(old_mid) != str(new_mid):
                     logger.error(
@@ -118,6 +128,8 @@ def save_task(task_id, chat_id, url, start_offset_id, end_offset_id,
         # Guard 2: refuse if same (chat, msg) already pending/downloading
         if new_mid is not None:
             for t in tasks:
+                if _is_replaced(t):
+                    continue
                 if (str(t.get("chat_id")) == str(chat_id)
                         and str((t.get("extra_data") or {}).get("message_id")) == str(new_mid)
                         and t.get("download_state") in ("pending", "downloading")):
@@ -126,8 +138,8 @@ def save_task(task_id, chat_id, url, start_offset_id, end_offset_id,
                         f"exists ({(t.get('extra_data') or {}).get('task_id_display')})"
                     )
                     return False
-        # Remove existing task with same task_id (same content = legitimate re-save)
-        tasks = [t for t in tasks if t.get("task_id") != task_id]
+        # Remove existing task with same task_id and atomically remove replaced placeholder
+        tasks = [t for t in tasks if t.get("task_id") != task_id and not _is_replaced(t)]
         tasks.append({
             "task_id": task_id,
             "chat_id": chat_id,
@@ -140,12 +152,13 @@ def save_task(task_id, chat_id, url, start_offset_id, end_offset_id,
             "task_type": task_type,
             "extra_data": extra_data or {},
             "status": "running",
-            "download_state": "pending",
+            "download_state": download_state,
             "last_message_id": start_offset_id,
             "created_at": time.time(),
         })
         _save_all(tasks)
         logger.info(f"Saved bot task {task_id} ({task_type}) to persistence store")
+        return True
 
 
 def update_task_progress(task_id, last_message_id):
@@ -202,9 +215,32 @@ def update_download_state(task_id, state: str):
         _save_all(tasks)
 
 
-def remove_task(task_id):
-    """Remove a task from the store."""
+def remove_task(task_id) -> bool:
+    """Remove a task from the store (matching int or str task_id)."""
     with _lock:
         tasks = _load_all()
-        tasks = [t for t in tasks if t.get("task_id") != task_id]
-        _save_all(tasks)
+        before = len(tasks)
+        tid_str = str(task_id)
+        tasks = [
+            t for t in tasks
+            if t.get("task_id") != task_id and str(t.get("task_id", "")) != tid_str
+        ]
+        if len(tasks) < before:
+            _save_all(tasks)
+            return True
+        return False
+
+
+def batch_remove_tasks(task_ids: list) -> int:
+    """Remove multiple tasks from the store in a single atomic write. Returns count removed."""
+    if not task_ids:
+        return 0
+    tid_str_set = {str(tid) for tid in task_ids}
+    with _lock:
+        tasks = _load_all()
+        before = len(tasks)
+        tasks = [t for t in tasks if str(t.get("task_id", "")) not in tid_str_set]
+        removed = before - len(tasks)
+        if removed > 0:
+            _save_all(tasks)
+        return removed

@@ -204,6 +204,7 @@ class DownloadBot:
         self.download_filter: List[str] = []
         self.task_id: int = 0
         self.reply_task = None
+        self.pending_loop_task = None
 
         # In-memory set of task_ids that are in asyncio Queue but not yet picked
         # up by a worker. Replaces the "queued" download_state — no longer written
@@ -321,82 +322,106 @@ class DownloadBot:
                 logger.exception(f"update_reply_message loop error: {e}")
             await asyncio.sleep(3)
 
-    async def recover_tasks(self):
-        """Recover incomplete bot tasks from previous run.
-        
-        Two types of tasks need recovery:
-        1. 'pending' - created but never started downloading → re-queue fresh
-        2. 'downloading' - was actively downloading → re-execute (resume for forward, re-download for direct)
+    def _sync_local_tasks_on_startup(self) -> list:
+        """S-02 + S-03: Synchronously restore local persisted task state before starting consumer.
+
+        Pure local file operations (no network I/O, no sleep):
+        1. Reset ONLY single-message tasks (with message_id/source_message_id) to 'pending'.
+        2. Mark batch tasks ('batch_download', 'forward', or legacy range 'download' without msg_id)
+           as 'interrupted' so they never head-of-line block single-message consumption.
+        3. Remove leftover 'config' tasks (handled by download_all_chat).
+        4. Sync self.task_id to max existing int task_id (f6e92bb protection).
+        5. Sync task_counter.json to max existing display sequence number.
         """
         all_tasks = []
         try:
-            await asyncio.sleep(5)  # Wait for bot to fully start
-            running_tasks = get_running_tasks()
-            if not running_tasks:
-                return
-
-            # All tasks go through pending queue — no more direct recovery.
-            # This controls download concurrency and prevents FLOOD_WAIT storms
-            # on restart (previously 100+ tasks would resume simultaneously).
-            all_tasks = running_tasks
-
+            all_tasks = get_running_tasks()
             if not all_tasks:
-                return
+                return []
 
-            # Reset all tasks to pending state so _consume_one_pending picks them up
-            from module.task_store import update_download_state
+            from module.task_store import remove_task, update_download_state
+
+            single_reset = 0
+            batch_interrupted = 0
             for task_data in all_tasks:
                 tid = task_data.get("task_id")
-                if tid is not None and task_data.get("download_state") != "pending":
+                if tid is None:
+                    continue
+                ttype = task_data.get("task_type", "")
+                extra = task_data.get("extra_data", {}) or {}
+                has_msg_id = bool(extra.get("message_id") or extra.get("source_message_id"))
+
+                if ttype == "config":
+                    remove_task(tid)
+                    continue
+                if ttype == "retry":
+                    # Leave transient retry placeholders untouched; consumer skips task_type=="retry"
+                    continue
+                if ttype in ("batch_download", "forward") or (ttype == "download" and not has_msg_id):
+                    if task_data.get("download_state") != "interrupted":
+                        update_download_state(tid, "interrupted")
+                    batch_interrupted += 1
+                    continue
+
+                # Single-message task: reset downloading -> pending for controlled consumption
+                if has_msg_id and task_data.get("download_state") != "pending":
                     update_download_state(tid, "pending")
+                    single_reset += 1
 
-            logger.info(f"Found {len(all_tasks)} tasks, all queued as pending (will consume one by one)")
+            if single_reset or batch_interrupted:
+                logger.info(
+                    f"Startup local task sync: {len(all_tasks)} persisted tasks "
+                    f"(single reset to pending={single_reset}, batch marked interrupted={batch_interrupted})"
+                )
 
-            # FIX: sync self.task_id to max existing internal id to prevent
-            # overwrite on restart. Without this, gen_task_id starts from 0
-            # and new tasks reuse ids 1,2,3... overwriting existing tasks.
+            # Sync self.task_id to max existing internal id before any new task or consumer runs
             try:
                 max_tid = max(
-                    (t.get("task_id") for t in all_tasks
-                     if isinstance(t.get("task_id"), int)),
-                    default=0
+                    (t.get("task_id") for t in all_tasks if isinstance(t.get("task_id"), int)),
+                    default=0,
                 )
                 if max_tid > self.task_id:
                     self.task_id = max_tid
                     logger.info(f"Synced internal task_id counter to {max_tid} (max existing)")
-            except Exception:
-                pass
+            except Exception as e:
+                logger.warning(f"Failed to sync internal task_id counter: {e}")
 
-            # Start periodic pending consumer loop (60s interval)
-            if not hasattr(self, "_pending_loop_started") or not self._pending_loop_started:
-                self.app.loop.create_task(_pending_consumer_loop())
-                self._pending_loop_started = True
-
-            # Kick off first consumption immediately
-            self.app.loop.create_task(_consume_one_pending())
-
+            # Sync persistent display counter to max of all task display IDs
+            try:
+                from module.task_store import _lock, _parse_seq_from_display, _set_seq
+                max_seq = 0
+                today = time.strftime("%m%d")
+                for task_data in all_tasks:
+                    extra = task_data.get("extra_data", {}) or {}
+                    display = extra.get("task_id_display", "")
+                    if display:
+                        seq = _parse_seq_from_display(display)
+                        if seq > max_seq:
+                            max_seq = seq
+                if max_seq > 0:
+                    with _lock:
+                        _set_seq(today, max_seq)
+                    logger.info(
+                        f"Updated persistent task counter to {max_seq} (from {len(all_tasks)} tasks)"
+                    )
+            except Exception as e:
+                logger.warning(f"Failed to update task counter on startup: {e}")
         except Exception as e:
-            logger.warning(f"Task recovery failed: {e}")
+            logger.warning(f"Startup local task sync failed: {e}")
+        return all_tasks
 
-        # After recovery, update persistent counter to max of all task display IDs
+    async def recover_tasks(self):
+        """Background post-start hook after synchronous local recovery (S-02).
+
+        Pure local state reset & ID sync now run synchronously in DownloadBot.start()
+        before _pending_consumer_loop() starts. This method only performs an optional
+        initial kick once the bot finishes starting.
+        """
         try:
-            from module.task_store import _set_seq, _parse_seq_from_display, _lock
-            max_seq = 0
-            import time
-            today = time.strftime('%m%d')
-            for task_data in all_tasks:
-                extra = task_data.get("extra_data", {}) or {}
-                display = extra.get("task_id_display", "")
-                if display:
-                    seq = _parse_seq_from_display(display)
-                    if seq > max_seq:
-                        max_seq = seq
-            if max_seq > 0:
-                with _lock:
-                    _set_seq(today, max_seq)
-                logger.info(f"Updated persistent task counter to {max_seq} (after recovering {len(all_tasks)} tasks)")
+            if get_pending_tasks():
+                self.app.loop.create_task(_consume_one_pending())
         except Exception as e:
-            logger.warning(f"Failed to update task counter after recovery: {e}")
+            logger.warning(f"Post-start recovery kick failed: {e}")
 
     def assign_config(self, _config: dict):
         """assign config from str.
@@ -578,7 +603,14 @@ class DownloadBot:
 
         self.reply_task = _bot.app.loop.create_task(_bot.update_reply_message())
 
-        # Recover incomplete tasks from previous run
+        # S-02: Synchronously complete local task state/ID/counter recovery first (zero sleep),
+        # then unconditionally start _pending_consumer_loop() so cold starts consume immediately.
+        self._sync_local_tasks_on_startup()
+        if not self.pending_loop_task or self.pending_loop_task.done():
+            self.pending_loop_task = self.app.loop.create_task(_pending_consumer_loop())
+            self._pending_loop_started = True
+
+        # Trigger background post-start recovery hook if needed
         _bot.app.loop.create_task(_bot.recover_tasks())
 
         # 自动注册频道监听 handler（支持 config.yaml 中的 chat）
@@ -748,6 +780,15 @@ async def stop_download_bot():
     """Stop download bot"""
     _bot.update_config()
     _bot.is_running = False
+    if _bot.pending_loop_task and not _bot.pending_loop_task.done():
+        _bot.pending_loop_task.cancel()
+        try:
+            await _bot.pending_loop_task
+        except asyncio.CancelledError:
+            pass
+        except Exception:
+            pass
+        _bot.pending_loop_task = None
     if _bot.reply_task:
         _bot.reply_task.cancel()
     _bot.stop_task("all")
@@ -1519,8 +1560,9 @@ async def download_from_bot(client: pyrogram.Client, message: pyrogram.types.Mes
                 limit=limit,
                 download_filter=download_filter,
                 from_user_id=message.from_user.id,
-                task_type="download",
+                task_type="batch_download",
                 extra_data={"task_id_display": node.task_id_display},
+                download_state="downloading",
             )
             _bot.app.loop.create_task(
                 _bot.download_chat_task(_bot.client, chat_download_config, node)
@@ -1701,7 +1743,7 @@ async def forward_message_impl(
     if not node:
         return
 
-    # Persist forward task for crash recovery
+    # Persist forward task for crash recovery (S-03: mark downloading immediately so pending consumer skips it)
     save_task(
         task_id=node.task_id,
         chat_id=node.chat_id,
@@ -1713,6 +1755,7 @@ async def forward_message_impl(
         from_user_id=message.from_user.id,
         task_type="forward",
         extra_data={"dst_chat_id": node.upload_telegram_chat_id, "dst_chat_link": dst_chat_link, "task_id_display": node.task_id_display},
+        download_state="downloading",
     )
 
     if not node.has_protected_content:
@@ -1838,33 +1881,44 @@ async def _consume_one_pending():
             logger.debug(f"Pending consumer: concurrency guard blocked (active={_active} in_queue={in_queue_count} consuming={consuming_count} max={max_tasks})")
             return
 
-        # Find first truly pending task (not already in asyncio Queue)
+        # S-01 + S-03: Find first consumable single-message pending task without head-of-line blocking
         task_data = None
         for t in pending:
-            if t.get("download_state") == "pending" and t.get("task_id") not in _bot._in_queue:
-                task_data = t
-                break
+            if t.get("download_state") != "pending":
+                continue
+            tid = t.get("task_id")
+            if not tid:
+                continue
+            if tid in _bot._in_queue or tid in _bot._consuming:
+                continue
+            ttype = t.get("task_type", "")
+            # Config tasks are handled by download_all_chat: remove and continue
+            if ttype == "config":
+                remove_task(tid)
+                cleanup_pending_task_memory(tid)
+                logger.info(f"Skipped config task {tid} (handled by download_all_chat)")
+                continue
+            # S-01: Skip /batch_retry placeholder entries; _async_retry_download replaces them atomically
+            if ttype == "retry":
+                continue
+            # S-03: Skip batch range / forward tasks (they run independently, not via single-message consumer)
+            if ttype in ("batch_download", "forward"):
+                continue
+            t_chat_id = t.get("chat_id")
+            t_extra = t.get("extra_data", {}) or {}
+            t_msg_id = t_extra.get("message_id") or t_extra.get("source_message_id")
+            # S-03: Never break/return on incomplete entries — skip to next consumable task
+            if not t_chat_id or not t_msg_id:
+                continue
+            task_data = t
+            break
         if not task_data:
             return
         task_id = task_data.get("task_id")
-        if not task_id:
-            return
-        
         chat_id = task_data.get("chat_id")
         extra = task_data.get("extra_data", {}) or {}
         msg_id = extra.get("message_id") or extra.get("source_message_id")
         from_user_id = task_data.get("from_user_id", "")
-        task_type = task_data.get("task_type", "")
-        
-        # Config tasks are handled by download_all_chat, skip them
-        if task_type == "config":
-            remove_task(task_id)
-            cleanup_pending_task_memory(task_id)
-            logger.info(f"Skipped config task {task_id} (handled by download_all_chat)")
-            return
-        
-        if not chat_id or not msg_id:
-            return
         client = _bot.client
         if not client:
             return
@@ -2164,8 +2218,6 @@ async def set_listen_forward_msg(
 
     # 用事件驱动替代轮询：注册 NewMessage handler 实时监听
     _bot._register_listen_handler()
-    if not hasattr(_bot, "pending_consumer_task") or _bot.pending_consumer_task is None:
-        _bot.pending_consumer_task = _bot.app.loop.create_task(_consume_one_pending())
 
 
 async def stop(client: pyrogram.Client, message: pyrogram.types.Message):

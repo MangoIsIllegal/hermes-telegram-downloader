@@ -273,7 +273,6 @@ max_download_task: 5  # worker 数量
 # WebUI
 web_host: 0.0.0.0
 web_port: 5000
-web_login_secret: 123  # 登录密钥（当前未强制验证）
 
 # 权限
 allowed_user_ids:

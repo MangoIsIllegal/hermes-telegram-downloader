@@ -196,7 +196,7 @@ cd hermes-telegram-downloader
 cp config.yaml.example config.yaml
 # Edit config.yaml with your api_id / api_hash / bot_token
 
-# First run (foreground, for Telegram login)
+# First run (foreground, for Telegram session authorization)
 docker-compose run --rm hermes-telegram-downloader
 
 # Subsequent runs (background)
@@ -273,7 +273,6 @@ max_download_task: 5  # number of workers
 # WebUI
 web_host: 0.0.0.0
 web_port: 5000
-web_login_secret: 123
 
 # Permissions
 allowed_user_ids:

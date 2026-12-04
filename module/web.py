@@ -1,18 +1,23 @@
 """web ui for media download"""
 
+import asyncio
 import datetime
 import logging
 import os
+import secrets
 import threading
+from urllib.parse import urlparse
 
 from flask import Flask, jsonify, render_template, request
 from loguru import logger
 
 import utils
 from module.app import Application
-from module.task_store import get_pending_tasks, remove_task
+from module.task_store import batch_remove_tasks, get_pending_tasks, remove_task
 from module.download_stat import (
     DownloadState,
+    _norm_id,
+    add_failed_download,
     batch_delete_failed,
     batch_delete_tasks,
     clear_cancelled_task,
@@ -34,13 +39,12 @@ from module.download_stat import (
 )
 from module.runtime import runtime
 from utils.format import format_byte
-import asyncio
 
 log = logging.getLogger("werkzeug")
 log.setLevel(logging.ERROR)
 
 _flask_app = Flask(__name__, static_folder='static', static_url_path='/static')
-_flask_app.secret_key = "tdl"
+_flask_app.secret_key = os.environ.get("WEB_SECRET_KEY") or secrets.token_hex(32)
 # Always reload templates from disk on each request — needed for NAS deployments
 # where index.html is updated by the deploy script without restarting the container.
 _flask_app.config["TEMPLATES_AUTO_RELOAD"] = True
@@ -90,9 +94,58 @@ def init_web(app: Application):
         ).start()
 
 
+def _is_safe_download_file(file_path: str) -> bool:
+    """S-08: Verify target path is a non-symlink file strictly inside _app.save_path."""
+    if not file_path or not _app or not getattr(_app, "save_path", None):
+        return False
+    try:
+        if os.path.islink(file_path):
+            return False
+        real_save = os.path.realpath(_app.save_path)
+        real_target = os.path.realpath(file_path)
+        if real_target == real_save:
+            return False
+        if os.path.commonpath([real_save, real_target]) != real_save:
+            return False
+        return True
+    except (OSError, ValueError):
+        return False
+
+
+def _is_same_origin_url(url_str: str, expected_host: str) -> bool:
+    """Check whether Origin/Referer host matches the request Host."""
+    if not url_str or not expected_host:
+        return False
+    try:
+        parsed = urlparse(url_str)
+        if parsed.scheme not in ("http", "https") or not parsed.netloc:
+            return False
+        return parsed.netloc.lower() == expected_host.lower()
+    except Exception:
+        return False
+
+
+@_flask_app.before_request
+def _csrf_same_origin_guard():
+    """S-08: Same-origin / custom-header CSRF guard for all POST write endpoints."""
+    if request.method != "POST":
+        return None
+    if request.headers.get("X-Requested-With", "").strip().lower() == "fetch":
+        return None
+    origin = request.headers.get("Origin", "")
+    if origin:
+        if _is_same_origin_url(origin, request.host):
+            return None
+        return jsonify({"code": "0", "message": "Forbidden: cross-origin request"}), 403
+    referer = request.headers.get("Referer", "")
+    if referer and _is_same_origin_url(referer, request.host):
+        return None
+    return jsonify({"code": "0", "message": "Forbidden: missing same-origin or X-Requested-With header"}), 403
+
+
 @_flask_app.route("/")
 def index():
-    """Index page - no login required"""
+    """Index page"""
     return render_template("index.html")
 
 
@@ -422,6 +475,10 @@ def web_check_file_exists():
     if not file_path:
         return jsonify({"code": "1", "exists": False, "path": "", "filename": ""})
 
+    if not _is_safe_download_file(file_path):
+        logger.warning(f"S-08 blocked check_file_exists outside save_path or symlink: {file_path}")
+        return jsonify({"code": "1", "exists": False, "path": "", "filename": ""})
+
     exists = os.path.isfile(file_path)
     return jsonify({
         "code": "1",
@@ -442,18 +499,27 @@ def web_delete_task():
 
     # Find file path before deleting (needed if delete_file=true)
     file_path = None
+    matched_entries = []
     download_result = snapshot_download_result()
     for chat_id, messages in download_result.items():
         for msg_id, value in messages.items():
             composite_key = f"{chat_id}_{msg_id}"
             if composite_key == str(task_id) or str(value.get("task_id", "")) == str(task_id):
                 file_path = value.get("file_name", "")
-                remove_download_cache(chat_id, msg_id)
+                matched_entries.append((chat_id, msg_id))
 
-    # Delete local file if requested
+    # Delete local file if requested (S-08: enforce save_path realpath/commonpath + non-symlink whitelist)
     file_deleted = False
     file_error = ""
     if delete_file and file_path:
+        if not _is_safe_download_file(file_path):
+            logger.warning(f"S-08 blocked delete_task file outside save_path or symlink: {file_path}")
+            return jsonify({
+                "code": "0",
+                "message": "path outside save_path or symlink",
+                "file_deleted": False,
+                "file_error": "invalid file path",
+            }), 403
         if os.path.isfile(file_path):
             try:
                 os.remove(file_path)
@@ -462,6 +528,9 @@ def web_delete_task():
                 file_error = str(e)
         else:
             file_error = "file not found"
+
+    for chat_id, msg_id in matched_entries:
+        remove_download_cache(chat_id, msg_id)
 
     # Try active downloads first, then failed
     success = delete_task(task_id)
@@ -479,7 +548,10 @@ def web_delete_task():
 
 @_flask_app.route("/batch_delete", methods=["POST"])
 def web_batch_delete():
-    """Batch delete tasks by task_ids. If delete_file=true in JSON body, also remove local files."""
+    """Batch delete tasks by task_ids (supports active/completed, failed, and pending).
+    If delete_file=true in JSON body, also remove local files within app.save_path.
+    """
+    from module.pyrogram_extension import remove_download_cache
     data = request.get_json(silent=True)
     if not data or "task_ids" not in data:
         return jsonify({"code": "0", "message": "task_ids required"})
@@ -490,34 +562,43 @@ def web_batch_delete():
 
     delete_file = data.get("delete_file", False)
 
-    # Collect file paths before deletion if delete_file is requested
+    # Collect file paths & download_cache keys before deletion
     files_deleted = 0
     files_not_found = 0
-    if delete_file:
-        download_result = snapshot_download_result()
-        for tid in task_ids:
-            file_path = None
-            for chat_id, messages in download_result.items():
-                for msg_id, value in messages.items():
-                    composite_key = f"{chat_id}_{msg_id}"
-                    if composite_key == str(tid) or str(value.get("task_id", "")) == str(tid):
-                        file_path = value.get("file_name", "")
-                        break
-                if file_path:
-                    break
-            if file_path:
-                if os.path.isfile(file_path):
-                    try:
-                        os.remove(file_path)
-                        files_deleted += 1
-                    except Exception:
-                        files_not_found += 1
-                else:
-                    files_not_found += 1
+    task_id_set = {str(tid) for tid in task_ids}
+    download_result = snapshot_download_result()
+    for chat_id, messages in download_result.items():
+        for msg_id, value in messages.items():
+            composite_key = f"{chat_id}_{msg_id}"
+            val_tid = str(value.get("task_id", ""))
+            if composite_key in task_id_set or (val_tid and val_tid in task_id_set):
+                remove_download_cache(chat_id, msg_id)
+                if delete_file:
+                    file_path = value.get("file_name", "")
+                    if file_path:
+                        if not _is_safe_download_file(file_path):
+                            logger.warning(f"S-08 blocked batch_delete file outside save_path or symlink: {file_path}")
+                            files_not_found += 1
+                        elif os.path.isfile(file_path):
+                            try:
+                                os.remove(file_path)
+                                files_deleted += 1
+                            except Exception:
+                                files_not_found += 1
+                        else:
+                            files_not_found += 1
 
     deleted_active = batch_delete_tasks(task_ids)
     deleted_failed = batch_delete_failed(task_ids)
-    total = deleted_active + deleted_failed
+    deleted_pending = batch_remove_tasks(task_ids)
+    if deleted_pending > 0:
+        try:
+            from module.bot import cleanup_pending_task_memory
+            for tid in task_ids:
+                cleanup_pending_task_memory(tid)
+        except Exception:
+            pass
+    total = deleted_active + deleted_failed + deleted_pending
 
     return jsonify({
         "code": "1",
@@ -563,19 +644,30 @@ def web_retry_task():
     if not chat_id or not msg_id:
         return jsonify({"code": "0", "message": "incomplete task data (missing chat_id/msg_id)"})
 
-    # Remove from failed list first
-    remove_failed_download(task_id)
-
-    # Submit async retry to the main event loop
-    try:
-        if _app and _app.loop:
-            asyncio.run_coroutine_threadsafe(
-                _async_retry_download(chat_id, msg_id, from_user_id, source_link=source_link, original_task_id=task_id),
-                _app.loop,
-            )
-            return jsonify({"code": "1", "message": "已加入重试队列"})
+    # M-05(4): Verify main event loop is running BEFORE mutating failed store
+    if not (_app and _app.loop and _app.loop.is_running()):
         return jsonify({"code": "0", "message": "应用尚未初始化完成"})
+
+    # Remove from failed list and submit async retry to the main event loop
+    remove_failed_download(task_id)
+    try:
+        asyncio.run_coroutine_threadsafe(
+            _async_retry_download(chat_id, msg_id, from_user_id, source_link=source_link, original_task_id=task_id),
+            _app.loop,
+        )
+        return jsonify({"code": "1", "message": "已加入重试队列"})
     except Exception as e:
+        # Roll back failed entry if scheduling failed
+        add_failed_download(
+            chat_id=chat_id,
+            msg_id=msg_id,
+            task_id=task_id,
+            file_name=target.get("file_name", ""),
+            error_message=target.get("error_message", f"重试调度失败: {e}"),
+            total_size=target.get("total_size", 0),
+            source_link=source_link,
+            from_user_id=from_user_id,
+        )
         return jsonify({"code": "0", "message": f"重试失败: {str(e)}"})
 
 
@@ -590,9 +682,20 @@ def web_batch_retry():
     if not isinstance(task_ids, list):
         return jsonify({"code": "0", "message": "task_ids must be a list"})
 
+    # M-05(4): Verify _app and event loop are available BEFORE mutating store / writing placeholders
+    if not (_app and _app.loop and _app.loop.is_running()):
+        return jsonify({
+            "code": "0",
+            "message": "应用尚未初始化完成",
+            "queued": 0,
+            "errors": ["app loop not running"],
+        })
+
     failed_list = get_failed_downloads()
     queued = 0
     errors = []
+
+    from module.task_store import save_task as _save_placeholder
 
     for task_id in task_ids:
         target = None
@@ -613,35 +716,57 @@ def web_batch_retry():
             errors.append(f"{task_id}: incomplete data")
             continue
 
-        # Remove from failed list first
-        remove_failed_download(task_id)
+        if not (_app and _app.loop and _app.loop.is_running()):
+            errors.append(f"{task_id}: app not initialized")
+            continue
 
-        # Immediately insert a placeholder into bot_tasks.json so WebUI sees it
-        from module.task_store import save_task as _save_placeholder
-        _save_placeholder(
-            task_id=f"retry_{task_id}",
-            chat_id=int(chat_id) if str(chat_id).lstrip("-").isdigit() else chat_id,
+        placeholder_id = f"retry_{task_id}"
+        parsed_cid = int(chat_id) if str(chat_id).lstrip("-").isdigit() else chat_id
+        # Remove from failed list and immediately insert placeholder so WebUI sees it
+        remove_failed_download(task_id)
+        saved_ph = _save_placeholder(
+            task_id=placeholder_id,
+            chat_id=parsed_cid,
             url="",
             start_offset_id=0,
             end_offset_id=0,
             limit=1,
             download_filter=None,
-            from_user_id=from_user_id or (int(chat_id) if str(chat_id).lstrip("-").isdigit() else chat_id),
+            from_user_id=from_user_id or parsed_cid,
             task_type="retry",
             extra_data={"source_task_id": task_id, "message_id": msg_id, "pending": True},
         )
+        if not saved_ph:
+            # Already pending/downloading in task_store — do not schedule duplicate or leave ghost placeholder
+            errors.append(f"{task_id}: already queued")
+            continue
 
-        # Submit async retry
+        # Submit async retry; roll back placeholder + failed entry if scheduling fails
         try:
-            if _app and _app.loop:
-                asyncio.run_coroutine_threadsafe(
-                    _async_retry_download(chat_id, msg_id, from_user_id, placeholder_task_id=f"retry_{task_id}", source_link=source_link, original_task_id=task_id),
-                    _app.loop,
-                )
-                queued += 1
-            else:
-                errors.append(f"{task_id}: app not initialized")
+            asyncio.run_coroutine_threadsafe(
+                _async_retry_download(
+                    chat_id,
+                    msg_id,
+                    from_user_id,
+                    placeholder_task_id=placeholder_id,
+                    source_link=source_link,
+                    original_task_id=task_id,
+                ),
+                _app.loop,
+            )
+            queued += 1
         except Exception as e:
+            remove_task(placeholder_id)
+            add_failed_download(
+                chat_id=chat_id,
+                msg_id=msg_id,
+                task_id=task_id,
+                file_name=target.get("file_name", ""),
+                error_message=target.get("error_message", f"重试调度失败: {e}"),
+                total_size=target.get("total_size", 0),
+                source_link=source_link,
+                from_user_id=from_user_id,
+            )
             errors.append(f"{task_id}: {str(e)}")
 
     return jsonify({
@@ -663,18 +788,18 @@ def web_get_pending_list():
 
     result = []
     for task in pending:
-        # 如果该任务已在 _download_result（consumer 创建了 placeholder），
-        # 说明即将出现在 Active 列表，从 Pending 排除，避免撞车
+        # M-01: 仅当 _download_result 中存在同 (chat_id, msg_id) 的“未完成”条目时才从 Pending 排除，
+        # 避免重启后重下历史已完成消息被误隐藏。
         _cid = task.get("chat_id")
         _mid = task.get("extra_data", {}).get("message_id")
         if _cid is not None and _mid is not None:
-            try:
-                _cid_int = int(_cid)
-                _mid_int = int(_mid)
-                if _cid_int in _dr and _mid_int in _dr[_cid_int]:
+            _existing = _dr.get(_norm_id(_cid), {}).get(_norm_id(_mid))
+            if _existing is not None:
+                _ex_total = _existing.get("total_size", 0)
+                _ex_down = _existing.get("down_byte", 0)
+                _ex_complete = _ex_total > 0 and _ex_down >= _ex_total
+                if not _ex_complete:
                     continue
-            except (ValueError, TypeError):
-                pass  # 类型不对就不过滤，保守起见让任务继续显示在 pending
 
         task_id = task.get("task_id", "")
         created_at = task.get("created_at", 0)
@@ -815,6 +940,12 @@ async def _async_retry_download(chat_id, msg_id, from_user_id="", placeholder_ta
             _restore_failed("重试失败: client不可用")
             return
 
+        # M-05(3): Preserve original cid/msg_id parameters for notification & _restore_failed;
+        # use independent target_cid/target_msg_id when Strategy 1 (source_link) resolves a fresh copy.
+        notify_user_id = from_user_id or cid
+        target_cid = cid
+        target_msg_id = int(msg_id) if str(msg_id).isdigit() else msg_id
+
         msg = None
 
         # Strategy 1: If we have a source_link, use parse_link to get a fresh
@@ -828,9 +959,11 @@ async def _async_retry_download(chat_id, msg_id, from_user_id="", placeholder_ta
                     link_msg = await client.get_messages(link_chat_id, link_msg_id)
                     if link_msg and not link_msg.empty:
                         msg = link_msg
+                        target_cid = msg.chat.id if msg.chat else link_chat_id
+                        target_msg_id = msg.id
                         logger.info(
                             f"Retry: source_link parse succeeded, "
-                            f"got msg {msg.id} from chat {link_chat_id}"
+                            f"got msg {target_msg_id} from chat {target_cid}"
                         )
                     else:
                         logger.warning(
@@ -852,47 +985,60 @@ async def _async_retry_download(chat_id, msg_id, from_user_id="", placeholder_ta
             _restore_failed("重试失败: 消息不存在或已删除")
             return
 
-        from module.app import TaskNode, TaskType
+        from module.app import TaskNode
 
         node = TaskNode(
-            chat_id=cid,
-            from_user_id=from_user_id or cid,
+            chat_id=target_cid,
+            from_user_id=notify_user_id,
             reply_message_id=0,
             replay_message="WebUI retry",
             limit=1,
             bot=_bot.bot,
             task_id=_bot.gen_task_id(),
         )
-        _bot.add_task_node(node)
+        node.source_chat_id = target_cid
+        node.source_message_id = target_msg_id
+        node.source_chat_title = getattr(msg.chat, "title", "") or ""
 
-        # Persist to bot_tasks.json so the task survives container restarts
+        # S-01: Persist FIRST with atomic replace_task_id; only add TaskNode if save_task succeeds
         from module.task_store import save_task as _save_task
         saved_ok = _save_task(
             task_id=node.task_id,
-            chat_id=cid,
-            url="",
+            chat_id=target_cid,
+            url=source_link or "",
             start_offset_id=0,
             end_offset_id=0,
             limit=1,
             download_filter=None,
-            from_user_id=from_user_id or cid,
+            from_user_id=notify_user_id,
             task_type="download",
-            extra_data={"task_id_display": node.task_id_display, "message_id": msg_id},
+            extra_data={
+                "task_id_display": node.task_id_display,
+                "message_id": target_msg_id,
+                "source_chat_id": target_cid,
+                "source_message_id": target_msg_id,
+                "source_chat_title": node.source_chat_title,
+            },
+            replace_task_id=placeholder_task_id or None,
         )
         if not saved_ok:
-            logger.warning(f"Retry skipped: save_task refused (duplicate) chat={cid} msg={msg_id}")
+            logger.warning(f"Retry skipped: save_task refused (duplicate) chat={target_cid} msg={target_msg_id}")
+            if placeholder_task_id:
+                try:
+                    remove_task(placeholder_task_id)
+                except Exception:
+                    pass
             return
 
-        # Clean up the placeholder entry created by batch_retry
-        if placeholder_task_id:
-            try:
-                from module.task_store import remove_task as _remove_placeholder
-                _remove_placeholder(placeholder_task_id)
-            except Exception:
-                pass
+        _bot.add_task_node(node)
 
         # Clear any stale cancelled flag before re-queuing (L-04(3))
-        clear_cancelled_task(f"{cid}_{msg_id}", str(original_task_id), str(node.task_id))
+        clear_cancelled_task(
+            f"{target_cid}_{target_msg_id}",
+            f"{cid}_{msg_id}",
+            str(original_task_id),
+            str(node.task_id),
+        )
 
         # Cache message in bounded LRU and trigger consumer — same flow as direct_download (L-04(4))
         _bot.cache_message(node.task_id, msg)
@@ -901,9 +1047,9 @@ async def _async_retry_download(chat_id, msg_id, from_user_id="", placeholder_ta
         # Send retry notification to user via bot and record message ID for later editing
         if from_user_id and _bot and _bot.bot:
             try:
-                chat_name = getattr(msg.chat, "title", str(cid))
+                chat_name = getattr(msg.chat, "title", str(target_cid))
                 msg_text = "🔄 重试任务已加入下载队列\n"
-                msg_text += f"消息: {msg_id}\n"
+                msg_text += f"消息: {target_msg_id}\n"
                 msg_text += f"任务: {node.task_id_display}\n"
                 msg_text += f"群组: {chat_name}"
                 sent_msg = await _bot.bot.send_message(int(from_user_id), msg_text)
@@ -912,7 +1058,7 @@ async def _async_retry_download(chat_id, msg_id, from_user_id="", placeholder_ta
             except Exception as e:
                 logger.warning(f"Retry notification failed for user {from_user_id}: {e}")
 
-        logger.info(f"Retry: queued message {msg_id} from chat {cid} as task {node.task_id_display}")
+        logger.info(f"Retry: queued message {target_msg_id} from chat {target_cid} as task {node.task_id_display}")
 
         # Do NOT trigger _consume_one_pending directly — let the periodic
         # _pending_consumer_loop (every 2s) pick it up. This ensures the
