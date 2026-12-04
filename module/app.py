@@ -1,8 +1,12 @@
 """Application module"""
 
 import asyncio
+import errno
 import functools
+import io
 import os
+import tempfile
+import threading
 import time
 from asyncio import Lock
 from collections import OrderedDict
@@ -329,7 +333,7 @@ class ChatDownloadConfig:
         self.finish_task: int = 0
         self.need_check: bool = False
         self.upload_telegram_chat_id: Union[int, str] = None
-        self.node: TaskNode = TaskNode(0)
+        self.node: TaskNode = TaskNode(0, task_id_display="placeholder")
 
 
 def get_config(config, key, default=None, val_type=str, verbose=True):
@@ -443,6 +447,8 @@ class Application:
 
         self.loop = asyncio.new_event_loop()
         asyncio.set_event_loop(self.loop)
+
+        self._config_lock = threading.RLock()
 
         self.executor = ThreadPoolExecutor(
             min(32, (os.cpu_count() or 0) + 4), thread_name_prefix="multi_task"
@@ -848,6 +854,57 @@ class Application:
 
         return True
 
+    def _atomic_write_yaml(self, file_path: str, data):
+        """Serialize YAML to memory first, then write atomically with EBUSY/EXDEV fallback.
+
+        Docker single-file bind mounts (e.g. ./config.yaml:/app/config.yaml) reject
+        os.replace() with errno.EBUSY/EXDEV; in that case safely fall back to in-place
+        overwrite + flush + fsync while holding self._config_lock.
+        """
+        buf = io.StringIO()
+        _yaml.dump(data, buf)
+        content = buf.getvalue()
+
+        abs_path = os.path.abspath(file_path)
+        parent_dir = os.path.dirname(abs_path) or "."
+        os.makedirs(parent_dir, exist_ok=True)
+        tmp_path = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="w",
+                encoding="utf-8",
+                dir=parent_dir,
+                prefix=f".{os.path.basename(abs_path)}.",
+                suffix=".tmp",
+                delete=False,
+            ) as tmp_f:
+                tmp_path = tmp_f.name
+                tmp_f.write(content)
+                tmp_f.flush()
+                os.fsync(tmp_f.fileno())
+            os.replace(tmp_path, abs_path)
+            tmp_path = None
+        except OSError as e:
+            if tmp_path and os.path.exists(tmp_path):
+                try:
+                    os.remove(tmp_path)
+                except OSError:
+                    pass
+                tmp_path = None
+            if e.errno in (errno.EBUSY, errno.EXDEV):
+                with open(abs_path, "w", encoding="utf-8") as yaml_file:
+                    yaml_file.write(content)
+                    yaml_file.flush()
+                    os.fsync(yaml_file.fileno())
+            else:
+                raise
+        finally:
+            if tmp_path and os.path.exists(tmp_path):
+                try:
+                    os.remove(tmp_path)
+                except OSError:
+                    pass
+
     # pylint: disable = R0912
     def update_config(self, immediate: bool = True):
         """update config
@@ -857,76 +914,85 @@ class Application:
         immediate: bool
             If update config immediate,default True
         """
-        # TODO: fix this not exist chat
-        if not self.app_data.get("chat") and self.config.get("chat"):
-            self.app_data["chat"] = [
-                {"chat_id": i} for i in range(0, len(self.config["chat"]))
-            ]
-        idx = 0
-        # pylint: disable = R1733
-        for key, value in self.chat_download_config.items():
-            # pylint: disable = W0201
-            unfinished_ids = set(value.ids_to_retry)
+        with self._config_lock:
+            if self.chat_download_config:
+                if not isinstance(self.config.get("chat"), list):
+                    self.config["chat"] = []
+                if not isinstance(self.app_data.get("chat"), list):
+                    self.app_data["chat"] = []
 
-            for it in value.ids_to_retry:
-                if value.node.download_status.get(
-                    it, DownloadStatus.FailedDownload
-                ) in [DownloadStatus.SuccessDownload, DownloadStatus.SkipDownload]:
-                    unfinished_ids.remove(it)
+            config_chat_by_id = {}
+            for item in self.config.get("chat") or []:
+                if isinstance(item, dict) and "chat_id" in item:
+                    config_chat_by_id[item["chat_id"]] = item
 
-            for _idx, _value in value.node.download_status.items():
-                if _value not in (
-                    DownloadStatus.SuccessDownload,
-                    DownloadStatus.SkipDownload,
-                ):
-                    unfinished_ids.add(_idx)
+            app_data_chat_by_id = {}
+            for item in self.app_data.get("chat") or []:
+                if isinstance(item, dict) and "chat_id" in item:
+                    app_data_chat_by_id[item["chat_id"]] = item
 
-            self.chat_download_config[key].ids_to_retry = list(unfinished_ids)
+            # pylint: disable = R1733
+            for key, value in self.chat_download_config.items():
+                # pylint: disable = W0201
+                unfinished_ids = set(value.ids_to_retry)
 
-            if idx >= len(self.app_data["chat"]):
-                self.app_data["chat"].append({})
+                for it in value.ids_to_retry:
+                    if value.node.download_status.get(
+                        it, DownloadStatus.FailedDownload
+                    ) in [DownloadStatus.SuccessDownload, DownloadStatus.SkipDownload]:
+                        unfinished_ids.remove(it)
 
-            # 无论是否有下载完成的任务，都保存 last_read_message_id
-            # 这样即使只扫描了文本消息或被 filter 跳过的内容，进度也不会丢失
-            self.config["chat"][idx]["last_read_message_id"] = (
-                value.last_read_message_id + 1
-            )
+                for _idx, _value in value.node.download_status.items():
+                    if _value not in (
+                        DownloadStatus.SuccessDownload,
+                        DownloadStatus.SkipDownload,
+                    ):
+                        unfinished_ids.add(_idx)
 
-            self.app_data["chat"][idx]["chat_id"] = key
-            self.app_data["chat"][idx]["ids_to_retry"] = value.ids_to_retry
-            idx += 1
+                self.chat_download_config[key].ids_to_retry = list(unfinished_ids)
 
-        self.config["save_path"] = self.save_path
-        self.config["file_path_prefix"] = self.file_path_prefix
+                # M-10: Match by chat_id (not positional index) and persist
+                # last_read_message_id idempotently (without +1).
+                cfg_entry = config_chat_by_id.get(key)
+                if cfg_entry is None:
+                    cfg_entry = {"chat_id": key}
+                    self.config["chat"].append(cfg_entry)
+                    config_chat_by_id[key] = cfg_entry
+                cfg_entry["last_read_message_id"] = value.last_read_message_id
 
-        if self.config.get("ids_to_retry"):
-            self.config.pop("ids_to_retry")
+                data_entry = app_data_chat_by_id.get(key)
+                if data_entry is None:
+                    data_entry = {"chat_id": key}
+                    self.app_data["chat"].append(data_entry)
+                    app_data_chat_by_id[key] = data_entry
+                data_entry["chat_id"] = key
+                data_entry["ids_to_retry"] = value.ids_to_retry
 
-        if self.config.get("chat_id"):
-            self.config.pop("chat_id")
+            self.config["save_path"] = self.save_path
+            self.config["file_path_prefix"] = self.file_path_prefix
 
-        if self.config.get("download_filter"):
-            self.config.pop("download_filter")
+            if self.config.get("ids_to_retry"):
+                self.config.pop("ids_to_retry")
 
-        if self.config.get("last_read_message_id"):
-            self.config.pop("last_read_message_id")
+            if self.config.get("chat_id"):
+                self.config.pop("chat_id")
 
-        self.config["max_download_task"] = self.max_download_task
+            if self.config.get("download_filter"):
+                self.config.pop("download_filter")
 
-        self.config["language"] = self.language.name
-        # for it in self.downloaded_ids:
-        #    self.already_download_ids_set.add(it)
+            if self.config.get("last_read_message_id"):
+                self.config.pop("last_read_message_id")
 
-        # self.app_data["already_download_ids"] = list(self.already_download_ids_set)
-        self.config["filter_advertisement_list"] = self.filter_advertisement_list
-        self.config["replace_advertisement_list"] = self.replace_advertisement_list
-        self.config["group_add_advertisement"] = self.group_add_advertisement
+            self.config["max_download_task"] = self.max_download_task
 
-        if immediate:
-            with open(self.config_file, "w", encoding="utf-8") as yaml_file:
-                _yaml.dump(self.config, yaml_file)
-            with open(self.app_data_file, "w", encoding="utf-8") as yaml_file:
-                _yaml.dump(self.app_data, yaml_file)
+            self.config["language"] = self.language.name
+            self.config["filter_advertisement_list"] = self.filter_advertisement_list
+            self.config["replace_advertisement_list"] = self.replace_advertisement_list
+            self.config["group_add_advertisement"] = self.group_add_advertisement
+
+            if immediate:
+                self._atomic_write_yaml(self.config_file, self.config)
+                self._atomic_write_yaml(self.app_data_file, self.app_data)
 
     def set_language(self, language: Language):
         """Set Language"""

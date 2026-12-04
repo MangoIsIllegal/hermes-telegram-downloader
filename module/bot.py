@@ -3,6 +3,7 @@
 import asyncio
 import os
 import time
+from collections import OrderedDict
 from datetime import datetime
 from typing import Callable, List, Union
 
@@ -26,10 +27,17 @@ from module.app import (
 )
 from module.download_stat import (
     add_failed_download,
+    clear_cancelled_task,
+    clear_task_id_heartbeat,
     delete_task as _delete_download_progress,
+    ensure_placeholder,
+    get_task_heartbeat_age_for_task,
     set_chat_title,
+    snapshot_download_result,
+    snapshot_failed_downloads,
 )
 from module.filter import Filter
+from module.runtime import runtime
 from module.task_store import save_task, complete_task, get_running_tasks, update_task_progress, get_pending_tasks, update_download_state
 from module.get_chat_history_v2 import get_chat_history_v2
 from module.language import Language, _t
@@ -63,8 +71,7 @@ def _cleanup_stopped_task(node):
     Already-completed entries are left untouched.
     """
     try:
-        from module.download_stat import get_download_result
-        download_result = get_download_result()
+        download_result = snapshot_download_result()
         removed = 0
         recorded = 0
         task_id_display = getattr(node, "task_id_display", "") or str(node.task_id)
@@ -125,10 +132,9 @@ def _record_pending_failures(node):
     to avoid duplicates.
     """
     try:
-        from module.download_stat import get_download_result, get_failed_downloads
-        download_result = get_download_result()
+        download_result = snapshot_download_result()
         # Collect existing failed composite keys to avoid duplicates
-        existing_keys = {f"{f.get('chat_id', '')}_{f.get('msg_id', '')}" for f in get_failed_downloads()}
+        existing_keys = {f"{f.get('chat_id', '')}_{f.get('msg_id', '')}" for f in snapshot_failed_downloads()}
         recorded = 0
         task_id_display = getattr(node, "task_id_display", "") or str(node.task_id)
         for chat_id, messages in list(download_result.items()):
@@ -203,9 +209,18 @@ class DownloadBot:
         # up by a worker. Replaces the "queued" download_state — no longer written
         # to bot_tasks.json. Cleared on restart (workers re-fetch via get_messages).
         self._in_queue: set = set()
-        # Cache of message objects from direct_download so consumer can skip
-        # get_messages. {task_id: pyrogram.Message}. Cleared on restart.
-        self._cached_messages: dict = {}
+        self._consuming: set = set()
+        # Bounded LRU cache (max 500) of message objects from direct_download/retry
+        # so consumer can skip get_messages. {task_id: pyrogram.Message}. Cleared on restart.
+        self._max_cached_messages: int = 500
+        self._cached_messages: OrderedDict = OrderedDict()
+
+    def cache_message(self, task_id, message):
+        """Store message in bounded LRU cache (L-04(4), cap 500)."""
+        self._cached_messages[task_id] = message
+        self._cached_messages.move_to_end(task_id)
+        while len(self._cached_messages) > self._max_cached_messages:
+            self._cached_messages.popitem(last=False)
 
     def gen_task_id(self) -> int:
         """Gen task id"""
@@ -217,8 +232,10 @@ class DownloadBot:
         self.task_node[node.task_id] = node
 
     def remove_task_node(self, task_id: int):
-        """Remove task node"""
-        self.task_node.pop(task_id)
+        """Remove task node safely with default and clean associated memory/heartbeat."""
+        self.task_node.pop(task_id, None)
+        clear_task_id_heartbeat(task_id)
+        cleanup_pending_task_memory(task_id)
 
     def stop_task(self, task_id: str):
         """Stop task"""
@@ -235,79 +252,73 @@ class DownloadBot:
 
     async def update_reply_message(self):
         """Update reply message"""
-        _bot_reconnect_cooldown = 300  # 5 min between reconnect attempts
-        _bot_last_reconnect = 0.0
         while self.is_running:
-            for key, value in self.task_node.copy().items():
-                if value.is_running:
-                    await report_bot_status(self.bot, value)
+            try:
+                for key, value in self.task_node.copy().items():
+                    if value.is_running:
+                        await report_bot_status(self.bot, value)
 
-            # Check if bot connection has degraded — reconnect if too many
-            # consecutive errors and cooldown has passed.
-            from module.pyrogram_extension import _bot_conn_errors, _BOT_RECONNECT_THRESHOLD
-            if _bot_conn_errors["count"] >= _BOT_RECONNECT_THRESHOLD:
-                now = time.time()
-                if now - _bot_last_reconnect >= _bot_reconnect_cooldown:
-                    logger.warning(
-                        f"Bot connection errors reached {_bot_conn_errors['count']} "
-                        f"(threshold {_BOT_RECONNECT_THRESHOLD}) — triggering reconnect"
-                    )
-                    _bot_conn_errors["count"] = 0
-                    _bot_last_reconnect = now
-                    success = await self._reconnect_bot()
-                    if success:
-                        _bot_last_reconnect = now
-                    else:
-                        # Reconnect failed — set shorter cooldown to retry sooner
-                        _bot_last_reconnect = now - _bot_reconnect_cooldown + 60
+                pending_ids_cache = None
 
-            for key, value in self.task_node.copy().items():
-                if value.is_running and value.is_finish():
-                    # Send final status update before completing
-                    await report_bot_status(self.bot, value, immediate_reply=True)
-                    # If stopped by user, move download progress to failed list and clear data
-                    if value.is_stop_transmission:
-                        _cleanup_stopped_task(value)
-                    # Record any failed download_status entries that weren't caught by
-                    # download_task (e.g. messages that were queued but never processed)
-                    if not value.is_stop_transmission and value.failed_download_task > 0:
-                        _record_pending_failures(value)
-                    # Safety net: if media_downloader's immediate complete_task failed,
-                    # ensure task is marked complete before removal
-                    from module.task_store import complete_task
-                    complete_task(value.task_id)
-                    self.remove_task_node(key)
-                    from module.task_store import get_pending_tasks
-                    if get_pending_tasks():
-                        _bot.app.loop.create_task(_consume_one_pending())
-                elif value.is_running and not value.is_finish() and not value.is_stop_transmission:
-                    # 僵尸任务检测：任务运行中但 total_download_task 长时间不递增
-                    # 说明 worker 异常退出后 task_node 未被清理
-                    # 9-24 watchdog 降级配套：S1 静默限速挂起时任务合法无进展
-                    # （watchdog 不再 cancel），1h sweep 需豁免"最近有下载进度
-                    # 心跳"的任务——心跳新于 idle 窗口 = 任务活着，跳过。
-                    try:
-                        from module.download_stat import get_task_heartbeat_age
-                        _hb_age = get_task_heartbeat_age(
-                            f"{value.chat_id}_{value.task_id}"
-                        )
-                    except Exception:
-                        _hb_age = -1
-                    # 心跳存在且新于 1h → 有进度回调，任务活跃，豁免
-                    if 0 <= _hb_age < 3600:
-                        continue
-                    idle_time = time.time() - value.last_reply_time
-                    if idle_time > 3600:  # 1小时无进展
-                        logger.warning(
-                            f"Zombie task detected: {value.task_id_display} "
-                            f"idle {int(idle_time)}s, total_task={value.total_task}, "
-                            f"total_download_task={value.total_download_task}, force completing"
-                        )
+                for key, value in self.task_node.copy().items():
+                    if value.is_running and value.is_finish():
+                        # Send final status update before completing
+                        await report_bot_status(self.bot, value, immediate_reply=True)
+                        # If stopped by user, move download progress to failed list and clear data
+                        if value.is_stop_transmission:
+                            _cleanup_stopped_task(value)
+                        # Record any failed download_status entries that weren't caught by
+                        # download_task (e.g. messages that were queued but never processed)
+                        if not value.is_stop_transmission and value.failed_download_task > 0:
+                            _record_pending_failures(value)
+                        # Safety net: if media_downloader's immediate complete_task failed,
+                        # ensure task is marked complete before removal
+                        from module.task_store import complete_task
                         complete_task(value.task_id)
                         self.remove_task_node(key)
-                        from module.task_store import get_pending_tasks
                         if get_pending_tasks():
                             _bot.app.loop.create_task(_consume_one_pending())
+                    elif value.is_running and not value.is_finish() and not value.is_stop_transmission:
+                        # S-11: Exempt queued/pending tasks (total_task == 0 and still waiting
+                        # in pending / _in_queue / _consuming) from 1h zombie sweep.
+                        if value.total_task == 0:
+                            if value.task_id in self._in_queue or value.task_id in self._consuming:
+                                continue
+                            if pending_ids_cache is None:
+                                pending_ids_cache = {
+                                    t.get("task_id") for t in get_pending_tasks()
+                                }
+                            if value.task_id in pending_ids_cache or str(value.task_id) in pending_ids_cache:
+                                continue
+
+                        # S-11: Query heartbeat aggregated by task_id (covering both single
+                        # and multi-message batch tasks).
+                        try:
+                            _hb_age = get_task_heartbeat_age_for_task(
+                                value.task_id,
+                                chat_id=value.chat_id,
+                                message_ids=value.download_status.keys(),
+                            )
+                        except Exception:
+                            _hb_age = -1.0
+                        # 心跳存在且新于 1h → 有进度回调，任务活跃，豁免
+                        if 0 <= _hb_age < 3600:
+                            continue
+                        idle_time = time.time() - value.last_reply_time
+                        if idle_time > 3600:  # 1小时无进展
+                            logger.warning(
+                                f"Zombie task detected: {value.task_id_display} "
+                                f"idle {int(idle_time)}s, total_task={value.total_task}, "
+                                f"total_download_task={value.total_download_task}, force completing"
+                            )
+                            complete_task(value.task_id)
+                            self.remove_task_node(key)
+                            if get_pending_tasks():
+                                _bot.app.loop.create_task(_consume_one_pending())
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:
+                logger.exception(f"update_reply_message loop error: {e}")
             await asyncio.sleep(3)
 
     async def recover_tasks(self):
@@ -449,15 +460,14 @@ class DownloadBot:
 
                 # 创建临时 TaskNode 下载这条消息
                 try:
-                    from module.app import TaskNode
                     node = TaskNode(
                         chat_id=chat_id,
                         from_user_id=0,
                         limit=1,
                         bot=self.bot,
                         download_filter=chat_config.download_filter,
+                        task_id_display=f"config-{chat_id}-{message.id}",
                     )
-                    node.task_id_display = f"config-{chat_id}-{message.id}"
 
                     # 不更新 last_read_message_id — 实时监控只负责下载，
                     # 扫描位置由 download_chat_task 管理。这样下载失败时
@@ -533,6 +543,7 @@ class DownloadBot:
         self.client = client
         self.add_download_task = add_download_task
         self.download_chat_task = download_chat_task
+        runtime.bot = self
 
         # load config
         if os.path.exists(self.config_path):
@@ -570,25 +581,13 @@ class DownloadBot:
         # Recover incomplete tasks from previous run
         _bot.app.loop.create_task(_bot.recover_tasks())
 
-        self.bot.add_handler(
-            MessageHandler(
-                forward_to_comments,
-                filters=pyrogram.filters.command(["forward_to_comments"])
-                & pyrogram.filters.user(self.allowed_user_ids),
-            )
-        )
-
         # 自动注册频道监听 handler（支持 config.yaml 中的 chat）
         if self.app.chat_download_config:
             self._register_listen_handler()
             logger.info("Auto-registered listen handler for config chats")
 
     def _register_bot_handlers(self):
-        """Register all bot MessageHandlers and CallbackQueryHandler.
-
-        Called from start() and _reconnect_bot() — stop() clears handlers,
-        so they must be re-registered after every reconnect.
-        """
+        """Register all bot MessageHandlers and CallbackQueryHandler."""
         self.bot.add_handler(
             MessageHandler(
                 download_from_bot,
@@ -703,7 +702,7 @@ class DownloadBot:
             )
         )
 
-        # forward_to_comments handler (registered after reply_task in original start)
+        # forward_to_comments handler
         self.bot.add_handler(
             MessageHandler(
                 forward_to_comments,
@@ -712,52 +711,27 @@ class DownloadBot:
             )
         )
 
-    async def _reconnect_bot(self):
-        """Stop and restart the bot client to recover from persistent connection loss.
-
-        Uses the existing session file — no re-authentication needed.
-        Returns True if reconnect succeeded, False otherwise.
-
-        所有操作加 asyncio.wait_for 超时，防止 stop()/start() 在半死 TCP 上 hang
-        导致 update_reply_message 循环永久阻塞、所有进度报告停止。
-        """
-        try:
-            logger.warning("Attempting bot reconnect: stop()...")
-            try:
-                await asyncio.wait_for(self.bot.stop(), timeout=30)
-            except asyncio.TimeoutError:
-                logger.error("bot.stop() timed out after 30s, force disconnect")
-                try:
-                    await self.bot.disconnect()
-                except Exception:
-                    pass
-                self.bot.is_connected = False
-            except Exception as e:
-                logger.warning(f"bot.stop() during reconnect failed (continuing): {e}")
-                self.bot.is_connected = False
-        except Exception as e:
-            logger.warning(f"bot.stop() outer error (continuing): {e}")
-            self.bot.is_connected = False
-
-        try:
-            logger.warning("Attempting bot reconnect: start()...")
-            try:
-                await asyncio.wait_for(self.bot.start(), timeout=30)
-            except asyncio.TimeoutError:
-                logger.error("bot.start() timed out after 30s, reconnect failed")
-                return False
-            self._register_bot_handlers()
-            logger.success("Bot reconnected successfully — handlers re-registered")
-            return True
-        except Exception as e:
-            logger.error(f"bot.start() during reconnect failed: {e}")
-            return False
-
 
 # pending consumer 连续超时计数 — 超过3次标失败，避免无限循环
 _pending_timeout_counts: dict = {}
 
 _bot = DownloadBot()
+
+
+def cleanup_pending_task_memory(task_id):
+    """Clean up in-memory pending tracking structures for a task (L-04(4))."""
+    if task_id is None or task_id == "":
+        return
+    candidates = [task_id, str(task_id)]
+    try:
+        candidates.append(int(task_id))
+    except (ValueError, TypeError):
+        pass
+    for key in candidates:
+        _pending_timeout_counts.pop(key, None)
+        _bot._cached_messages.pop(key, None)
+        _bot._in_queue.discard(key)
+        _bot._consuming.discard(key)
 
 
 async def start_download_bot(
@@ -1292,9 +1266,12 @@ async def direct_download(
         extra_data=extra_data,
     )
 
-    # Cache the message so consumer can skip get_messages.
+    # Clear any stale cancelled flag before enqueuing (L-04(3))
+    clear_cancelled_task(f"{chat_id}_{download_message.id}", str(node.task_id))
+
+    # Cache the message in bounded LRU so consumer can skip get_messages (L-04(4)).
     # Do NOT queue directly — consumer controls when to feed workers.
-    _bot._cached_messages[node.task_id] = download_message
+    _bot.cache_message(node.task_id, download_message)
     node.is_running = True
 
     # Do NOT trigger _consume_one_pending directly — let the periodic
@@ -1851,16 +1828,11 @@ async def _consume_one_pending():
         pending = get_pending_tasks()
         if not pending:
             return
-        # 并发守卫：用内存计数器替代 JSON 文件读写，消除 TOCTOU 竞态
-        # _active_downloads 在 __main__ 模块（python media_downloader.py 启动时）
-        # worker 的 global _active_downloads 改的是 __main__ 的全局变量，
-        # 而不是 import media_downloader 的。必须用 sys.modules['__main__']
-        import sys
-        _main = sys.modules.get('__main__')
+        # 并发守卫：通过共享 runtime 读取内存计数器，彻底消除 __main__ 双模块陷阱 (M1)
         in_queue_count = len(getattr(_bot, '_in_queue', set()))
         consuming_count = len(getattr(_bot, '_consuming', set()))
         max_tasks = getattr(_bot.app, 'max_download_task', 5)
-        _active = getattr(_main, '_active_downloads', 0) if _main else 0
+        _active = runtime.active_downloads
         _total_active = _active + in_queue_count + consuming_count
         if _total_active >= max_tasks:
             logger.debug(f"Pending consumer: concurrency guard blocked (active={_active} in_queue={in_queue_count} consuming={consuming_count} max={max_tasks})")
@@ -1887,6 +1859,7 @@ async def _consume_one_pending():
         # Config tasks are handled by download_all_chat, skip them
         if task_type == "config":
             remove_task(task_id)
+            cleanup_pending_task_memory(task_id)
             logger.info(f"Skipped config task {task_id} (handled by download_all_chat)")
             return
         
@@ -2028,6 +2001,7 @@ async def _consume_one_pending():
                     except Exception:
                         pass
                     remove_task(task_id)
+                    cleanup_pending_task_memory(task_id)
                     return
             if not msg or msg.empty:
                 logger.warning(f"Pending consumer: msg {msg_id} not found in chat {cid}, moving to failed")
@@ -2052,6 +2026,7 @@ async def _consume_one_pending():
                 except Exception:
                     pass
                 remove_task(task_id)
+                cleanup_pending_task_memory(task_id)
                 return
             # get_messages 成功 — 清除连续超时计数
             _pending_timeout_counts.pop(task_id, None)
@@ -2076,34 +2051,24 @@ async def _consume_one_pending():
             node.source_message_id = extra.get("source_message_id", 0)
             node.source_chat_title = extra.get("source_chat_title", "")
             _bot.add_task_node(node)
+        # Clear any stale cancelled flag before starting download (L-04(3))
+        clear_cancelled_task(f"{cid}_{msg_id}", str(task_id))
+
         # Mark as in-queue (in-memory, not persisted). Worker will remove on pickup.
         _bot._in_queue.add(task_id)
         node.is_running = True
 
-        # Create placeholder in _download_result so WebUI shows the task immediately.
-        # Pyrogram's update_download_status will overwrite total_size/file_name/down_byte
-        # when the actual download starts.
-        # Set total_size=1 (not 0) so web.py doesn't filter it out as a "placeholder"
-        # entry. WebUI will show "获取文件信息中..." until real size arrives.
-        from module.download_stat import _download_result
-        if cid not in _download_result:
-            _download_result[cid] = {}
-        if int(msg_id) not in _download_result[cid]:
-            _download_result[cid][int(msg_id)] = {
-                "down_byte": 0,
-                "total_size": 1,  # Non-zero so web.py doesn't hide this entry
-                "progress": 0,
-                "file_name": "获取文件信息中...",
-                "start_time": time.time(),
-                "end_time": 0,
-                "download_speed": 0,
-                "each_second_total_download": 0,
-                "task_id": task_id,
-                "task_id_display": getattr(node, "task_id_display", str(task_id)),
-                "source_chat_title": getattr(msg.chat, "title", "") or extra.get("source_chat_title", ""),
-                "source_chat_id": cid,
-                "source_message_id": int(msg_id),
-            }
+        # Create placeholder in _download_result via locked API (S-10) so WebUI shows
+        # the task immediately without unsynchronized direct dict mutation.
+        if ensure_placeholder(
+            chat_id=cid,
+            msg_id=int(msg_id),
+            task_id=task_id,
+            task_id_display=getattr(node, "task_id_display", str(task_id)),
+            source_chat_title=getattr(msg.chat, "title", "") or extra.get("source_chat_title", ""),
+            source_chat_id=cid,
+            source_message_id=int(msg_id),
+        ):
             logger.info(f"Placeholder created in _download_result for task {task_id} (chat {cid} msg {msg_id})")
 
         # Send notification BEFORE add_download_task to avoid race condition:

@@ -1,3 +1,5 @@
+# 模板文件：请按本机修改下载路径、代理（http_proxy/https_proxy）与时区等配置
+# 代码已通过 Dockerfile COPY 打包进镜像，不再逐文件挂载 module/*.py / templates / static / media_downloader.py
 services:
   hermes-telegram-downloader:
     build: .
@@ -12,7 +14,7 @@ services:
       - http_proxy=socks5://172.17.0.1:1080
       - https_proxy=socks5://172.17.0.1:1080
     volumes:
-      # 下载目录 (修改为你的实际路径)
+      # 下载目录 (按本机修改为实际路径)
       - "./downloads:/app/downloads/"
       # 配置文件
       - "./config.yaml:/app/config.yaml"
@@ -23,14 +25,4 @@ services:
       - "./sessions:/app/sessions"
       # 临时文件
       - "./temp:/app/temp"
-      # 模块文件覆盖
-      - "./module/download_stat.py:/app/module/download_stat.py"
-      - "./module/web.py:/app/module/web.py"
-      - "./module/templates/index.html:/app/module/templates/index.html"
-      - "./module/static:/app/module/static"
-      - "./module/bot.py:/app/module/bot.py"
-      - "./module/pyrogram_extension.py:/app/module/pyrogram_extension.py"
-      - "./module/task_store.py:/app/module/task_store.py"
-      - "./module/app.py:/app/module/app.py"
-      - "./media_downloader.py:/app/media_downloader.py"
     restart: unless-stopped

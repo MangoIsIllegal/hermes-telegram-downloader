@@ -15,18 +15,24 @@ from module.download_stat import (
     DownloadState,
     batch_delete_failed,
     batch_delete_tasks,
+    clear_cancelled_task,
+    clear_completed_downloads,
     delete_task,
     get_chat_title,
-    get_download_result,
+    get_completed_count as _get_completed_count,
     get_download_state,
     get_failed_downloads,
+    get_throttle_snapshot,
     get_total_download_speed,
+    has_active_download,
     is_task_paused,
     pause_task,
     remove_failed_download,
     resume_task,
     set_download_state,
+    snapshot_download_result,
 )
+from module.runtime import runtime
 from utils.format import format_byte
 import asyncio
 
@@ -94,12 +100,7 @@ def index():
 def get_completed_count():
     """Lightweight endpoint: return only the total count of completed downloads.
     Used for polling to detect new completions without fetching full data."""
-    count = 0
-    for messages in get_download_result().values():
-        for value in messages.values():
-            if value["down_byte"] == value["total_size"] and value["total_size"] > 0:
-                count += 1
-    return jsonify(total=count)
+    return jsonify(total=_get_completed_count())
 
 
 @_flask_app.route("/get_download_status")
@@ -115,14 +116,12 @@ def get_download_speed():
 def get_flood_wait():
     """Get unified FloodWait cooldown status for WebUI display."""
     from module.pyrogram_extension import is_flood_wait_active, get_flood_wait_remaining, _unified_flood_wait
-    from module.download_stat import _throttle_state, has_active_download
     import time as _now
     now = _now.time()
-    # throttle active = notified 且当前确有任务在真实下载（10-25）：
-    # 暂停全部/全部完成时进度回调停发，解除路径不会跑，单看 notified
-    # 会无限滞留（横幅挂 3h+ 而实际什么都没下载）
-    throttle_active = _throttle_state["notified"] and has_active_download()
-    throttle_elapsed = int(now - _throttle_state["since"]) if _throttle_state["since"] > 0 else 0
+    throttle_snap = get_throttle_snapshot()
+    # throttle active = notified 且当前确有任务在真实下载（10-25）
+    throttle_active = throttle_snap["notified"] and has_active_download()
+    throttle_elapsed = int(now - throttle_snap["since"]) if throttle_snap["since"] > 0 else 0
     return jsonify(
         active=is_flood_wait_active(),
         remaining=int(get_flood_wait_remaining()),
@@ -179,26 +178,21 @@ def set_max_workers():
     _app.max_download_task = n
     # max_concurrent_transmissions follows max_download_task * 5
     _app.max_concurrent_transmissions = n * 5
-    # Apply to pyrogram client if available
+    # Apply to pyrogram client on the main event loop thread (M1 + S-10 + M-05(2))
     from module.pyrogram_extension import set_max_concurrent_transmissions
     try:
-        from module.bot import _bot
-        if _bot and _bot.client:
-            set_max_concurrent_transmissions(_bot.client, n * 5)
-    except Exception:
-        pass
-    # 热生效：动态伸缩 worker 池（9-21）
-    # 注意：media_downloader 以 __main__ 身份运行，直接 import 会拿到独立
-    # 模块副本（双模块实例陷阱），_main_client_ref 是空的。必须取
-    # sys.modules['__main__'] 那份——与 bot.py consumer 的 _active_downloads
-    # 同款处理。
+        client = runtime.main_client
+        if client is None:
+            from module.bot import _bot
+            client = _bot.client if _bot else None
+        if client is not None:
+            if not runtime.call_soon_threadsafe(set_max_concurrent_transmissions, client, n * 5):
+                logger.warning("set_max_workers: runtime loop not running, skipped semaphore resize")
+    except Exception as e:
+        logger.warning(f"set_max_workers: failed to schedule semaphore resize: {e}")
+    # 热生效：通过共享 runtime 回调动态伸缩 worker 池 (M1)
     try:
-        import sys as _sys
-        _md = _sys.modules.get("__main__")
-        if _md is not None and hasattr(_md, "_worker_pool_set_target"):
-            _md._worker_pool_set_target(n)
-        else:
-            logger.warning("set_max_workers: __main__ has no _worker_pool_set_target")
+        runtime.set_worker_target(n)
     except Exception as e:
         logger.warning(f"set_max_workers: worker pool adjust failed: {e}")
     # Persist to config file
@@ -209,10 +203,6 @@ def set_max_workers():
 @_flask_app.route("/get_download_list")
 def get_download_list():
     """Get download list with task_id and status"""
-    from module.download_stat import get_download_result
-    # Removed: load_downloads() on empty result — it overwrites runtime data
-    # with stale disk data when all downloads happen to be between states.
-    # load_downloads() is already called at startup; trust the in-memory state.
     if request.args.get("already_down") is None:
         return "[]"
 
@@ -224,7 +214,7 @@ def get_download_list():
     # Server-side search for completed downloads
     search = request.args.get("search", "").strip().lower()
 
-    download_result = get_download_result()
+    download_result = snapshot_download_result()
     result = []
     for chat_id, messages in download_result.items():
         for idx, value in messages.items():
@@ -419,7 +409,7 @@ def web_check_file_exists():
         return jsonify({"code": "0", "message": "task_id required"})
 
     file_path = None
-    download_result = get_download_result()
+    download_result = snapshot_download_result()
     for chat_id, messages in download_result.items():
         for msg_id, value in messages.items():
             composite_key = f"{chat_id}_{msg_id}"
@@ -452,7 +442,7 @@ def web_delete_task():
 
     # Find file path before deleting (needed if delete_file=true)
     file_path = None
-    download_result = get_download_result()
+    download_result = snapshot_download_result()
     for chat_id, messages in download_result.items():
         for msg_id, value in messages.items():
             composite_key = f"{chat_id}_{msg_id}"
@@ -504,7 +494,7 @@ def web_batch_delete():
     files_deleted = 0
     files_not_found = 0
     if delete_file:
-        download_result = get_download_result()
+        download_result = snapshot_download_result()
         for tid in task_ids:
             file_path = None
             for chat_id, messages in download_result.items():
@@ -542,21 +532,7 @@ def web_batch_delete():
 def clear_completed():
     """Clear all completed download records from memory and persist, without touching disk files."""
     try:
-        from module.download_stat import _sync_lock, save_downloads
-
-        download_result = get_download_result()
-        cleared = 0
-        with _sync_lock:
-            for chat_id, messages in list(download_result.items()):
-                for msg_id, value in list(messages.items()):
-                    total_size = value.get("total_size", 0)
-                    down_byte = value.get("down_byte", 0)
-                    if down_byte == total_size and total_size > 0:
-                        del download_result[chat_id][msg_id]
-                        cleared += 1
-                if chat_id in download_result and not download_result[chat_id]:
-                    del download_result[chat_id]
-            save_downloads()
+        cleared = clear_completed_downloads()
         return jsonify({"code": "1", "cleared": cleared})
     except Exception as e:
         return jsonify({"code": "0", "message": str(e)})
@@ -683,8 +659,7 @@ def web_get_pending_list():
     pending = get_pending_tasks()
     # Filter out tasks already in _download_result (consumer created placeholder).
     # These will show up in the active download list — no need to duplicate in pending.
-    from module.download_stat import get_download_result as _get_dr
-    _dr = _get_dr()
+    _dr = snapshot_download_result()
 
     result = []
     for task in pending:
@@ -781,6 +756,11 @@ def web_remove_pending():
     except (ValueError, TypeError):
         task_id_int = task_id
     remove_task(task_id_int)
+    try:
+        from module.bot import cleanup_pending_task_memory
+        cleanup_pending_task_memory(task_id_int)
+    except Exception:
+        pass
     return jsonify({"code": "1", "message": "removed"})
 
 
@@ -911,8 +891,11 @@ async def _async_retry_download(chat_id, msg_id, from_user_id="", placeholder_ta
             except Exception:
                 pass
 
-        # Cache message and trigger consumer — same flow as direct_download
-        _bot._cached_messages[node.task_id] = msg
+        # Clear any stale cancelled flag before re-queuing (L-04(3))
+        clear_cancelled_task(f"{cid}_{msg_id}", str(original_task_id), str(node.task_id))
+
+        # Cache message in bounded LRU and trigger consumer — same flow as direct_download (L-04(4))
+        _bot.cache_message(node.task_id, msg)
         node.is_running = True
 
         # Send retry notification to user via bot and record message ID for later editing

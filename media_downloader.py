@@ -1,5 +1,6 @@
 """Downloads media from telegram."""
 import asyncio
+from enum import Enum
 import logging
 import os
 import shutil
@@ -13,14 +14,23 @@ from rich.logging import RichHandler
 
 from module.app import Application, ChatDownloadConfig, DownloadStatus, TaskNode
 from module.bot import start_download_bot, stop_download_bot
-from module.download_stat import load_downloads, save_downloads, set_chat_title, update_download_status
-from module.download_stat import add_failed_download as _add_failed_download
-from module.download_stat import touch_task_heartbeat
+from module.download_stat import (
+    add_failed_download as _add_failed_download,
+    clear_cancelled_task,
+    has_active_download,
+    is_task_cancelled,
+    load_downloads,
+    save_downloads,
+    set_chat_title,
+    snapshot_download_result,
+    touch_task_heartbeat,
+    update_download_status,
+)
 from module.task_store import update_task_progress, update_download_state
 from module.get_chat_history_v2 import get_chat_history_v2
 from module.language import _t
+from module.patches.pyrogram_patches import HookClient, apply_pyrogram_patches
 from module.pyrogram_extension import (
-    HookClient,
     _unified_flood_wait,
     fetch_message,
     get_extension,
@@ -31,6 +41,7 @@ from module.pyrogram_extension import (
     update_cloud_upload_stat,
     upload_telegram_chat,
 )
+from module.runtime import runtime
 from module.web import init_web
 from utils.format import truncate_filename, validate_title
 from utils.log import LogFilter
@@ -53,34 +64,21 @@ queue: asyncio.Queue = None  # Created in main() after event loop starts
 RETRY_TIME_OUT = 3
 
 # ── Client connection error tracking & auto-reconnect ──
-# When download_media hits connection-level errors (TimeoutError, OSError,
-# FILE_REFERENCE_EXPIRED) consecutively, the Pyrogram session's underlying
-# TCP connection is likely in a "half-dead" state — socket is alive but
-# no data flows. Pyrogram's internal retry (3x) uses the same dead socket,
-# so all retries fail. Auto-reconnect forces client.stop()+start() to build
-# a fresh TCP connection + MTProto session, mirroring the manual fix of
-# toggling the v2rayA node.
-_client_conn_errors = {"count": 0}
+# Shared counters (_client_conn_errors, throttle_state, active_downloads, main_client)
+# live in module.runtime.runtime (M1) to prevent __main__ dual-module divergence.
 _CLIENT_RECONNECT_THRESHOLD = 10
-_client_reconnecting = {"active": False}
 _client_last_reconnect = {"time": 0.0}
 _CLIENT_RECONNECT_COOLDOWN = 300  # 5 min between reconnect attempts
 _MAX_WATCHDOG_RETRIES = 2  # watchdog cancel 后最多重试次数
 _watchdog_retry_count = {}  # task_id → 已重试次数
-_main_client_ref = {"client": None}  # set in start_server()
-_active_downloads = 0  # 内存计数器：当前正在下载的任务数（worker pick up +1, 完成/失败/cancel -1）
-                       # 替代 get_downloading_tasks() JSON 读写做并发守卫，消除 TOCTOU 竞态
+
+# Single-Flight reconnect task & pending stop task guard (M-07)
+_reconnect_inflight_task: Optional[asyncio.Task] = None
+_pending_stop_task: Optional[asyncio.Task] = None
 
 # --- 9-24 S1+ 静默限速超时重启器（用户方案）---
-# 静默限速持续超过阈值时，断开节点重连一次（等效手动重启节点/v2rayA
-# 切换），有时能重置 TG 侧限速状态。全局一个计时器：限速是账号/节点级
-# 的，避免多任务各自触发重连打架。
 _THROTTLE_RESTART_AFTER = 24 * 3600  # 24h 无任何下载进度
 _THROTTLE_RESTART_MAX = 3            # 连续 N 次重连无效后只告警不再自动重连
-_throttle_state = {
-    "last_progress": 0.0,   # 最近一次任何任务的进度心跳时间（0=未初始化）
-    "restarts": 0,          # 本轮连续重启次数（有进度即清零）
-}
 
 # --- 动态 worker 池（9-21）：WebUI 改 max_download_task 不重启即时生效 ---
 import threading as _threading
@@ -90,9 +88,8 @@ _worker_exit_signal = False  # 缩容信号：多余 worker 在取到任务前�
 
 
 async def _spawn_one_worker(client):
-    """在主 event loop 内创建一个 worker task（供 run_coroutine_threadsafe 调度）。"""
-    import asyncio as _aio
-    _aio.get_running_loop().create_task(worker(client))
+    """在主 event loop 内创建一个 worker task（供 run_coro_threadsafe 调度）。"""
+    asyncio.get_running_loop().create_task(worker(client))
 
 
 def _worker_pool_set_target(n: int):
@@ -101,22 +98,18 @@ def _worker_pool_set_target(n: int):
     with _worker_pool_lock:
         cur = _live_workers
     if n > cur:
-        # 扩容：补足差额。注意：本函数可能从 Flask 线程调用（无 running loop），
-        # 必须把 create_task 调度到 pyrogram 主 event loop 上执行
-        # 11-10：重置缩容信号，避免历史哨兵误杀；计数只由 worker() 入口/退出维护
+        # 扩容：补足差额。可能从 Flask 线程调用，经 runtime.run_coro_threadsafe 调度到主 loop
         _worker_exit_signal = False
-        import asyncio as _aio
         added = 0
-        client = _main_client_ref.get("client")
-        loop = client.loop if client and getattr(client, "loop", None) else None
+        client = runtime.main_client
+        loop = runtime.loop or (client.loop if client and getattr(client, "loop", None) else None)
         for _ in range(n - cur):
             try:
                 if loop and loop.is_running():
-                    # 线程安全提交：run_coroutine_threadsafe 包一层
-                    fut = _aio.run_coroutine_threadsafe(_spawn_one_worker(client), loop)
+                    fut = asyncio.run_coroutine_threadsafe(_spawn_one_worker(client), loop)
                     fut.result(timeout=10)
                 else:
-                    _aio.get_running_loop().create_task(worker(client))
+                    asyncio.get_running_loop().create_task(worker(client))
                 added += 1
             except Exception as e:
                 logger.error(
@@ -127,16 +120,20 @@ def _worker_pool_set_target(n: int):
                 break
         logger.info(f"Worker pool: scaled up {cur} -> {cur + added} workers")
     elif n < cur:
-        # 缩容：置退出信号，用哨兵唤醒所有卡在 queue.get() 的 worker，
-        # 多余的 worker 醒来后自检退出；多放的哨兵会被正常 worker 忽略
-        global queue
+        # 缩容：置退出信号，通过 runtime.loop.call_soon_threadsafe 线程安全地投递哨兵 None (M1 + S-10)
         _worker_exit_signal = True
         excess = cur - n
-        for _ in range(cur):  # 唤醒所有等待中的 worker
-            try:
-                queue.put_nowait(None)
-            except Exception:
-                pass
+        q = runtime.queue or queue
+        loop = runtime.loop
+        if q is not None:
+            for _ in range(cur):  # 唤醒所有等待中的 worker
+                try:
+                    if loop and loop.is_running():
+                        loop.call_soon_threadsafe(q.put_nowait, None)
+                    else:
+                        q.put_nowait(None)
+                except Exception:
+                    pass
         logger.info(f"Worker pool: scaling down {cur} -> {n} workers ({excess} excess)")
     return cur
 
@@ -177,7 +174,9 @@ def _check_download_finish(media_size: int, download_path: str, ui_file_name: st
                 os.remove(download_path)
             except OSError:
                 pass
-        raise pyrogram.errors.exceptions.bad_request_400.BadRequest()
+        err = pyrogram.errors.exceptions.bad_request_400.BadRequest()
+        err._is_size_mismatch = True  # type: ignore[attr-defined]
+        raise err
 
 
 def _move_to_download_path(temp_download_path: str, download_path: str):
@@ -185,6 +184,40 @@ def _move_to_download_path(temp_download_path: str, download_path: str):
     directory, _ = os.path.split(download_path)
     os.makedirs(directory, exist_ok=True)
     shutil.move(temp_download_path, download_path)
+
+
+def _finalize_downloaded_file(src_path: str, dest_path: str):
+    """Move completed file to destination, clean up .bak backup, and reset conn errors (M-03)."""
+    _move_to_download_path(src_path, dest_path)
+    bak_path = dest_path + ".bak"
+    if os.path.exists(bak_path):
+        try:
+            os.remove(bak_path)
+        except OSError:
+            pass
+    runtime.reset_conn_errors()
+
+
+def _is_recoverable_bad_request(err: Exception) -> bool:
+    """Distinguish FILE_REFERENCE_EXPIRED / size-mismatch from permanent BadRequest errors (S-05)."""
+    if getattr(err, "_is_size_mismatch", False):
+        return True
+    br_mod = pyrogram.errors.exceptions.bad_request_400
+    ref_classes = tuple(
+        cls
+        for cls in (
+            getattr(br_mod, "FileReferenceExpired", None),
+            getattr(br_mod, "FileReferenceInvalid", None),
+            getattr(br_mod, "FileReferenceEmpty", None),
+        )
+        if cls is not None
+    )
+    if ref_classes and isinstance(err, ref_classes):
+        return True
+    err_upper = str(err).upper()
+    if "FILE_REFERENCE" in err_upper or err_upper.strip() == "":
+        return True
+    return False
 
 
 def _check_timeout(retry: int, _: int):
@@ -229,6 +262,14 @@ def _cleanup_temp_file(temp_file_name: str):
 _MB = 1024 * 1024
 
 
+class _ResumeResult(Enum):
+    """Explicit outcome of _resume_download_from_temp (M-03)."""
+
+    RESUMED = "resumed"
+    NO_MEDIA = "no_media"
+    FALLBACK_FULL = "fallback_full"
+
+
 async def _resume_download_from_temp(
     client: pyrogram.client.Client,
     message: pyrogram.types.Message,
@@ -237,35 +278,29 @@ async def _resume_download_from_temp(
     node,
     ui_file_name: str,
     task_start_time: float,
-) -> bool:
-    """断点续传：若 .temp 已有部分数据，从 1MB 对齐的边界继续下载并追加。
+) -> _ResumeResult:
+    """断点续传：若 .temp 已有 >= 1MB 部分数据，从 1MB 对齐边界继续下载并追加。
 
-    pyrogram 的 handle_download 用 open(path, "wb") 打开 temp 且 offset 固定 0，
-    每次调用都会从头下载。此函数绕过它：
-      1. 读取现有 .temp 大小，截断到 1MB 对齐边界（MTProto offset 要求）
-      2. 从 fresh message 提取 FileId（文件引用已刷新）
-      3. client.get_file(file_id, size, 0, offset_mb) 生成器逐块追加
-    返回 True 表示续传完成（调用方继续走 _check_download_finish）。
-    抛出异常表示续传失败（调用方按原有重试逻辑处理）。
+    返回 _ResumeResult 枚举：
+      - RESUMED: 续传完成并归位到 temp_file_name
+      - NO_MEDIA: 刷新后的消息中无媒体对象
+      - FALLBACK_FULL: .temp 不存在 / <1MB / truncate 失败，可安全回落全量下载
     """
     from pyrogram.file_id import FileId
-    from pyrogram import utils as pyrogram_utils
-    import functools
 
     if not temp_file_name:
-        return False
-    # pyrogram 实际写盘路径是 <temp_file_name>.temp（handle_download 内部拼接），
-    # temp_file_name 本身不带 .temp 后缀 —— 断点文件必须查 .temp 路径
+        return _ResumeResult.FALLBACK_FULL
+    # pyrogram 实际写盘路径是 <temp_file_name>.temp（handle_download 内部拼接）
     real_temp = temp_file_name if temp_file_name.endswith(".temp") else temp_file_name + ".temp"
     if not os.path.exists(real_temp):
-        return False
+        return _ResumeResult.FALLBACK_FULL
 
     existing = os.path.getsize(real_temp)
-    if existing <= 0:
-        return False
+    if existing < _MB:
+        return _ResumeResult.FALLBACK_FULL
     if media_size > 0 and existing >= media_size:
-        # temp 已是完整大小，交回调用方校验
-        return False
+        # 交回调用方按 == / > 分支处理
+        return _ResumeResult.FALLBACK_FULL
 
     aligned = (existing // _MB) * _MB
     offset_mb = aligned // _MB
@@ -275,10 +310,10 @@ async def _resume_download_from_temp(
             os.truncate(real_temp, aligned)
         except OSError as e:
             logger.warning(f"Resume: truncate failed: {e}, fallback to full re-download")
-            return False
+            return _ResumeResult.FALLBACK_FULL
 
     if aligned <= 0:
-        return False
+        return _ResumeResult.FALLBACK_FULL
 
     logger.info(
         f"Resume download: {ui_file_name} from {aligned/1024/1024:.0f}MB "
@@ -292,12 +327,10 @@ async def _resume_download_from_temp(
         or getattr(message, "animation", None)
     if media is None:
         logger.warning("Resume: no downloadable media in refreshed message")
-        return False
+        return _ResumeResult.NO_MEDIA
     file_id_str = media if isinstance(media, str) else media.file_id
     file_id_obj = FileId.decode(file_id_str)
     real_size = getattr(media, "file_size", 0) or media_size
-
-    from module.download_stat import update_download_status
 
     with open(real_temp, "r+b") as f:
         f.seek(aligned)
@@ -309,10 +342,6 @@ async def _resume_download_from_temp(
             f.write(chunk)
 
     final_size = os.path.getsize(real_temp)
-    # 9-22 修复（0913-183 进度归零）：get_file 提前断流时 async for
-    # 会"正常"结束而不抛异常，若把断流当成功就会归位 rename 并让外层
-    # 误判完成 → 后续 client.download_media open("wb") 截断断点。
-    # 断流必须显式抛错，保留 .temp 等下一轮续传。
     if media_size > 0 and final_size < media_size:
         raise ConnectionError(
             f"resume stream ended early: {final_size}/{media_size} bytes"
@@ -321,25 +350,66 @@ async def _resume_download_from_temp(
         f"Resume download finished: {ui_file_name} now {final_size} bytes "
         f"(expected {media_size})"
     )
-    # 续传完成后把 <name>.temp 归位为 temp_file_name（模拟 pyrogram 成功路径），
-    # 调用方的 _check_download_finish/_move_to_download_path 依赖该路径
     if real_temp != temp_file_name and os.path.exists(temp_file_name):
         os.remove(temp_file_name)
     os.rename(real_temp, temp_file_name)
-    return True
+    return _ResumeResult.RESUMED
 
 
 def _cleanup_stale_temp_files():
-    """Remove stale temp files on startup.
+    """Remove stale temp files on startup safely (L-03).
 
     Rules:
     - 0-byte .temp files: always delete (empty shells from failed downloads)
-    - Non-zero .temp files: delete if corresponding target file exists in downloads/
+    - Non-zero .temp files: ONLY delete when a same-basename completed file
+      physically exists under app.save_path with target_size >= temp_size
+      (indexed from startup-loaded download_history + app.save_path scan).
+      All other non-zero .temp files are preserved for resume/paused tasks.
     - Empty directories in temp/: delete
     """
     temp_dir = app.temp_save_path
     if not os.path.isdir(temp_dir):
         return
+
+    save_root = os.path.realpath(app.save_path)
+    # Build {basename -> max_size} index of completed target files under app.save_path
+    completed_index: dict = {}
+
+    # 1. Seed from startup-loaded download_history (verify file exists under app.save_path)
+    try:
+        history_snapshot = snapshot_download_result()
+        for _cid, msgs in history_snapshot.items():
+            for _mid, entry in msgs.items():
+                total_size = entry.get("total_size", 0)
+                down_byte = entry.get("down_byte", 0)
+                if total_size > 0 and down_byte >= total_size:
+                    fpath = entry.get("file_name", "")
+                    if fpath and os.path.isfile(fpath):
+                        try:
+                            real_fp = os.path.realpath(fpath)
+                            if os.path.commonpath([save_root, real_fp]) == save_root:
+                                bname = os.path.basename(real_fp)
+                                fsize = os.path.getsize(real_fp)
+                                if fsize > completed_index.get(bname, -1):
+                                    completed_index[bname] = fsize
+                        except (OSError, ValueError):
+                            pass
+    except Exception as e:
+        logger.warning(f"Startup temp cleanup: failed indexing download_history: {e}")
+
+    # 2. Scan app.save_path for completed files (covers cleared history / arbitrary file_path_prefix)
+    if os.path.isdir(save_root):
+        for s_root, _s_dirs, s_files in os.walk(save_root):
+            for sf in s_files:
+                if sf.endswith(".temp") or sf.endswith(".bak"):
+                    continue
+                sp = os.path.join(s_root, sf)
+                try:
+                    sz = os.path.getsize(sp)
+                    if sz > completed_index.get(sf, -1):
+                        completed_index[sf] = sz
+                except OSError:
+                    pass
 
     removed = 0
     for root, dirs, files in os.walk(temp_dir, topdown=False):
@@ -360,22 +430,12 @@ def _cleanup_stale_temp_files():
                 except OSError:
                     pass
             else:
-                # Non-zero: check if target already exists in downloads/
-                # temp path: temp/chat_id/filename.ext.temp
-                # target path: downloads/chat_id/filename.ext
-                rel_path = os.path.relpath(temp_path, temp_dir)
-                # Strip .temp suffix to get the target filename
-                target_name = f[:-5] if f.endswith('.temp') else f
-                target_path = os.path.join(
-                    os.path.abspath("."), "downloads",
-                    os.path.dirname(rel_path), target_name
-                )
-                if os.path.exists(target_path):
+                target_name = f[:-5]
+                target_size = completed_index.get(target_name)
+                if target_size is not None and target_size >= file_size:
                     try:
-                        target_size = os.path.getsize(target_path)
-                        if target_size >= file_size:
-                            os.remove(temp_path)
-                            removed += 1
+                        os.remove(temp_path)
+                        removed += 1
                     except OSError:
                         pass
 
@@ -490,22 +550,15 @@ def _move_task_to_failed(node, message, error_message):
         pass
 
 
-async def _heartbeat_sleep(seconds: float, composite_key: str):
-    """分段 sleep 并周期 touch 心跳——dl_task 内部所有长等待统一走这里。
-
-    10-24 修复：zombie watchdog 以心跳为唯一存活信号（cf92719 降级后
-    唯一兜底）。退避/FloodWait 长等待若不 touch，心跳停在上一个成功
-    chunk，30 分钟后必被 zombie 误杀。分段 30s touch = "协程还活着"
-    信号；真挂死（无回调无等待推进）不会有任何 touch。
-    """
-    from module.download_stat import touch_task_heartbeat
+async def _heartbeat_sleep(seconds: float, composite_key: str, task_id=None):
+    """分段 sleep 并周期 touch 心跳——dl_task 内部所有长等待统一走这里（含 task_id 维度，S-11）。"""
     _waited = 0.0
     while _waited < seconds:
         _chunk = min(30.0, seconds - _waited)
         await asyncio.sleep(_chunk)
         _waited += _chunk
         try:
-            touch_task_heartbeat(composite_key)
+            touch_task_heartbeat(composite_key, task_id=task_id)
         except Exception:
             pass
 
@@ -514,9 +567,12 @@ async def _reset_task_for_retry(node, message):
     """重置 node 状态，准备重新入队下载。"""
     from module.pyrogram_extension import remove_download_cache
     import time as _time
-    # 清理 download_cache，防止 record_download_status 装饰器短路返回 Downloading
-    # Cache 对象没有 .pop()，用 remove_download_cache 操作 .store 内部 dict
-    remove_download_cache(node.chat_id, message.id)
+    # 清理 download_cache 与取消标记，防止短路或被误停 (L-04(3))
+    if message:
+        remove_download_cache(node.chat_id, message.id)
+        clear_cancelled_task(f"{node.chat_id}_{message.id}", str(node.task_id))
+    else:
+        clear_cancelled_task(str(node.task_id))
     # 10-24 修复：不再删除 _download_result placeholder。旧逻辑 requeue 后
     # 若下载挂在启动阶段（无任何进度回调），placeholder 永不重建 → 任务
     # 从 Active 列表消失 + Pending 列表因 state=downloading 也排除 →
@@ -752,22 +808,45 @@ async def download_media(
     retry = -1
     while retry < 2:
         retry += 1
-        # 断点续传（9-21 修复）：每次尝试前，若 pyrogram 断点文件存在且有数据，先续传。
-        # pyrogram 实际写盘为 temp_file_name + ".temp"，检查必须带后缀。
+        # M-03: 断点续传 4 支处理（按 .temp 实际尺寸明确分流）
         _pyrogram_temp = (temp_file_name + ".temp") if temp_file_name else None
-        # 9-22 修复（0913-183 进度归零）：.temp 有数据但本轮未续传成功时，
-        # 绝不能掉进 client.download_media —— handle_download 的
-        # open("wb") 会把断点文件截断为 0（606MB→0 元凶）。
         _resume_attempted = False
-        if _pyrogram_temp and os.path.exists(_pyrogram_temp) \
-                and os.path.getsize(_pyrogram_temp) > 0 \
-                and not (media_size > 0 and os.path.getsize(_pyrogram_temp) >= media_size):
-            _resume_attempted = True
-            _pre_size = os.path.getsize(_pyrogram_temp) if os.path.exists(_pyrogram_temp) else 0
-            if _pre_size > 0:
+        if _pyrogram_temp and os.path.exists(_pyrogram_temp):
+            try:
+                _temp_size = os.path.getsize(_pyrogram_temp)
+            except OSError:
+                _temp_size = 0
+
+            if media_size > 0 and _temp_size == media_size:
+                # Branch 1: .temp 已完整（严格 == media_size）→ 归位返回 SuccessDownload
+                logger.info(
+                    f"Message[{message_id}] {ui_file_name}: "
+                    f".temp already complete ({_temp_size} bytes == media_size), finalizing"
+                )
+                await asyncio.sleep(0.5)
+                _finalize_downloaded_file(_pyrogram_temp, file_name)
+                return DownloadStatus.SuccessDownload, file_name, ""
+            elif media_size > 0 and _temp_size > media_size:
+                # Branch 2: .temp 超过 media_size → 判定损坏，删除后走全新下载
+                logger.warning(
+                    f"Message[{message_id}] {ui_file_name}: "
+                    f".temp corrupted ({_temp_size} > {media_size}), removing for re-download"
+                )
+                try:
+                    os.remove(_pyrogram_temp)
+                except OSError as rm_err:
+                    logger.warning(f"Message[{message_id}]: failed to remove oversized .temp: {rm_err}")
+            elif 0 < _temp_size < _MB:
+                # Branch 3: < 1MB 不足 MTProto 1MB 对齐块 → 直接回落全新 download_media（不误触发 NO_MEDIA）
+                logger.debug(
+                    f"Message[{message_id}] {ui_file_name}: "
+                    f".temp size {_temp_size} < 1MB, falling back to full download"
+                )
+            elif _temp_size >= _MB:
+                # Branch 4: 1MB <= size < media_size (或 media_size == 0) → 续传
+                _resume_attempted = True
                 try:
                     # 无条件刷新消息引用：上一轮的 message 对象引用可能已过期
-                    # （FILE_REFERENCE_EXPIRED 正是这么发生的），fetch 幂等且便宜
                     try:
                         _refreshed = await fetch_message(client, message)
                         if _refreshed is None:
@@ -777,33 +856,58 @@ async def download_media(
                         message = _refreshed
                     except Exception as fetch_err:
                         logger.warning(f"Message[{message_id}] {ui_file_name}: fetch_message failed: {fetch_err}")
-                    resumed = await _resume_download_from_temp(
+                    resume_res = await _resume_download_from_temp(
                         client, message, temp_file_name, media_size,
                         node, ui_file_name, task_start_time,
                     )
-                    if resumed:
+                    if resume_res is _ResumeResult.RESUMED:
                         _check_download_finish(media_size, temp_file_name, ui_file_name)
                         await asyncio.sleep(0.5)
-                        _move_to_download_path(temp_file_name, file_name)
-                        _client_conn_errors["count"] = 0
+                        _finalize_downloaded_file(temp_file_name, file_name)
                         logger.info(f"Message[{message_id}] {ui_file_name}: 断点续传完成（pre-loop）")
                         return DownloadStatus.SuccessDownload, file_name, ""
-                except pyrogram.errors.exceptions.bad_request_400.BadRequest:
-                    # 续传后大小仍不符 → 保留 temp 继续重试循环
-                    logger.warning(f"Message[{message_id}]: resume pre-loop size mismatch, will retry")
-                    error_message = "续传后大小不符"
+                    elif resume_res is _ResumeResult.NO_MEDIA:
+                        # M-03: 仅处理 NO_MEDIA（修正原缩进死代码，绝不误伤 <1MB 回落）
+                        logger.warning(
+                            f"Message[{message_id}] {ui_file_name}: "
+                            f"resume skipped (no media in refreshed message), "
+                            f"temp preserved, retrying"
+                        )
+                        error_message = "续传跳过：刷新消息中无媒体"
+                        _skip_retry = getattr(node, "_resume_skip_retries", 0) + 1
+                        node._resume_skip_retries = _skip_retry
+                        if _skip_retry > 6:
+                            logger.error(
+                                f"Message[{message_id}] {ui_file_name}: "
+                                f"resume skipped x{_skip_retry}, giving up (temp preserved)"
+                            )
+                            error_message = "续传跳过超限（刷新消息中持续无媒体）"
+                            break
+                        await asyncio.sleep(RETRY_TIME_OUT)
+                        retry -= 1  # 本轮不消耗下载重试
+                        continue
+                except pyrogram.StopTransmission:
+                    logger.info(f"Message[{message_id}] {ui_file_name}: resume stopped/cancelled by user")
+                    return DownloadStatus.SkipDownload, None, ""
+                except pyrogram.errors.exceptions.bad_request_400.BadRequest as br_err:
+                    if not _is_recoverable_bad_request(br_err):
+                        logger.error(
+                            f"Message[{message_id}] {ui_file_name}: "
+                            f"permanent BadRequest during resume: {br_err}"
+                        )
+                        error_message = f"不可恢复的请求错误: {str(br_err)[:80]}"
+                        break
+                    # 续传后大小不符或引用过期 → 保留 temp 继续下一轮重试（补齐缺失的 continue）
+                    logger.warning(f"Message[{message_id}]: resume pre-loop BadRequest ({br_err}), will retry")
+                    error_message = "续传后大小不符或引用过期"
+                    continue
                 except Exception as resume_err:
-                    # 关键：绝不回落到 client.download_media —— 它 open("wb")
-                    # 会把断点文件截断为 0，销毁全部进度（16:36 事故根因）。
-                    # 保留 .temp，跳到下一轮 retry，用新引用继续续传。
+                    # 关键：绝不回落到 client.download_media —— 保留 .temp 下一轮继续续传
                     logger.warning(
                         f"Message[{message_id}] {ui_file_name}: pre-loop resume failed: "
                         f"{type(resume_err).__name__}: {str(resume_err)[:100]}, "
                         f"retry with fresh reference (temp preserved)"
                     )
-                    # 9-23 修复（判死审计批次1）：网络类异常与逻辑错误同权，
-                    # 3×3s 对网络抖动基本必死。识别网络类异常走独立退避，
-                    # 不消耗 3 次下载重试（与 stream ended early 同策略）。
                     _err_str = str(resume_err)
                     _is_network_err = (
                         isinstance(resume_err, (ConnectionError, TimeoutError, OSError))
@@ -813,14 +917,8 @@ async def download_media(
                         or "flood" in _err_str.lower()
                     )
                     if _is_network_err:
-                        # 9-24 用户确认：网络类续传错误无限重试，永不判死
-                        # （诉求3：保持任务持续，直到消息不存在类才失败）。
-                        # 退避封顶 600s 防刷请求；30min 僵尸兜底会周期性
-                        # requeue 让任务换 worker，不存在永久占坑。
                         _net_retry = getattr(node, "_resume_net_retries", 0) + 1
                         node._resume_net_retries = _net_retry
-                        # FloodWait/FloodPremiumWait：按服务器要求 sleep，
-                        # 不计任何计数（9-24 个案：13 秒 flood 攒 8 次被判死）
                         import re as _re
                         _fw_m = _re.search(
                             r"FLOOD_(?:PREMIUM_)?WAIT_(\d+).*?wait of (\d+) seconds?",
@@ -837,7 +935,7 @@ async def download_media(
                             _unified_flood_wait["reason"] = (
                                 f"续传 FloodWait (msg {message_id})"
                             )
-                            await _heartbeat_sleep(_fw, composite_key)
+                            await _heartbeat_sleep(_fw, composite_key, task_id=node.task_id)
                             retry -= 1
                             continue
                         _backoff = min(15 * (2 ** (_net_retry - 1)), 600)
@@ -847,50 +945,22 @@ async def download_media(
                             f"backoff {_backoff}s (does NOT consume download retries)"
                         )
                         error_message = f"续传网络错误，退避{_backoff}秒"
-                        # 10-24：分段 touch 心跳（zombie 30min 兜底以心跳为
-                        # 唯一存活信号，长退避不 touch 会被误杀）
-                        await _heartbeat_sleep(_backoff, composite_key)
+                        await _heartbeat_sleep(_backoff, composite_key, task_id=node.task_id)
                         retry -= 1  # while 循环：本轮不消耗下载重试
                         continue
                     error_message = f"续传失败: {str(resume_err)[:60]}"
                     await asyncio.sleep(RETRY_TIME_OUT)
                     continue
-            elif _resume_attempted:
-                # 续传前置检查通过但 _resume_download_from_temp 返回 False
-                # （media 提取失败等）——同样绝不走 download_media，防止
-                # open("wb") 截断 .temp。等下一轮重新提取引用再试。
-                logger.warning(
-                    f"Message[{message_id}] {ui_file_name}: "
-                    f"resume skipped (no media in refreshed message), "
-                    f"temp preserved, retrying"
-                )
-                error_message = "续传跳过：刷新消息中无媒体"
-                # 9-23 判死审计批次1：与网络类异常同策略——单独计数防死循环，
-                # 不空耗 3 次配额（每次 sleep 3s 后 retry 前进）
-                _skip_retry = getattr(node, "_resume_skip_retries", 0) + 1
-                node._resume_skip_retries = _skip_retry
-                if _skip_retry > 6:
-                    logger.error(
-                        f"Message[{message_id}] {ui_file_name}: "
-                        f"resume skipped x{_skip_retry}, giving up (temp preserved)"
-                    )
-                    error_message = "续传跳过超限（刷新消息中持续无媒体）"
-                    break
-                await asyncio.sleep(RETRY_TIME_OUT)
-                retry -= 1  # 本轮不消耗下载重试
-                continue
         if _resume_attempted and _pyrogram_temp and os.path.exists(_pyrogram_temp) \
-                and os.path.getsize(_pyrogram_temp) > 0:
+                and os.path.getsize(_pyrogram_temp) >= _MB:
             # 走到这里说明本轮续传没成功也没 continue 掉——保险拦截：
-            # .temp 仍有数据时永远不进入 client.download_media（截断风险）
+            # .temp >= 1MB 时永远不进入 client.download_media
             logger.warning(
                 f"Message[{message_id}] {ui_file_name}: "
                 f"skip download_media to protect .temp "
                 f"({os.path.getsize(_pyrogram_temp)} bytes), retrying"
             )
             error_message = "保护断点，等待续传"
-            # 9-23 判死审计批次1：与 resume skipped 同策略——独立计数，
-            # 不空耗 3 次配额
             _prot_retry = getattr(node, "_protect_retries", 0) + 1
             node._protect_retries = _prot_retry
             if _prot_retry > 6:
@@ -912,19 +982,21 @@ async def download_media(
             if temp_download_path and isinstance(temp_download_path, str):
                 _check_download_finish(media_size, temp_download_path, ui_file_name)
                 await asyncio.sleep(0.5)
-                _move_to_download_path(temp_download_path, file_name)
-                # 清除 .bak 备份（下载成功）
-                bak_path = file_name + ".bak"
-                if os.path.exists(bak_path):
-                    try:
-                        os.remove(bak_path)
-                    except OSError:
-                        pass
-                _client_conn_errors["count"] = 0  # Reset on success
+                _finalize_downloaded_file(temp_download_path, file_name)
                 return DownloadStatus.SuccessDownload, file_name, ""
             else:
-                # download_media returned None or non-str — Pyrogram couldn't fetch
-                # without raising. Log details and set error_message for user.
+                # S-05: temp_download_path is None 时优先判断是否已被用户停止/取消，
+                # 是则直接返回不再 3 连重试、不计入失败列表
+                if (
+                    node.is_stop_transmission
+                    or is_task_cancelled(composite_key)
+                    or is_task_cancelled(node.task_id)
+                ):
+                    logger.info(
+                        f"Message[{message_id}] {ui_file_name}: "
+                        f"download stopped/cancelled (returned None), exiting without retry"
+                    )
+                    return DownloadStatus.SkipDownload, None, ""
                 reason = "下载返回为空" if temp_download_path is None else f"下载返回类型异常: {type(temp_download_path).__name__}"
                 logger.warning(
                     f"Message[{message_id}] {ui_file_name}: "
@@ -945,15 +1017,27 @@ async def download_media(
                     )
                     if error_message:
                         error_message = f"{error_message}（重试3次后失败）"
-        except pyrogram.errors.exceptions.bad_request_400.BadRequest:
-            # 断点续传（9-21 修复）：保留 .temp，刷新消息引用后从断点续传
+        except pyrogram.StopTransmission:
+            logger.info(f"Message[{message_id}] {ui_file_name}: download stopped/cancelled by user")
+            return DownloadStatus.SkipDownload, None, ""
+        except pyrogram.errors.exceptions.bad_request_400.BadRequest as br_err:
+            # S-05: 区分 FILE_REFERENCE_EXPIRED / 大小不符 与永久性 BadRequest
+            if not _is_recoverable_bad_request(br_err):
+                logger.error(
+                    f"Message[{message_id}] {ui_file_name}: "
+                    f"permanent BadRequest (no reconnect): {br_err}"
+                )
+                error_message = f"不可恢复的请求错误: {str(br_err)[:80]}"
+                break
+            # 断点续传：保留 .temp，刷新消息引用后从断点续传
             logger.warning(
-                f"Message[{message_id}]: {_t('file reference expired, refetching')}..."
+                f"Message[{message_id}]: {_t('file reference expired, refetching')}... ({br_err})"
             )
             error_message = "文件引用过期"
-            _client_conn_errors["count"] += 1
-            if await _maybe_reconnect_client():
-                error_message = "文件引用过期（触发客户端重连）"
+            if not getattr(br_err, "_is_size_mismatch", False):
+                runtime.inc_conn_errors(1)
+                if await _maybe_reconnect_client():
+                    error_message = "文件引用过期（触发客户端重连）"
             await asyncio.sleep(RETRY_TIME_OUT)
             message = await fetch_message(client, message)
             if message is None:
@@ -963,17 +1047,19 @@ async def download_media(
             # 尝试从 pyrogram 断点文件（temp_file_name + ".temp"）续传
             if temp_file_name and os.path.exists(temp_file_name + ".temp"):
                 try:
-                    resumed = await _resume_download_from_temp(
+                    resume_res = await _resume_download_from_temp(
                         client, message, temp_file_name, media_size,
                         node, ui_file_name, task_start_time,
                     )
-                    if resumed:
+                    if resume_res is _ResumeResult.RESUMED:
                         _check_download_finish(media_size, temp_file_name, ui_file_name)
                         await asyncio.sleep(0.5)
-                        _move_to_download_path(temp_file_name, file_name)
-                        _client_conn_errors["count"] = 0
+                        _finalize_downloaded_file(temp_file_name, file_name)
                         logger.info(f"Message[{message_id}] {ui_file_name}: 断点续传完成")
                         return DownloadStatus.SuccessDownload, file_name, ""
+                except pyrogram.StopTransmission:
+                    logger.info(f"Message[{message_id}] {ui_file_name}: resume stopped/cancelled by user")
+                    return DownloadStatus.SkipDownload, None, ""
                 except pyrogram.errors.exceptions.bad_request_400.BadRequest:
                     # 续传后大小仍不符 → 下一轮 retry；temp 已保留
                     error_message = "文件引用过期（续传后大小仍不符）"
@@ -985,7 +1071,6 @@ async def download_media(
                         f"retry with fresh reference (temp preserved)"
                     )
                     error_message = f"续传失败: {str(resume_err)[:60]}"
-                    # 不删除 temp，不回落到 download_media（会截断 .temp）
                     await asyncio.sleep(RETRY_TIME_OUT)
             if _check_timeout(retry, message_id):
                 logger.error(
@@ -994,11 +1079,6 @@ async def download_media(
                 error_message = "文件引用过期（重试3次后失败）"
         except (pyrogram.errors.exceptions.flood_420.FloodWait,
                 pyrogram.errors.FloodPremiumWait) as wait_err:
-            # FLOOD_PREMIUM_WAIT_X 与 FloodWait 是兄弟类（都继承 Flood），
-            # 必须一并捕获，否则 premium 限速直接穿透到 except Exception
-            # 把任务判死（9-22 修复）。两者都有 .value 等待秒数。
-            # 注意：不删除 temp——断点文件是续传资产
-            # 累计 FloodWait 超过600 秒则不再等待
             total_wait += wait_err.value
             if total_wait > 600:
                 logger.error(
@@ -1006,10 +1086,8 @@ async def download_media(
                 )
                 error_message = f"频率限制总超时，累计等待{total_wait}秒"
                 break
-            # Set unified cooldown so edit_message and pending consumer pause too
             _unified_flood_wait["until"] = time.time() + wait_err.value + 5
             _unified_flood_wait["reason"] = f"download_media FloodWait {wait_err.value}s (msg {message_id})"
-            # First FloodWait for this file: notify user so they know progress is paused
             if total_wait == wait_err.value and node and node.bot and getattr(node, "from_user_id", ""):
                 try:
                     notify_text = (
@@ -1021,11 +1099,10 @@ async def download_media(
                     await node.bot.send_message(int(node.from_user_id), notify_text)
                 except Exception:
                     pass
-            await _heartbeat_sleep(wait_err.value, composite_key)
+            await _heartbeat_sleep(wait_err.value, composite_key, task_id=node.task_id)
             logger.info("Message[{}]: FlowWait {}s, waiting (total={}s)", message_id, wait_err.value, total_wait)
             error_message = f"频率限制，等待{wait_err.value}秒"
             _check_timeout(retry, message_id)
-            # Notify user that download has resumed after FloodWait
             if node and node.bot and getattr(node, "from_user_id", ""):
                 try:
                     resume_text = (
@@ -1050,17 +1127,13 @@ async def download_media(
                 )
                 error_message = "下载超时（重试3次后失败）"
         except TimeoutError as e:
-            # TG 静默限速：连接超时，没有显式 FloodWait 错误码
-            # 注意：TimeoutError 是 OSError 子类，必须放在 except OSError 之前
             _cleanup_temp_file(temp_file_name)
-            # 递增退避：第1次60s，第2次120s，第3次300s
             backoff = [60, 120, 300][min(retry, 2)]
             _unified_flood_wait["until"] = time.time() + backoff + 5
             _unified_flood_wait["reason"] = f"连接超时疑似限速 (msg {message_id})"
-            _client_conn_errors["count"] += 1
+            runtime.inc_conn_errors(1)
             if await _maybe_reconnect_client():
                 backoff = 5  # Short backoff after reconnect
-            # 第一次超时就通知用户
             if retry == 0 and node and node.bot and getattr(node, "from_user_id", ""):
                 try:
                     notify_text = (
@@ -1073,8 +1146,7 @@ async def download_media(
                     await node.bot.send_message(int(node.from_user_id), notify_text)
                 except Exception:
                     pass
-            await _heartbeat_sleep(backoff, composite_key)
-            # 刷新消息引用（可能已过期），用 try-except 防止二次超时
+            await _heartbeat_sleep(backoff, composite_key, task_id=node.task_id)
             try:
                 _refreshed = await fetch_message(client, message)
                 if _refreshed is None:
@@ -1086,24 +1158,15 @@ async def download_media(
                 logger.warning(f"Message[{message_id}]: fetch_message 也超时: {fetch_err}")
             error_message = f"连接超时疑似限速（等待{backoff}秒后重试）"
         except OSError as e:
-            # 连接级错误（网络断连、代理断开等）
-            # TimeoutError 已被上面的 handler 拦截，这里处理非超时类连接错误
-            # 但如果异常信息包含 timeout 关键字，也按限速处理（防御性）
             _cleanup_temp_file(temp_file_name)
             err_str = str(e).lower()
             if "timed out" in err_str or "timeout" in err_str:
-                # 看起来像超时，用长退避 + 设 cooldown
                 backoff = [60, 120, 300][min(retry, 2)]
                 _unified_flood_wait["until"] = time.time() + backoff + 5
                 _unified_flood_wait["reason"] = f"连接超时疑似限速 (msg {message_id})"
             else:
-                # 普通连接错误，指数退避：10s, 60s, 300s
-                # 9-23 判死审计批次2：上限从 40s 提到 300s——代理故障恢复
-                # 常需数分钟，40s 上限对连续故障基本必死。
-                # 9-24 watchdog 降级后：退避期间任务挂着等即可，
-                # 无 watchdog cancel 兜底（僵尸兜底 30min 才触发）
                 backoff = [10, 60, 300][min(retry, 2)]
-            _client_conn_errors["count"] += 1
+            runtime.inc_conn_errors(1)
             if await _maybe_reconnect_client():
                 backoff = 5  # Short backoff after reconnect
             logger.warning(
@@ -1111,7 +1174,7 @@ async def download_media(
                 f"retry {retry + 1}/3 after {backoff}s backoff"
             )
             error_message = f"连接错误: {str(e)[:80]}"
-            await _heartbeat_sleep(backoff, composite_key)
+            await _heartbeat_sleep(backoff, composite_key, task_id=node.task_id)
             message = await fetch_message(client, message)
             if message is None:
                 logger.error(f"Message[{message_id}] {ui_file_name}: fetch_message returned None after connection error")
@@ -1125,9 +1188,6 @@ async def download_media(
         except Exception as e:
             _cleanup_temp_file(temp_file_name)
             error_str = str(e)
-            # "This message doesn't contain any downloadable media" happens when
-            # the file reference is stale. Refresh the message and retry instead
-            # of breaking immediately.
             if "doesn't contain any downloadable media" in error_str:
                 logger.warning(
                     f"Message[{message_id}] {ui_file_name}: stale file reference "
@@ -1152,9 +1212,6 @@ async def download_media(
                 f"{_t('could not be downloaded due to following exception')}:\n[{e}].",
                 exc_info=True,
             )
-            # 9-23 判死审计批次2：未知瞬时异常不再一次判死，先重试 1 次。
-            # 计数器与重试配额双重防死循环：retry 循环本身最多 3 轮，
-            # 且每轮重试消耗 1 次配额，最多多 1 次机会。
             _unknown_retries = getattr(node, "_unknown_err_retries", 0) + 1
             node._unknown_err_retries = _unknown_retries
             if _unknown_retries <= 1 and retry < 2:
@@ -1173,21 +1230,29 @@ async def download_media(
                         break
                     message = _refreshed
                 except Exception:
-                    pass  # 刷新失败不影响重试本身
+                    pass
                 continue
             error_message = f"下载异常: {error_str[:100]}"
             break
-    # 修复：失败前检查文件是否已落盘
-    # 场景1: pyrogram 已将文件写入 temp 但在返回前抛了异常
-    if temp_file_name and os.path.exists(temp_file_name):
-        temp_size = os.path.getsize(temp_file_name)
-        if media_size > 0 and temp_size >= media_size:
-            try:
-                _move_to_download_path(temp_file_name, file_name)
-                logger.info(f"Message[{message_id}] {ui_file_name}: 下载实际已完成(temp {temp_size}字节)")
-                return DownloadStatus.SkipDownload, file_name, ""
-            except Exception as e:
-                logger.warning(f"Message[{message_id}]: 移动已完成文件失败: {e}")
+    # M-03: 失败前检查 temp_file_name 与 temp_file_name + ".temp" 是否恰好 == media_size，
+    # 若完整则归位并返回 SuccessDownload（修正原返回 SkipDownload 的 Bug）
+    if temp_file_name and media_size > 0:
+        for _cand in (temp_file_name, temp_file_name + ".temp"):
+            if os.path.exists(_cand):
+                try:
+                    temp_size = os.path.getsize(_cand)
+                except OSError:
+                    continue
+                if temp_size == media_size:
+                    try:
+                        _finalize_downloaded_file(_cand, file_name)
+                        logger.info(
+                            f"Message[{message_id}] {ui_file_name}: "
+                            f"下载实际已完成(temp {temp_size}字节)，已归位"
+                        )
+                        return DownloadStatus.SuccessDownload, file_name, ""
+                    except Exception as e:
+                        logger.warning(f"Message[{message_id}]: 移动已完成文件失败: {e}")
     _cleanup_temp_file(temp_file_name)
     # 场景2: 目标文件已存在（可能被并发任务或之前的成功下载写入）
     if file_name and _is_exist(file_name):
@@ -1251,11 +1316,6 @@ async def worker(client: pyrogram.client.Client):
         _live_workers += 1
     try:
         while app.is_running:
-            global _active_downloads
-            # 11-10：本迭代是否真正取到任务。哨兵(None)/异常退出不得动并发计数——
-            # 此前 try 包住了 queue.get()，finally 无条件 -1：每放一个缩容哨兵
-            # 就白扣 1，计数变负后 bot.py 并发护栏（active+in_queue+consuming
-            # >= max 才拦）永远放行，待下载任务被无限塞进队列（占位卡堆积）。
             _counted = False
             try:
                 logger.info(f"Worker waiting for queue item...")
@@ -1265,18 +1325,15 @@ async def worker(client: pyrogram.client.Client):
                     with _worker_pool_lock:
                         target = max(1, getattr(app, "max_download_task", 2))
                         if _worker_exit_signal and _live_workers > target:
-                            # 11-10：计数 -1 统一由函数末尾 finally 执行，此处不再手减
                             logger.info("Worker exiting (pool scale-down)")
                             return
-                        # 非多余 worker：忽略哨兵，继续工作
                     continue
                 message = item[0]
                 node: TaskNode = item[1]
-                _active_downloads += 1  # 并发计数 +1
+                runtime.active_downloads += 1  # M1: 共享运行态并发计数 +1
                 _counted = True
-                logger.info(f"Worker picked up message {message.id} from chat {node.chat_id} for task {node.task_id_display} (active={_active_downloads})")
-                _requeued = False  # 保留变量供 requeue 分支标记（不再影响计数，见 finally）
-                # Mark task as actively downloading (no longer pending/in-queue)
+                logger.info(f"Worker picked up message {message.id} from chat {node.chat_id} for task {node.task_id_display} (active={runtime.active_downloads})")
+                _requeued = False
                 if node.task_id:
                     from module.bot import _bot
                     _bot._in_queue.discard(node.task_id)
@@ -1286,29 +1343,17 @@ async def worker(client: pyrogram.client.Client):
 
                 target_client = node.client if node.client else client
                 composite_key = f"{node.chat_id}_{message.id}"
-                # 10-24 修复：pickup 即 seed 心跳。旧逻辑心跳只由进度回调
-                # 设置——挂在启动阶段的任务（requeue 后无任何回调）心跳
-                # 永远不存在，watchdog `age<0: continue` 形成永久盲区
-                # （1012-198 挂死 57 分钟零告警）。seed 后 age 从 0 计，
-                # 启动挂死 30min 也会被 zombie 兜底抓住。
+                # pickup 即 seed 心跳（composite_key + task_id 双维度，S-11）
                 try:
-                    touch_task_heartbeat(composite_key)
+                    touch_task_heartbeat(composite_key, task_id=node.task_id)
                 except Exception:
                     pass
 
-                # 用 Task 包裹 download_task，配合心跳 watchdog（9-24 降级版）
                 dl_task = asyncio.create_task(
                     download_task(target_client, message, node)
                 )
                 dl_task_start = time.time()
-                # 9-24 watchdog 重构（方案 v1，用户批准）：
-                # 静默限速(S1)与死TCP在应用层都表现为"无心跳"，原 300s cancel
-                # 是持续误杀——S1 场景任务本该挂着等。降级为两层：
-                #   1) 300s 无心跳 → 只记告警（5min 限频），绝不 cancel
-                #   2) 30min 无心跳且无退避标记 → 僵尸兜底 cancel（唯一覆盖
-                #      "socket 挂死且不抛异常"的残余场景；正常死 TCP 会先被
-                #      pyrogram TCP.TIMEOUT=900s 抛异常走异常分支）
-                _ZOMBIE_TIMEOUT = 1800  # 30min：僵尸协程兜底（远超 TCP.TIMEOUT 900s）
+                _ZOMBIE_TIMEOUT = 1800  # 30min：僵尸协程兜底
                 _last_warn = 0.0
                 watchdog_triggered = False
                 try:
@@ -1317,10 +1362,8 @@ async def worker(client: pyrogram.client.Client):
                         if dl_task in done:
                             break
                         age = get_task_heartbeat_age(composite_key)
-                        # pickup 已 seed 心跳，age 恒 >= 0；无 -1 分支
                         if age > _TASK_HEARTBEAT_TIMEOUT:
                             now = time.time()
-                            # 告警限频 5 分钟一条，S1 静默限速期间持续可见
                             if now - _last_warn >= 300:
                                 logger.warning(
                                     f"Worker: task {node.task_id_display} (msg {message.id}) "
@@ -1328,7 +1371,6 @@ async def worker(client: pyrogram.client.Client):
                                     f"(S1), keep waiting (no cancel)"
                                 )
                                 _last_warn = now
-                            # 30min 僵尸兜底：超过即认定协程挂死（无异常抛出的真死）
                             if age > _ZOMBIE_TIMEOUT:
                                 logger.error(
                                     f"Worker: task {node.task_id_display} (msg {message.id}) "
@@ -1338,27 +1380,17 @@ async def worker(client: pyrogram.client.Client):
                                 dl_task.cancel()
                                 watchdog_triggered = True
                                 break
-                    # 等待 dl_task 完成（正常结束或 cancel）
                     await dl_task
-                    # 正常完成 → 清理重试计数
                     _watchdog_retry_count.pop(node.task_id, None)
                 except asyncio.CancelledError:
-                    # dl_task 被 cancel 时 await 会抛 CancelledError
                     if watchdog_triggered:
                         logger.warning(
                             f"Worker: task {node.task_id_display} cancelled by zombie watchdog"
                         )
-                        # 僵尸判定 = 协程挂死（大概率死 TCP），递增错误计数
-                        _client_conn_errors["count"] += 3
-                        # 同步等待重连结果（不是 fire-and-forget）
-                        # 9-23 修复：重连进行中时 bounded-wait 等结果，
-                        # 不再立即 False 判死（0916-29 误判根因）
+                        runtime.inc_conn_errors(3)
                         reconnect_ok = await _maybe_reconnect_client(force=True)
-                        if not reconnect_ok:
-                            reconnect_ok = await _wait_for_reconnect_result(timeout=45)
                         retry_count = _watchdog_retry_count.get(node.task_id, 0)
                         if reconnect_ok and retry_count < _MAX_WATCHDOG_RETRIES:
-                            # 重连成功 + 还有重试次数 → 重新入队
                             _watchdog_retry_count[node.task_id] = retry_count + 1
                             logger.info(
                                 f"Worker: requeue task {node.task_id_display} "
@@ -1372,7 +1404,6 @@ async def worker(client: pyrogram.client.Client):
                             _requeued = True
                             continue
                         else:
-                            # 重连失败或重试次数用完 → 移到失败列表
                             if not reconnect_ok:
                                 err_msg = "任务僵死被watchdog取消（重连失败）"
                             else:
@@ -1382,17 +1413,37 @@ async def worker(client: pyrogram.client.Client):
                             )
                             _move_task_to_failed(node, message, err_msg)
                     else:
-                        if not dl_task.done():
-                            dl_task.cancel()
-                        raise
+                        # M-07: Distinguish shutdown / worker cancellation from unexpected dl_task cancellation
+                        cur_task = asyncio.current_task()
+                        worker_cancelling = (
+                            not app.is_running
+                            or (cur_task is not None and getattr(cur_task, "cancelling", lambda: 0)() > 0)
+                        )
+                        if worker_cancelling:
+                            if not dl_task.done():
+                                dl_task.cancel()
+                            raise
+                        # Unexpected inner task cancellation while app is running: reconnect & requeue without killing worker
+                        logger.warning(
+                            f"Worker: unexpected CancelledError for task {node.task_id_display}, "
+                            f"reconnecting and requeuing without killing worker"
+                        )
+                        runtime.inc_conn_errors(3)
+                        reconnect_ok = await _maybe_reconnect_client(force=True)
+                        await _reset_task_for_retry(node, message)
+                        clear_task_heartbeat(composite_key)
+                        node.total_task = 1
+                        node.is_running = True
+                        if not reconnect_ok:
+                            await asyncio.sleep(60)
+                        if message:
+                            await queue.put((message, node))
+                        _requeued = True
+                        continue
                 finally:
                     clear_task_heartbeat(composite_key)
             except Exception as e:
                 logger.exception(f"Worker exception for task {getattr(node, 'task_id_display', '?')}: {e}")
-                # 9-24 扩展网络识别：Connection lost(OSError)/TimeoutError/
-                # CancelledError(get_messages 超时被 wait_for 取消)/Client
-                # 未启动——全是断网期恢复路径外逃的典型。此前只认两个字符串，
-                # TimeoutError/OSError 直接漏到判死（0916-1122/1123 根因）
                 error_str = str(e)
                 _worker_is_net = (
                     "Client has not been started" in error_str
@@ -1401,14 +1452,10 @@ async def worker(client: pyrogram.client.Client):
                     or "Connection lost" in error_str
                     or "timed out" in error_str.lower()
                     or "timeout" in error_str.lower()
-                    or isinstance(e, asyncio.CancelledError)
                 )
                 if _worker_is_net:
-                    _client_conn_errors["count"] += 3
+                    runtime.inc_conn_errors(3)
                     reconnect_ok = await _maybe_reconnect_client(force=True)
-                    # 9-24 用户确认：网络类 Worker 异常不设重试预算——
-                    # 重连成功即 requeue（断点 .temp 保留），失败则 sleep
-                    # 后原地重入队，永不判死（对齐"网络类只退避不预算"）
                     if reconnect_ok:
                         _watchdog_retry_count.pop(node.task_id, None)
                         logger.info(
@@ -1423,7 +1470,6 @@ async def worker(client: pyrogram.client.Client):
                             await queue.put((message, node))
                         _requeued = True
                         continue
-                    # 重连失败：退避后原地重试（任务不离开 worker，不判死）
                     logger.warning(
                         f"Worker: reconnect failed for {node.task_id_display}, "
                         f"backoff 60s then requeue (temp preserved, NOT failing)"
@@ -1437,27 +1483,31 @@ async def worker(client: pyrogram.client.Client):
                         await queue.put((message, node))
                     _requeued = True
                     continue
-                # 非网络异常（真逻辑错误）→ 判死进失败列表
                 _move_task_to_failed(node, message, f"Worker异常: {error_str[:80]}")
             finally:
-                # 并发计数 -1。9-23 批次3：requeue 分支也必须 -1。
-                # 旧逻辑"_requeued 不减，新 worker 会 +1"是错的——同一个
-                # worker 会立刻 queue.get() 捡回同一任务再 +1，一个任务
-                # 占 2 个计数（22:53 事故 active=4 > max=3 的铁证），
-                # watchdog 每循环一轮泄漏 +1，最终守卫被泄漏值误拦。
-                # 任务在队列中的占用由守卫公式的 in_queue 项计入。
-                if _counted:  # 11-10：仅真实取到任务的迭代才归还计数
-                    _active_downloads -= 1
+                if _counted:
+                    runtime.active_downloads -= 1
     finally:
         with _worker_pool_lock:
             _live_workers -= 1
 
 
-async def download_chat_task(client: pyrogram.Client, chat_download_config: ChatDownloadConfig, node: TaskNode):
+async def download_chat_task(
+    client: pyrogram.Client,
+    chat_download_config: ChatDownloadConfig,
+    node: TaskNode,
+    start_offset_id: Optional[int] = None,
+    is_config_chat: bool = False,
+):
     """Download all task"""
+    offset_id = (
+        start_offset_id
+        if start_offset_id is not None
+        else chat_download_config.last_read_message_id
+    )
     messages_iter = get_chat_history_v2(
         client, node.chat_id, limit=node.limit,
-        max_id=node.end_offset_id, offset_id=chat_download_config.last_read_message_id, reverse=True,
+        max_id=node.end_offset_id, offset_id=offset_id, reverse=True,
     )
     chat_download_config.node = node
     if chat_download_config.ids_to_retry:
@@ -1467,7 +1517,7 @@ async def download_chat_task(client: pyrogram.Client, chat_download_config: Chat
                 client.get_messages(
                     chat_id=node.chat_id, message_ids=chat_download_config.ids_to_retry
                 ),
-                timeout=120,  # 批量获取加 120s 超时，防止半死 TCP 上 hang 15分钟
+                timeout=120,
             )
         except asyncio.TimeoutError:
             logger.error(
@@ -1477,10 +1527,13 @@ async def download_chat_task(client: pyrogram.Client, chat_download_config: Chat
             skipped_messages = []
         for message in skipped_messages:
             await add_download_task(message, node)
+
+    scanned_count = 0
     async for message in messages_iter:
         # 让出控制权，避免阻塞 handler
         await asyncio.sleep(0)
-        
+        scanned_count += 1
+
         # Cache chat title from message
         if message and message.chat:
             chat_title = getattr(message.chat, 'title', None) or getattr(message.chat, 'first_name', None)
@@ -1503,28 +1556,39 @@ async def download_chat_task(client: pyrogram.Client, chat_download_config: Chat
             node.download_status[message.id] = DownloadStatus.SkipDownload
             if message.media_group_id:
                 await upload_telegram_chat(client, node.upload_user, app, node, message, DownloadStatus.SkipDownload)
-        # Update task progress for crash recovery
-        update_task_progress(node.task_id, message.id)
-        # 降低 last_read_message_id 更新频率：每 200 条消息持久化一次
-        # 这样崩溃时最多重复扫描 200 条，而不是每条都更新
+        # Update task progress for crash recovery (non-config bot tasks only)
+        if not is_config_chat and node.task_id:
+            update_task_progress(node.task_id, message.id)
         chat_download_config.last_read_message_id = max(
             chat_download_config.last_read_message_id, message.id
         )
-        if message.id % 200 == 0:
+        # L-05(4): Use scanned_count % 200 and only persist config for config channels
+        if is_config_chat and scanned_count % 200 == 0:
             app.update_config(immediate=True)
-    # 扫描结束后保存最终位置，确保重启时从正确位置继续
+    # 扫描结束后仅配置频道保存最终位置，确保重启时从正确位置继续
     chat_download_config.need_check = True
     chat_download_config.total_task = node.total_task
     node.is_running = True
-    app.update_config(immediate=True)
+    if is_config_chat:
+        app.update_config(immediate=True)
 
 
 async def download_all_chat(client: pyrogram.Client):
     """Download All chat"""
     for key, value in app.chat_download_config.items():
-        value.node = TaskNode(chat_id=key)
+        value.node = TaskNode(chat_id=key, task_id_display=f"config-{key}")
         try:
-            await download_chat_task(client, value, value.node)
+            # M-10: Explicitly pass start_offset_id = last_read_message_id + 1 when > 0
+            start_offset = (
+                value.last_read_message_id + 1 if value.last_read_message_id > 0 else 0
+            )
+            await download_chat_task(
+                client,
+                value,
+                value.node,
+                start_offset_id=start_offset,
+                is_config_chat=True,
+            )
         except Exception as e:
             logger.warning(f"Download {key} error: {e}")
         finally:
@@ -1547,147 +1611,141 @@ def _exec_loop():
 
 async def start_server(client: pyrogram.Client):
     """Start the server"""
-    _main_client_ref["client"] = client
+    runtime.main_client = client
     await client.start()
 
 
-async def _reconnect_client():
-    """Force-reconnect the main Pyrogram client to recover from half-dead TCP sessions.
+async def _do_reconnect_client() -> bool:
+    """Actual reconnect execution body (always invoked via Single-Flight _reconnect_client).
 
-    Mirrors the manual fix of toggling the v2rayA node: client.stop() kills
-    the stale TCP connection, client.start() builds a fresh one using the
-    existing session file (no re-auth needed).
-
-    所有操作都加 asyncio.wait_for 超时，防止 stop()/start() 在半死 TCP 上 hang
-    15分钟（TCP.TIMEOUT=900s）导致 _client_reconnecting["active"] 永久锁死。
-
-    SQLite 锁处理：stop() 超时后 Pyrogram 的 session DB 可能持有 EXCLUSIVE 锁
-    未释放，导致 start() 报 "database is locked"。需要在 stop 超时后手动
-    清理 SQLite journal 文件 + 重置 Pyrogram 内部 session 引用。
+    Preserves 9-23 create_task + asyncio.Event hard timeout semantics for stop()/start(),
+    tracks _pending_stop_task so start() never races an unfinished stop(), and releases
+    session/storage handles safely without deleting SQLite journal/WAL files (M-07).
     """
-    client = _main_client_ref["client"]
+    global _pending_stop_task
+    client = runtime.main_client
     if client is None:
         logger.error("Cannot reconnect: no client reference")
         return False
 
-    _client_reconnecting["active"] = True
+    # Refuse to run start() while a previous timed-out stop_task is still alive
+    if _pending_stop_task is not None and not _pending_stop_task.done():
+        logger.warning("Previous stop_task still running — waiting up to 5s before reconnecting")
+        done, _ = await asyncio.wait({_pending_stop_task}, timeout=5)
+        if _pending_stop_task not in done:
+            logger.error("Previous stop_task still hung — refusing to start() to avoid killing new connection")
+            return False
+        _pending_stop_task = None
+
+    logger.warning("Client auto-reconnect: stop()...")
+    stop_done = asyncio.Event()
+    stop_task = asyncio.create_task(client.stop())
+
+    def _stop_finished(_t=None):
+        stop_done.set()
+
+    stop_task.add_done_callback(_stop_finished)
     try:
-        # stop() 加 30s 硬超时（9-23 批次3）：不再 await wait_for(client.stop())——
-        # Pyrogram stop() 内部同步阻塞时会卡住 event loop，wait_for 的超时回调
-        # 不触发，worker 协程静默冻死（23:00 事故：3 worker 全冻结在 stop()）。
-        # 改为 create_task + Event 监听：超时后放弃等待，直接返回 False，
-        # 让 watchdog 走"重连失败→任务进失败列表"路径，worker 继续活着。
-        # 绝不在 stop() 未确认完成时执行 start()——迟到的 stop() 完成时会
-        # 把 start() 建立的新连接杀掉（memory: stop() 等所有进行中操作结束）。
-        logger.warning("Client auto-reconnect: stop()...")
-        stop_done = asyncio.Event()
-        stop_task = asyncio.create_task(client.stop())
-
-        def _stop_finished(_t=None):
-            stop_done.set()
-
-        stop_task.add_done_callback(_stop_finished)
+        await asyncio.wait_for(stop_done.wait(), timeout=30)
         try:
-            await asyncio.wait_for(stop_done.wait(), timeout=30)
-            # stop() 在 30s 内正常结束（可能含异常，在 task 里捕获）
-            try:
-                stop_task.result()
-            except Exception as e:
-                logger.warning(f"client.stop() during reconnect failed (continuing): {e}")
-                client.is_connected = False
-                _force_release_session_lock(client)
-        except asyncio.TimeoutError:
-            logger.error(
-                "client.stop() not finished within 30s (hard timeout) — "
-                "abandoning reconnect, returning False (workers stay alive)"
-            )
-            # 不 cancel stop_task（Pyrogram 会吞 CancelledError，cancel 不掉还
-            # 会污染日志）。让它留在后台，is_connected 强制置 False。
-            client.is_connected = False
-            _force_release_session_lock(client)
-            return False  # 关键：不执行 start()，避免迟到 stop() 杀新连接
+            stop_task.result()
         except Exception as e:
-            # Event.wait 被取消等意外情况——同样放弃，不碰 start()
-            logger.error(f"reconnect stop-phase interrupted: {e}, abandoning")
+            logger.warning(f"client.stop() during reconnect failed (continuing): {e}")
             client.is_connected = False
             _force_release_session_lock(client)
-            return False
+    except asyncio.TimeoutError:
+        logger.error(
+            "client.stop() not finished within 30s (hard timeout) — "
+            "abandoning reconnect, returning False (workers stay alive)"
+        )
+        _pending_stop_task = stop_task
+        client.is_connected = False
+        _force_release_session_lock(client)
+        return False  # 关键：不执行 start()，避免迟到 stop() 杀新连接
+    except Exception as e:
+        logger.error(f"reconnect stop-phase interrupted: {e}, abandoning")
+        if not stop_task.done():
+            _pending_stop_task = stop_task
+        client.is_connected = False
+        _force_release_session_lock(client)
+        return False
 
-        # start() 加 30s 超时 — 防止 start() 在未清理干净的 session 上 hang
-        # 9-23 批次3：start() 同样用 Event 硬超时（与 stop() 同款防护）
-        logger.warning("Client auto-reconnect: start()...")
-        start_done = asyncio.Event()
-        start_task = asyncio.create_task(client.start())
+    logger.warning("Client auto-reconnect: start()...")
+    start_done = asyncio.Event()
+    start_task = asyncio.create_task(client.start())
 
-        def _start_finished(_t=None):
-            start_done.set()
+    def _start_finished(_t=None):
+        start_done.set()
 
-        start_task.add_done_callback(_start_finished)
+    start_task.add_done_callback(_start_finished)
+    try:
+        await asyncio.wait_for(start_done.wait(), timeout=30)
         try:
-            await asyncio.wait_for(start_done.wait(), timeout=30)
-            try:
-                start_task.result()
-            except asyncio.TimeoutError:
-                raise
-            except Exception as e:
-                error_str = str(e)
-                if "database is locked" in error_str:
-                    # 二次锁清理后重试一次
-                    logger.warning("client.start() failed with database is locked, forcing release and retrying...")
-                    _force_release_session_lock(client)
-                    retry_done = asyncio.Event()
-                    retry_task = asyncio.create_task(client.start())
-                    retry_task.add_done_callback(lambda _t: retry_done.set())
-                    try:
-                        await asyncio.wait_for(retry_done.wait(), timeout=30)
-                        retry_task.result()
-                        logger.success("Client reconnected successfully on retry — fresh TCP session established")
-                        _client_conn_errors["count"] = 0
-                        return True
-                    except Exception as e2:
-                        logger.error(f"client.start() retry also failed: {e2}")
-                        return False
-                logger.error(f"client.start() during reconnect failed: {e}")
-                return False
-            logger.success("Client reconnected successfully — fresh TCP session established")
-            _client_conn_errors["count"] = 0
-            return True
+            start_task.result()
         except asyncio.TimeoutError:
-            logger.error(
-                "client.start() not finished within 30s (hard timeout) — "
-                "abandoning reconnect, returning False"
-            )
+            raise
+        except Exception as e:
+            error_str = str(e)
+            if "database is locked" in error_str:
+                logger.warning("client.start() failed with database is locked, forcing release and retrying...")
+                _force_release_session_lock(client)
+                retry_done = asyncio.Event()
+                retry_task = asyncio.create_task(client.start())
+                retry_task.add_done_callback(lambda _t: retry_done.set())
+                try:
+                    await asyncio.wait_for(retry_done.wait(), timeout=30)
+                    retry_task.result()
+                    logger.success("Client reconnected successfully on retry — fresh TCP session established")
+                    runtime.reset_conn_errors()
+                    return True
+                except Exception as e2:
+                    logger.error(f"client.start() retry also failed: {e2}")
+                    return False
+            logger.error(f"client.start() during reconnect failed: {e}")
             return False
+        logger.success("Client reconnected successfully — fresh TCP session established")
+        runtime.reset_conn_errors()
+        return True
+    except asyncio.TimeoutError:
+        logger.error(
+            "client.start() not finished within 30s (hard timeout) — "
+            "abandoning reconnect, returning False"
+        )
+        return False
+
+
+async def _reconnect_client() -> bool:
+    """Single-Flight reconnect entry point (M-07).
+
+    Concurrent callers share the exact same in-flight reconnect task via
+    asyncio.shield() instead of running back-to-back stop()/start() cycles.
+    """
+    global _reconnect_inflight_task
+    if _reconnect_inflight_task is not None and not _reconnect_inflight_task.done():
+        logger.debug("Reconnect already in-flight — awaiting shared Single-Flight result")
+        return await asyncio.shield(_reconnect_inflight_task)
+
+    task = asyncio.create_task(_do_reconnect_client())
+    _reconnect_inflight_task = task
+    try:
+        return await asyncio.shield(task)
     finally:
-        _client_reconnecting["active"] = False
+        if _reconnect_inflight_task is task and task.done():
+            _reconnect_inflight_task = None
 
 
 def _force_release_session_lock(client):
-    """强制释放 Pyrogram session SQLite 锁。
+    """Safely release Pyrogram session TCP & SQLite handles without deleting SQLite files (M-07).
 
-    stop() 超时被 cancel 时，Pyrogram 内部的 SQLite transaction 不会被回滚，
-    EXCLUSIVE 锁残留在 SQLite 连接上。清理方法：
-    1. 关闭 storage 的 SQLite 连接（client.storage.conn）
-    2. 关闭 MTProto session 的 TCP 连接（client.session）
-    3. 删除 -journal 文件（SQLite WAL/journal 残留）
-    4. 重置 client 内部状态，强制 start() 重新打开 DB
+    1. Close MTProto session TCP connection first (unblocks hung stop_task)
+    2. Rollback & close storage SQLite connection (prevents 'database is locked')
+    3. Reset client flags so next start() re-opens cleanly
     """
-    import os
     try:
-        # 1. 关闭 storage 的 SQLite 连接 — 这才是持有锁的对象
-        storage = getattr(client, "storage", None)
-        if storage and getattr(storage, "conn", None):
-            try:
-                storage.conn.close()
-                logger.info("Closed storage SQLite connection")
-            except Exception:
-                pass
-            storage.conn = None
-        # 2. 关闭 MTProto session 的 TCP 连接
+        # 1. Close MTProto session TCP connection first to help unblock any hung stop()
         session = getattr(client, "session", None)
         if session:
             try:
-                # Session.stop() 会关 connection，但可能 hang，用 disconnect
                 conn = getattr(session, "connection", None)
                 if conn:
                     try:
@@ -1697,14 +1755,22 @@ def _force_release_session_lock(client):
             except Exception:
                 pass
             client.session = None
-        # 3. 删除 journal 文件
-        session_path = os.path.join(app.session_file_path, "media_downloader.session")
-        for suffix in ["-journal", "-wal", "-shm"]:
-            f = session_path + suffix
-            if os.path.exists(f):
-                os.remove(f)
-                logger.info(f"Removed stale SQLite file: {f}")
-        # 4. 重置 client 内部状态
+
+        # 2. Rollback and close storage SQLite connection (holds EXCLUSIVE lock)
+        storage = getattr(client, "storage", None)
+        if storage and getattr(storage, "conn", None):
+            try:
+                storage.conn.rollback()
+            except Exception:
+                pass
+            try:
+                storage.conn.close()
+                logger.info("Closed storage SQLite connection")
+            except Exception:
+                pass
+            storage.conn = None
+
+        # 3. Reset client internal flags for clean restart
         client.is_initialized = False
         client.is_connected = False
         logger.info("Reset client session/storage/flags for clean restart")
@@ -1712,122 +1778,72 @@ def _force_release_session_lock(client):
         logger.warning(f"Failed to release session lock: {e}")
 
 
-async def _wait_for_reconnect_result(timeout: float = 45.0) -> bool:
-    """Bounded-wait for an in-flight reconnect to finish and report its result.
+async def _maybe_reconnect_client(force=False) -> bool:
+    """Check if consecutive connection errors warrant a Single-Flight client reconnect (M-07)."""
+    if _reconnect_inflight_task is not None and not _reconnect_inflight_task.done():
+        logger.debug("Reconnect already in progress — sharing Single-Flight result")
+        return await asyncio.shield(_reconnect_inflight_task)
 
-    9-23 fix (0916-29 误判): two tasks watchdog-cancelled in the same second —
-    the first starts the reconnect, the second gets "already in progress,
-    skipping" → immediate False → task moved to failed while the reconnect
-    actually SUCCEEDED 260ms later. Returning False immediately permanently
-    discards recoverable tasks. This helper polls the in-flight reconnect
-    (and client connection state) for up to `timeout` seconds before giving up.
-    """
-    deadline = time.time() + timeout
-    while time.time() < deadline:
-        if not _client_reconnecting["active"]:
-            # In-flight reconnect finished — report actual connection state
-            client = _main_client_ref.get("client")
-            if client and getattr(client, "is_connected", False):
-                return True
-            # Reconnect finished but client still down — one more attempt
-            return await _maybe_reconnect_client(force=True)
-        await asyncio.sleep(2)
-    # Timeout waiting — final state check
-    client = _main_client_ref.get("client")
-    return bool(client and getattr(client, "is_connected", False))
-
-
-async def _maybe_reconnect_client(force=False):
-    """Check if consecutive connection errors warrant a client reconnect.
-
-    Returns True if client is currently connected (either was already connected,
-    or reconnect succeeded). Returns False if reconnect failed or was skipped.
-
-    Args:
-        force: If True, skip cooldown check (used by watchdog cancel which
-               has already determined the connection is dead).
-    """
-    if _client_conn_errors["count"] < _CLIENT_RECONNECT_THRESHOLD and not force:
-        # Below threshold and not forced — assume client is fine
+    if runtime.client_conn_errors["count"] < _CLIENT_RECONNECT_THRESHOLD and not force:
         return True
 
-    if _client_reconnecting["active"]:
-        logger.debug("Reconnect already in progress, skipping")
-        # Another reconnect is in progress — wait for it to finish, then check result
-        # Can't wait here (would block), so return False to be safe
-        # Caller will move task to failed, which is correct — task can be retried later
-        return False
     now = time.time()
     if not force and now - _client_last_reconnect["time"] < _CLIENT_RECONNECT_COOLDOWN:
         logger.debug(
             f"Reconnect cooldown active ({int(_CLIENT_RECONNECT_COOLDOWN - (now - _client_last_reconnect['time']))}s remaining), skipping"
         )
-        # In cooldown — don't reconnect, but check if client is still connected
-        client = _main_client_ref.get("client")
+        client = runtime.main_client
         if client and getattr(client, "is_connected", False):
             return True
         return False
 
     logger.warning(
-        f"Client connection errors reached {_client_conn_errors['count']} "
+        f"Client connection errors reached {runtime.client_conn_errors['count']} "
         f"(threshold {_CLIENT_RECONNECT_THRESHOLD}) — triggering auto-reconnect"
     )
     _client_last_reconnect["time"] = now
     success = await _reconnect_client()
     if not success:
-        # Reconnect failed — retry sooner (60s instead of full cooldown)
         _client_last_reconnect["time"] = now - _CLIENT_RECONNECT_COOLDOWN + 60
         return False
     return True
 
 
 async def _throttle_restart_loop(client):
-    """9-24 S1+ 静默限速超时重启器（用户方案第 2 条）。
+    """9-24 S1+ 静默限速超时重启器（S-06 + M1 + M-07 修复版）。
 
     每 10 分钟检查一次全局下载进度：
-    - 有下载中任务 且 全局无进度 ≥ 24h → 断开重连一次（等效手动重启节点）
-    - 重连后仍有进度 → 计数清零；连续 3 次无效 → 停止自动重启，仅告警
+    - 使用 download_stat.has_active_download() 判活跃（排除暂停/取消任务）
+    - 有真实活跃任务 且 全局无进度 >= 24h → 走 Single-Flight _reconnect_client()
+    - 任何进度回调都会经 runtime.record_progress() 同步清零 restarts
     """
-    from module.download_stat import get_download_result
-
     # 启动时初始化基线（避免容器重启后立即误判"无进度 24h"）
-    while _throttle_state["last_progress"] == 0.0:
+    while app.is_running and runtime.throttle_state["last_progress"] == 0.0:
         await asyncio.sleep(60)
-    while True:
+    while app.is_running:
         try:
             await asyncio.sleep(600)  # 10 分钟检查周期
-            # 只在有活跃下载任务时计时（队列空了不算限速）
-            dr = get_download_result()
-            active = 0
-            for _chat, msgs in dr.items():
-                for _mid, v in msgs.items():
-                    if 0 < v.get("down_byte", 0) < v.get("total_size", 0):
-                        active += 1
-                        break
-                if active:
-                    break
-            if not active:
-                # 无活跃任务：重置计时基线，防止"下完了挂一整天"误触发
-                _throttle_state["last_progress"] = time.time()
+            if not has_active_download():
+                # 无真实活跃任务（全部完成/暂停/取消）：重置计时基线
+                runtime.throttle_state["last_progress"] = time.time()
                 continue
-            silent = time.time() - _throttle_state["last_progress"]
+            silent = time.time() - runtime.throttle_state["last_progress"]
             if silent < _THROTTLE_RESTART_AFTER:
                 continue
-            if _throttle_state["restarts"] >= _THROTTLE_RESTART_MAX:
+            if runtime.throttle_state["restarts"] >= _THROTTLE_RESTART_MAX:
                 logger.warning(
                     f"Throttle-restart: silent {int(silent/3600)}h, "
-                    f"{_throttle_state['restarts']} restarts already tried without "
+                    f"{runtime.throttle_state['restarts']} restarts already tried without "
                     f"progress — manual node change suggested (no more auto-restarts)"
                 )
                 continue
             logger.warning(
                 f"Throttle-restart: no download progress for {int(silent/3600)}h "
-                f"({active} active tasks) — restarting node connection "
-                f"(attempt {_throttle_state['restarts'] + 1}/{_THROTTLE_RESTART_MAX})"
+                f"— restarting node connection "
+                f"(attempt {runtime.throttle_state['restarts'] + 1}/{_THROTTLE_RESTART_MAX})"
             )
-            _throttle_state["restarts"] += 1
-            # 重连前把基线推到现在，防止重连失败后立即再触发
-            _throttle_state["last_progress"] = time.time()
+            runtime.throttle_state["restarts"] += 1
+            runtime.throttle_state["last_progress"] = time.time()
             ok = await _reconnect_client()
             if ok:
                 logger.success(
@@ -1850,73 +1866,16 @@ async def stop_server(client: pyrogram.Client):
 
 def main():
     """Main function"""
-    # ── Patch A: Increase TCP timeout to 900s (15 min) ──
-    # Pyrogram default TCP.TIMEOUT=10s causes reconnect storms when TG throttles
-    # downloads — each chunk request waits >10s for a response, triggering
-    # connection teardown + MTProto re-handshake, producing massive upload traffic.
-    # Xray proxy has no idle timeout, so 900s is safe.
-    from pyrogram.connection.transport.tcp import TCP as _TCP
-    _TCP.TIMEOUT = 900
-    logger.info(f"Patched TCP.TIMEOUT: 10s -> {_TCP.TIMEOUT}s")
+    # M2: Apply all Pyrogram patches once before any Client instantiation
+    apply_pyrogram_patches(tcp_timeout=900)
 
-    # ── Patch B: Swallow ChannelInvalid in Message._parse ──
-    # When a monitored channel has messages that reply to messages in another
-    # channel the user account can't access, Pyrogram's Message._parse tries
-    # to fetch reply_to_message via client.get_messages → resolve_peer →
-    # channels.GetChannels, which throws ChannelInvalid. This kills the entire
-    # message_parser call in the dispatcher, so the update is silently dropped
-    # and our NewMessage handler never fires — the download never starts.
-    # Fix: wrap Message._parse so that on ChannelInvalid, we retry with a
-    # client wrapper that returns None for inaccessible reply targets.
-    from pyrogram.types import Message as _PMsg
-    try:
-        from pyrogram.errors import ChannelInvalid as _ChannelInvalidErr
-    except ImportError:
-        # Fallback for forks where ChannelInvalid is under subpackage
-        from pyrogram.errors.exceptions.bad_request_400 import ChannelInvalid as _ChannelInvalidErr
-
-    _orig_msg_parse = _PMsg._parse
-
-    class _SafeReplyClient:
-        """Pass-through client that swallows ChannelInvalid in reply fetches."""
-        def __init__(self, client):
-            self._client = client
-
-        async def get_messages(self, *a, **kw):
-            try:
-                return await self._client.get_messages(*a, **kw)
-            except _ChannelInvalidErr:
-                return None
-
-        async def get_stories(self, *a, **kw):
-            try:
-                return await self._client.get_stories(*a, **kw)
-            except _ChannelInvalidErr:
-                return None
-
-        async def get_forum_topics_by_id(self, *a, **kw):
-            try:
-                return await self._client.get_forum_topics_by_id(*a, **kw)
-            except _ChannelInvalidErr:
-                return None
-
-        def __getattr__(self, name):
-            return getattr(self._client, name)
-
-    async def _safe_msg_parse(client, *args, **kwargs):
-        try:
-            return await _orig_msg_parse(client, *args, **kwargs)
-        except _ChannelInvalidErr:
-            logger.warning(
-                "ChannelInvalid in Message._parse — "
-                "retrying without reply_to_message"
-            )
-            return await _orig_msg_parse(
-                _SafeReplyClient(client), *args, **kwargs
-            )
-
-    _PMsg._parse = _safe_msg_parse
-    logger.info("Patched Message._parse: ChannelInvalid no longer drops updates")
+    # M1: Register shared runtime references & callbacks before creating client
+    runtime.app = app
+    runtime.loop = app.loop
+    runtime.register_callbacks(
+        set_worker_target=_worker_pool_set_target,
+        maybe_reconnect_client=_maybe_reconnect_client,
+    )
 
     tasks = []
     client = HookClient(
@@ -1924,18 +1883,16 @@ def main():
         proxy=app.proxy, workdir=app.session_file_path,
         start_timeout=app.start_timeout, no_updates=False,
     )
+    runtime.main_client = client
     try:
         app.pre_run()
         _cleanup_stale_temp_files()
         init_web(app)
         set_max_concurrent_transmissions(client, app.max_concurrent_transmissions)
         app.loop.run_until_complete(start_server(client))
-        # Create queue AFTER event loop is running to ensure it binds to the
-        # correct loop. Creating asyncio.Queue at module import time (before
-        # loop starts) can cause put/get to use different loop references,
-        # resulting in workers never receiving items.
         global queue, _live_workers
         queue = asyncio.Queue()
+        runtime.queue = queue
         logger.success(_t("Successfully started (Press Ctrl+C to stop)"))
         app.loop.create_task(download_all_chat(client))
         # Worker 数量 = max_download_task，物理上限制并发

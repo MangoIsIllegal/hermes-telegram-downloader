@@ -6,6 +6,7 @@ import os
 import secrets
 import struct
 import time
+from collections import deque
 from copy import deepcopy
 from datetime import datetime
 from functools import wraps
@@ -37,8 +38,13 @@ from module.app import (
     UploadProgressStat,
     UploadStatus,
 )
-from module.download_stat import get_download_result
+from module.download_stat import (
+    get_download_result,
+    snapshot_download_result,
+    snapshot_failed_downloads,
+)
 from module.language import Language, _t
+from module.patches.pyrogram_patches import HookClient, HookSession
 from module.send_media_group_v2 import cache_media, send_media_group_v2
 from utils.format import (
     create_progress_bar,
@@ -50,7 +56,7 @@ from utils.meta_data import MetaData
 
 _mimetypes = MimeTypes()
 _mimetypes.readfp(StringIO(mime_types))
-_download_cache = Cache(1024 * 1024 * 1024)
+_download_cache = Cache(10000)
 
 
 def remove_download_cache(chat_id, message_id):
@@ -832,7 +838,7 @@ async def forward_multi_media(
 
             for it in media_group:
                 node.media_group_ids[message.media_group_id][it.id] = None
-                node.upload_status[message.id] = None
+                node.upload_status.setdefault(it.id, None)
 
         if not node.media_group_ids[message.media_group_id][message.id]:
             node.upload_status[message.id] = UploadStatus.Uploading
@@ -918,8 +924,7 @@ async def proc_cache_forward(
                     check_download_status
                     and download_status == DownloadStatus.Downloading
                 )
-                or upload_status == UploadStatus.Uploading
-                or upload_status == UploadStatus.SkipUpload
+                or upload_status in (None, UploadStatus.Uploading, UploadStatus.SkipUpload)
             ):
                 return ForwardStatus.CacheForward
 
@@ -978,16 +983,15 @@ def record_download_status(func):
         file_formats: dict,
         node: TaskNode,
     ):
-        if _download_cache[(node.chat_id, message.id)] is DownloadStatus.Downloading:
+        cache_key = (node.chat_id, message.id)
+        if _download_cache[cache_key] is DownloadStatus.Downloading:
             return DownloadStatus.Downloading, None, ""
 
-        _download_cache[(node.chat_id, message.id)] = DownloadStatus.Downloading
-
-        status, file_name, error_message = await func(client, message, media_types, file_formats, node)
-
-        _download_cache[(node.chat_id, message.id)] = status
-
-        return status, file_name, error_message
+        _download_cache[cache_key] = DownloadStatus.Downloading
+        try:
+            return await func(client, message, media_types, file_formats, node)
+        finally:
+            remove_download_cache(node.chat_id, message.id)
 
     return inner
 
@@ -1036,12 +1040,6 @@ async def report_bot_forward_status(
 
 _report_lock = asyncio.Lock()
 
-# Bot connection error tracking — when consecutive connection errors reach
-# _BOT_RECONNECT_THRESHOLD, bot.py's update_reply_message loop will trigger
-# a bot stop+start reconnect. Reset on successful report.
-_bot_conn_errors = {"count": 0}
-_BOT_RECONNECT_THRESHOLD = 20
-
 # Unified FloodWait cooldown shared across edit_message, download_media,
 # upload, and pending consumer. Any handler that catches FloodWait updates
 # this so all other components know to pause.
@@ -1066,17 +1064,9 @@ async def report_bot_status(
     """see _report_bot_status"""
     try:
         async with _report_lock:
-            result = await _report_bot_status(client, node, immediate_reply)
-        # Success — reset connection error counter
-        _bot_conn_errors["count"] = 0
-        return result
+            return await _report_bot_status(client, node, immediate_reply)
     except Exception as e:
-        err_str = str(e)
-        if "Connection lost" in err_str or "OSError" in err_str or "TimeoutError" in err_str or "socket" in err_str.lower():
-            _bot_conn_errors["count"] += 1
-            logger.warning(f"bot connection error #{_bot_conn_errors['count']}: {e}")
-        else:
-            logger.debug(f"{e}")
+        logger.debug(f"{e}")
 
 
 async def _report_bot_status(
@@ -1132,7 +1122,7 @@ async def _report_bot_status(
             )
 
         download_result_str = ""
-        download_result = get_download_result()
+        download_result = snapshot_download_result()
         if node.chat_id in download_result:
             messages = download_result[node.chat_id]
             for idx, value in messages.items():
@@ -1144,7 +1134,11 @@ async def _report_bot_status(
                     continue
 
                 temp_file_name = os.path.basename(value["file_name"])
-                progress = int(value["down_byte"] / value["total_size"] * 100)
+                progress = (
+                    int(value["down_byte"] / value["total_size"] * 100)
+                    if value["total_size"] > 0
+                    else 0
+                )
                 download_result_str += (
                     f" ├─ 🆔 {_t('Message ID')}: {idx}\n"
                     f" │   ├─ 📁 : {temp_file_name}\n"
@@ -1165,7 +1159,11 @@ async def _report_bot_status(
                 continue
 
             temp_file_name = truncate_filename(os.path.basename(value.file_name), 10)
-            progress = int(value.upload_size / value.total_size * 100)
+            progress = (
+                int(value.upload_size / value.total_size * 100)
+                if value.total_size > 0
+                else 0
+            )
             upload_result_str += (
                 f" ├─ 🆔 {_t('Message ID')}: {idx}\n"
                 f" │   ├─ 📁 : {temp_file_name}\n"
@@ -1181,7 +1179,6 @@ async def _report_bot_status(
         # Build completed files list
         completed_files_str = ""
         failed_files_str = ""
-        download_result = get_download_result()
         if node.chat_id in download_result:
             for idx, value in download_result[node.chat_id].items():
                 task_id = value.get("task_id", "")
@@ -1190,10 +1187,10 @@ async def _report_bot_status(
                     fsize = format_byte(value["total_size"])
                     completed_files_str += f"  • {fname} ({fsize})\n"
         # Build failed files list with error reasons (from _failed_downloads)
+        failed_snapshot = snapshot_failed_downloads() if node.failed_download_task > 0 else []
         if node.failed_download_task > 0:
             try:
-                from module.download_stat import get_failed_downloads
-                for f in get_failed_downloads():
+                for f in failed_snapshot:
                     f_task_id = str(f.get("task_id", ""))
                     if f_task_id == str(node.task_id) or f_task_id == str(node.task_id_display):
                         fname = os.path.basename(f.get("file_name", ""))
@@ -1225,7 +1222,7 @@ async def _report_bot_status(
                     # 未完成的不算 skipped — 可能是正在下载或恢复中
         if node.failed_download_task > 0:
             try:
-                for f in get_failed_downloads():
+                for f in failed_snapshot:
                     f_tid = str(f.get("task_id", ""))
                     if f_tid == str(node.task_id) or f_tid == str(node.task_id_display):
                         actual_failed += 1
@@ -1295,7 +1292,6 @@ async def _report_bot_status(
             if not immediate_reply:
                 total = 0
                 weighted = 0
-                download_result = get_download_result()
                 if node.chat_id in download_result:
                     for idx, value in download_result[node.chat_id].items():
                         tid = str(value.get("task_id", ""))
@@ -1314,13 +1310,18 @@ async def _report_bot_status(
                                                       # if edit fails (FloodWait etc.) we don't
                                                       # retry the same bucket on next poll
             try:
-                await client.edit_message_text(
-                    node.from_user_id,
-                    node.reply_message_id,
-                    new_msg_str,
-                    parse_mode=pyrogram.enums.ParseMode.MARKDOWN,
+                await asyncio.wait_for(
+                    client.edit_message_text(
+                        node.from_user_id,
+                        node.reply_message_id,
+                        new_msg_str,
+                        parse_mode=pyrogram.enums.ParseMode.MARKDOWN,
+                    ),
+                    timeout=30,
                 )
                 node.last_edit_msg = new_msg_str
+            except asyncio.TimeoutError:
+                logger.warning("edit_message_text timed out after 30s")
             except pyrogram.errors.exceptions.flood_420.FloodWait as e:
                 wait_seconds = e.value
                 wait_hours = wait_seconds / 3600
@@ -1340,18 +1341,73 @@ async def _report_bot_status(
                 logger.debug(f"edit_message_text failed: {e}")
 
 
+class _ResizableSemaphore:
+    """Asyncio semaphore wrapper whose concurrency limit can be adjusted in-place
+    on the event loop thread without replacing the object held by in-flight tasks."""
+
+    def __init__(self, limit: int):
+        self._limit = max(1, int(limit))
+        self._in_use = 0
+        self._waiters: deque = deque()
+
+    def _wake_up_next(self):
+        while self._waiters and self._in_use < self._limit:
+            waiter = self._waiters.popleft()
+            if not waiter.done():
+                waiter.set_result(None)
+                return
+
+    def set_limit(self, new_limit: int):
+        self._limit = max(1, int(new_limit))
+        woken = 0
+        while self._waiters and (self._in_use + woken) < self._limit:
+            waiter = self._waiters.popleft()
+            if not waiter.done():
+                waiter.set_result(None)
+                woken += 1
+
+    async def acquire(self):
+        while self._in_use >= self._limit:
+            fut = asyncio.get_running_loop().create_future()
+            self._waiters.append(fut)
+            try:
+                await fut
+            except BaseException:
+                if not fut.done():
+                    fut.cancel()
+                elif not fut.cancelled():
+                    self._wake_up_next()
+                raise
+        self._in_use += 1
+        return True
+
+    def release(self):
+        self._in_use = max(0, self._in_use - 1)
+        self._wake_up_next()
+
+    async def __aenter__(self):
+        await self.acquire()
+        return self
+
+    async def __aexit__(self, exc_type, exc, tb):
+        self.release()
+
+
 def set_max_concurrent_transmissions(
     client: pyrogram.Client, max_concurrent_transmissions: int
 ):
-    """Set maximum concurrent transmissions"""
-    if getattr(client, "max_concurrent_transmissions", None):
-        client.max_concurrent_transmissions = max_concurrent_transmissions
-        client.save_file_semaphore = asyncio.Semaphore(
-            client.max_concurrent_transmissions
-        )
-        client.get_file_semaphore = asyncio.Semaphore(
-            client.max_concurrent_transmissions
-        )
+    """Set maximum concurrent transmissions (must be called on the client's event loop thread)."""
+    if getattr(client, "max_concurrent_transmissions", None) is not None:
+        limit = max(1, int(max_concurrent_transmissions))
+        client.max_concurrent_transmissions = limit
+        if isinstance(getattr(client, "save_file_semaphore", None), _ResizableSemaphore):
+            client.save_file_semaphore.set_limit(limit)
+        else:
+            client.save_file_semaphore = _ResizableSemaphore(limit)
+        if isinstance(getattr(client, "get_file_semaphore", None), _ResizableSemaphore):
+            client.get_file_semaphore.set_limit(limit)
+        else:
+            client.get_file_semaphore = _ResizableSemaphore(limit)
 
 
 async def fetch_message(client: pyrogram.Client, message: pyrogram.types.Message):
@@ -1585,102 +1641,8 @@ async def update_upload_stat(
 
 
 # pylint: enable=W0201
-class HookSession(pyrogram.session.Session):
-    """Hook Session"""
-
-    def start_timeout(self: pyrogram.session.Session, start_timeout: int):
-        """
-        Set the start timeout for the session.
-
-        Args:
-            start_timeout (int): The start timeout value in seconds.
-
-        Returns:
-            None
-        """
-        self.START_TIMEOUT = start_timeout
-
-
-# pylint: disable=all
-class HookClient(pyrogram.Client):
-    """Hook Client"""
-
-    # pylint: disable=R0901
-    START_TIME_OUT = 60
-
-    def __init__(self, name: str, **kwargs):
-        if "start_timeout" in kwargs:
-            value = kwargs.get("start_timeout")
-            if value:
-                self.START_TIME_OUT = value
-            kwargs.pop("start_timeout")
-
-        super().__init__(name, **kwargs)
-
-    async def connect(
-        self,
-    ) -> bool:
-        """
-        Connects the client to the server.
-
-        Returns:
-            bool: True if the client successfully
-                connects to the server, False otherwise.
-
-        Raises:
-            ConnectionError: If the client is already connected.
-
-        """
-        if self.is_connected:  # type: ignore
-            raise ConnectionError("Client is already connected")
-
-        await self.load_session()
-
-        self.session = HookSession(
-            self,
-            await self.storage.dc_id(),
-            await self.storage.auth_key(),
-            await self.storage.test_mode(),
-        )
-        self.session.start_timeout(self.START_TIME_OUT)
-
-        await self.session.start()
-
-        self.is_connected = True
-
-        return bool(await self.storage.user_id())
-
-    async def start(self):
-        """
-        Starts the client by performing necessary initialization steps.
-
-        Returns:
-            The initialized client instance.
-        """
-        is_authorized = await self.connect()
-
-        try:
-            if not is_authorized:
-                await self.authorize()
-
-            if not await self.storage.is_bot() and self.takeout:
-                self.takeout_id = (
-                    await self.invoke(
-                        pyrogram.raw.functions.account.InitTakeoutSession()
-                    )
-                ).id
-                logger.warning(f"Takeout session {self.takeout_id} initiated")
-
-            await self.invoke(pyrogram.raw.functions.updates.GetState())
-        except (Exception, KeyboardInterrupt):
-            await self.disconnect()
-            raise
-        else:
-            self.me = await self.get_me()
-            await self.initialize()
-            await self.dispatcher.start()
-
-            return self
+# HookSession / HookClient are centralized in module.patches.pyrogram_patches (M2)
+# and re-exported at module top level for backwards compatibility.
 
 
 # pylint: disable=R0914,R0913
@@ -1745,77 +1707,3 @@ async def forward_messages(
 
     return types.List(forwarded_messages) if is_iterable else forwarded_messages[0]
 
-
-# ============================================================
-# pyrogram handle_download 断点保留补丁（2026-09-22）
-# 原版在 except BaseException 里 os.remove(temp_file_path)：
-# watchdog cancel / 网络异常 / 引用过期都会把已下载的 .temp 删掉，
-# 394MB+408MB 进度就是这么蒸发的。改为保留 .temp 供断点续传。
-# ============================================================
-def _patch_pyrogram_handle_download():
-    import os as _os
-    from io import BytesIO as _BytesIO
-    import asyncio as _asyncio
-    import re as _re
-
-    from pyrogram.client import Client as _Client
-    from pyrogram.errors import FloodWait as _FloodWait, FloodPremiumWait as _FloodPremiumWait
-
-    if getattr(_Client.handle_download, "_tgdown_resume_patch", False):
-        return  # 已打补丁
-
-    async def handle_download_keep_temp(self, packet):
-        file_id, directory, file_name, in_memory, file_size, progress, progress_args = packet
-
-        _os.makedirs(directory, exist_ok=True) if not in_memory else None
-        temp_file_path = _os.path.abspath(
-            _re.sub("\\\\", "/", _os.path.join(directory, file_name))
-        ) + ".temp"
-        # 9-22 修复：.temp 已有数据时用 "r+b"（从位置 0 覆盖写，语义等价
-        # 但不截断尾部）—— get_file 异常时至少保住已下载的字节。
-        # "wb" 是 606MB 断点被清零的元凶。
-        if not in_memory and _os.path.exists(temp_file_path) and _os.path.getsize(temp_file_path) > 0:
-            file = open(temp_file_path, "r+b")
-        else:
-            file = _BytesIO() if in_memory else open(temp_file_path, "wb")
-
-        try:
-            async for chunk in self.get_file(file_id, file_size, 0, 0, progress, progress_args):
-                file.write(chunk)
-        except BaseException as e:
-            if not in_memory:
-                try:
-                    file.close()
-                except Exception:
-                    pass
-                # ★ 核心差异：保留 .temp 断点文件，不再 os.remove
-                # （仅当文件是 0 字节空壳时清理，避免垃圾堆积）
-                try:
-                    if _os.path.getsize(temp_file_path) == 0:
-                        _os.remove(temp_file_path)
-                except Exception:
-                    pass
-
-            if isinstance(e, _asyncio.CancelledError):
-                raise e
-
-            if isinstance(e, (_FloodWait, _FloodPremiumWait)):
-                raise e
-
-            return None
-        else:
-            if in_memory:
-                file.name = file_name
-                return file
-            else:
-                file.close()
-                file_path = _os.path.splitext(temp_file_path)[0]
-                import shutil as _shutil
-                _shutil.move(temp_file_path, file_path)
-                return file_path
-
-    handle_download_keep_temp._tgdown_resume_patch = True
-    _Client.handle_download = handle_download_keep_temp
-
-
-_patch_pyrogram_handle_download()

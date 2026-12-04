@@ -323,7 +323,12 @@ class BaseFilter:
 
     def check_type(self, p):
         """Check filter type if is right"""
-        if p[1] is None or p[1] is NoneObj or p[3] is None or p[3] is NoneObj:
+        if (
+            p[1] is None
+            or isinstance(p[1], NoneObj)
+            or p[3] is None
+            or isinstance(p[3], NoneObj)
+        ):
             return
         if isinstance(p[1], str):
             if not isinstance(p[3], str) and not isinstance(p[3], ReString):
@@ -350,9 +355,10 @@ class Filter:
         self.filter.reset()
         self.filter.names = meta_data.data()
 
-    def exec(self, filter_str: str) -> bool:
+    def exec(self, filter_str: str, meta_data: Optional[MetaData] = None) -> bool:
         """Exec filter str"""
-
+        if meta_data is not None:
+            self.set_meta_data(meta_data)
         if self.filter.names:
             res = self.filter.exec(filter_str)
             if isinstance(res, bool):
@@ -361,8 +367,27 @@ class Filter:
         raise ValueError("meta data cannot be empty!")
 
     def check_filter(self, filter_str: str) -> Tuple[bool, Optional[str]]:
-        """check filter str"""
+        """Check filter syntax & types using an isolated sample MetaData."""
+        sample_meta = MetaData(
+            message_date=datetime(2022, 8, 5, 14, 35, 12),
+            message_id=0,
+            message_caption="",
+            media_file_size=0,
+            media_width=0,
+            media_height=0,
+            media_file_name="",
+            media_duration=0,
+            media_type="",
+            file_extension="",
+            sender_id=0,
+            sender_name="",
+            reply_to_message_id=0,
+            message_thread_id=0,
+        )
+        prev_names = self.filter.names.copy()
         try:
-            return not self.exec(filter_str) is None, None
+            return self.exec(filter_str, sample_meta) is not None, None
         except Exception as e:
             return False, str(e)
+        finally:
+            self.filter.names = prev_names
