@@ -38,6 +38,7 @@ from module.download_stat import (
     snapshot_download_result,
 )
 from module.runtime import runtime
+from module.storage import get_storage, get_storage_backend_name
 from utils.format import format_byte
 
 log = logging.getLogger("werkzeug")
@@ -216,6 +217,12 @@ def get_app_version():
     return utils.__version__
 
 
+@_flask_app.route("/get_storage_backend")
+def web_get_storage_backend():
+    """Read-only endpoint returning active storage backend ('file' or 'postgres')."""
+    return jsonify(backend=get_storage_backend_name())
+
+
 @_flask_app.route("/get_max_workers")
 def get_max_workers():
     """Get current max download task count"""
@@ -265,28 +272,71 @@ def get_download_list():
     offset = request.args.get("offset", 0, type=int)
     limit = request.args.get("limit", 0, type=int)
     # Server-side search for completed downloads
-    search = request.args.get("search", "").strip().lower()
+    search = request.args.get("search", "").strip()
 
+    if already_down:
+        records, total = get_storage().list_completed(offset=offset, limit=limit, search=search)
+        result = []
+        for rec in records:
+            chat_id = str(rec.chat_id)
+            idx = str(rec.message_id if rec.message_id is not None else "")
+            task_id = f"{chat_id}_{idx}" if idx else str(rec.effective_task_id)
+            fpath = rec.save_path or rec.file_name or ""
+            chat_title = rec.chat_title or get_chat_title(rec.chat_id)
+            start_time = float(rec.started_at or rec.created_at or 0)
+            end_time = float(rec.completed_at or start_time or 0)
+            created_at = (
+                datetime.datetime.fromtimestamp(start_time).strftime("%m-%d %H:%M:%S")
+                if start_time
+                else ""
+            )
+            ts = end_time if end_time else start_time
+            completed_time = (
+                datetime.datetime.fromtimestamp(ts).strftime("%m-%d %H:%M:%S")
+                if ts
+                else ""
+            )
+            result.append({
+                "task_id": task_id,
+                "chat": chat_id,
+                "chat_title": chat_title,
+                "id": idx,
+                "filename": os.path.basename(fpath) if fpath else f"msg_{idx}",
+                "total_size": format_byte(rec.total_size) if rec.total_size > 0 else "未知",
+                "total_size_bytes": rec.total_size,
+                "download_progress": "100.0",
+                "download_progress_raw": 100.0,
+                "download_speed": "0.00 B/s",
+                "eta": "",
+                "save_path": fpath.replace("\\", "/"),
+                "status": "completed",
+                "phase": "downloading",
+                "start_time": start_time,
+                "end_time": end_time,
+                "created_at": created_at,
+                "completed_time": completed_time,
+                "task_id_display": rec.display_id or task_id,
+            })
+        return jsonify({
+            "tasks": result,
+            "total": total,
+            "offset": offset,
+            "limit": limit,
+        })
+
+    search_lower = search.lower()
     download_result = snapshot_download_result()
+    seen_keys = set()
     result = []
     for chat_id, messages in download_result.items():
         for idx, value in messages.items():
             is_already_down = value["down_byte"] == value["total_size"] and value["total_size"] > 0
 
-            if already_down and not is_already_down:
+            # Hide placeholder entries (total_size==0, down_byte==0) and completed entries
+            if value.get("total_size", 0) == 0 and value.get("down_byte", 0) == 0:
                 continue
-            if not already_down:
-                # Hide placeholder entries (total_size==0, down_byte==0) — these
-                # are created by consumer for pending tasks but aren't actively
-                # downloading yet. Only show tasks with real progress data.
-                if value.get("total_size", 0) == 0 and value.get("down_byte", 0) == 0:
-                    continue
-                # 9-23 性能修复：过滤已完成任务。历史 completed（3500+条）
-                # 常驻内存且 down_byte==total_size，此前全部随本端点吐出
-                # （2.9MB/次、每秒轮询）——WebUI 卡顿与 fail to fetch 元凶。
-                # 已完成列表走 already_down=true 分页端点，此处只回真活跃。
-                if is_already_down:
-                    continue
+            if is_already_down:
+                continue
 
             progress = value.get("progress", 0)
             if not progress and value["total_size"] > 0:
@@ -295,7 +345,7 @@ def get_download_list():
             # Staleness check: if speed hasn't been updated in 3s (no Pyrogram callback), show 0
             import time as _now
             raw_speed = value["download_speed"]
-            if raw_speed > 0 and not is_already_down:
+            if raw_speed > 0:
                 last_update = value.get("end_time", 0)
                 if (_now.time() - last_update) > 3.0:
                     raw_speed = 0
@@ -304,7 +354,7 @@ def get_download_list():
             # ETA calculation (use stale-checked speed)
             eta = ""
             speed = raw_speed
-            if speed > 0 and not is_already_down:
+            if speed > 0:
                 remaining = value["total_size"] - value["down_byte"]
                 eta_seconds = int(remaining / speed)
                 if eta_seconds >= 3600:
@@ -316,48 +366,33 @@ def get_download_list():
 
             # Internal key for operations (stable across restarts)
             task_id = f"{chat_id}_{idx}"
+            seen_keys.add(task_id)
 
-            # Determine status: completed, paused, waiting, or active
-            if is_already_down:
-                status = "completed"
-            elif is_task_paused(task_id) or is_task_paused(value.get("task_id", "")):
+            if is_task_paused(task_id) or is_task_paused(value.get("task_id", "")):
                 status = "paused"
-            elif value.get("total_size", 0) == 0 and value.get("down_byte", 0) == 0:
-                status = "waiting"
             else:
                 status = "active"
 
-            # Phase: 区分 placeholder（消息数据获取中）和真正在下载
-            # total_size<=1 且 down_byte==0 = consumer 刚创建的占位条目
-            # Pyrogram 第一次回调就会覆盖为真实 total_size
             if status == "active" and value.get("total_size", 0) <= 1 and value.get("down_byte", 0) == 0:
                 phase = "fetching"
             else:
                 phase = "downloading"
 
-            # Get chat title from cache
             source_title = value.get("source_chat_title", "")
             if not source_title and value.get("source_chat_id"):
                 source_title = get_chat_title(value["source_chat_id"]) or ""
             chat_title = source_title or get_chat_title(chat_id)
 
-            # Format times
             end_time = value.get("end_time", 0)
             start_time = value.get("start_time", 0)
-            completed_time = ""
             created_at = ""
             if start_time:
                 created_at = datetime.datetime.fromtimestamp(start_time).strftime("%m-%d %H:%M:%S")
-            if is_already_down:
-                ts = end_time if end_time else start_time
-                if ts:
-                    completed_time = datetime.datetime.fromtimestamp(ts).strftime("%m-%d %H:%M:%S")
 
-            # Server-side search filter (by task_id or filename)
-            if search:
+            if search_lower:
                 task_id_display = value.get("task_id_display", "") or task_id
-                searchable = f"{task_id} {task_id_display} {os.path.basename(value['file_name'])}".lower()
-                if search not in searchable:
+                searchable = f"{task_id} {task_id_display} {os.path.basename(value['file_name'])} {chat_title}".lower()
+                if search_lower not in searchable:
                     continue
 
             result.append({
@@ -378,28 +413,52 @@ def get_download_list():
                 "start_time": start_time,
                 "end_time": end_time,
                 "created_at": created_at,
-                "completed_time": completed_time,
+                "completed_time": "",
                 "task_id_display": value.get("task_id_display", "") or task_id,
             })
 
-    # Sort by time: active by start_time (newest first), completed by end_time (newest first)
-    if already_down:
-        result.sort(key=lambda x: x.get("end_time", 0) or x.get("start_time", 0), reverse=True)
-    else:
-        result.sort(key=lambda x: x.get("start_time", 0), reverse=True)
+    # Include storage-level 'fetching' tasks not yet mirrored in _download_result
+    try:
+        for rec in get_storage().list_active():
+            if rec.status != "fetching" or rec.message_id is None:
+                continue
+            ckey = f"{rec.chat_id}_{rec.message_id}"
+            if ckey in seen_keys:
+                continue
+            seen_keys.add(ckey)
+            start_time = float(rec.started_at or rec.created_at or 0)
+            created_at = (
+                datetime.datetime.fromtimestamp(start_time).strftime("%m-%d %H:%M:%S")
+                if start_time
+                else ""
+            )
+            chat_title = rec.chat_title or get_chat_title(rec.chat_id)
+            result.append({
+                "task_id": ckey,
+                "chat": str(rec.chat_id),
+                "chat_title": chat_title,
+                "id": str(rec.message_id),
+                "filename": os.path.basename(rec.file_name) if rec.file_name else "获取文件信息中...",
+                "total_size": format_byte(rec.total_size) if rec.total_size > 0 else "未知",
+                "total_size_bytes": rec.total_size,
+                "download_progress": "0",
+                "download_progress_raw": 0,
+                "download_speed": "0.00 B/s",
+                "eta": "",
+                "save_path": (rec.save_path or rec.file_name or "").replace("\\", "/"),
+                "status": "paused" if rec.is_paused else "active",
+                "phase": "fetching",
+                "start_time": start_time,
+                "end_time": 0,
+                "created_at": created_at,
+                "completed_time": "",
+                "task_id_display": rec.display_id or ckey,
+            })
+    except Exception:
+        pass
 
-    total = len(result)
-
-    # Apply pagination slice (for completed downloads with limit > 0)
-    if already_down and limit > 0:
-        result = result[offset:offset + limit]
-
-    return jsonify(result) if not already_down else jsonify({
-        "tasks": result,
-        "total": total,
-        "offset": offset,
-        "limit": limit,
-    })
+    result.sort(key=lambda x: x.get("start_time", 0), reverse=True)
+    return jsonify(result)
 
 
 @_flask_app.route("/get_failed_downloads")
@@ -473,6 +532,11 @@ def web_check_file_exists():
             break
 
     if not file_path:
+        rec = get_storage().find_task(str(task_id))
+        if rec is not None:
+            file_path = rec.save_path or rec.file_name or ""
+
+    if not file_path:
         return jsonify({"code": "1", "exists": False, "path": "", "filename": ""})
 
     if not _is_safe_download_file(file_path):
@@ -507,6 +571,13 @@ def web_delete_task():
             if composite_key == str(task_id) or str(value.get("task_id", "")) == str(task_id):
                 file_path = value.get("file_name", "")
                 matched_entries.append((chat_id, msg_id))
+
+    if not file_path:
+        rec = get_storage().find_task(str(task_id))
+        if rec is not None:
+            file_path = rec.save_path or rec.file_name or ""
+            if rec.message_id is not None:
+                matched_entries.append((rec.chat_id, rec.message_id))
 
     # Delete local file if requested (S-08: enforce save_path realpath/commonpath + non-symlink whitelist)
     file_deleted = False
@@ -565,6 +636,7 @@ def web_batch_delete():
     # Collect file paths & download_cache keys before deletion
     files_deleted = 0
     files_not_found = 0
+    handled_ids = set()
     task_id_set = {str(tid) for tid in task_ids}
     download_result = snapshot_download_result()
     for chat_id, messages in download_result.items():
@@ -572,6 +644,9 @@ def web_batch_delete():
             composite_key = f"{chat_id}_{msg_id}"
             val_tid = str(value.get("task_id", ""))
             if composite_key in task_id_set or (val_tid and val_tid in task_id_set):
+                handled_ids.add(composite_key)
+                if val_tid:
+                    handled_ids.add(val_tid)
                 remove_download_cache(chat_id, msg_id)
                 if delete_file:
                     file_path = value.get("file_name", "")
@@ -588,17 +663,42 @@ def web_batch_delete():
                         else:
                             files_not_found += 1
 
+    # Also resolve file paths from storage backend (e.g. PG completed records not in _download_result)
+    if delete_file:
+        storage = get_storage()
+        for tid in task_id_set:
+            if tid in handled_ids:
+                continue
+            rec = storage.find_task(tid)
+            if rec is None:
+                continue
+            if rec.message_id is not None:
+                remove_download_cache(rec.chat_id, rec.message_id)
+            file_path = rec.save_path or rec.file_name or ""
+            if file_path:
+                if not _is_safe_download_file(file_path):
+                    logger.warning(f"S-08 blocked batch_delete file outside save_path or symlink: {file_path}")
+                    files_not_found += 1
+                elif os.path.isfile(file_path):
+                    try:
+                        os.remove(file_path)
+                        files_deleted += 1
+                    except Exception:
+                        files_not_found += 1
+                else:
+                    files_not_found += 1
+
     deleted_active = batch_delete_tasks(task_ids)
     deleted_failed = batch_delete_failed(task_ids)
     deleted_pending = batch_remove_tasks(task_ids)
-    if deleted_pending > 0:
+    total = deleted_active + deleted_failed + deleted_pending
+    if total > 0:
         try:
             from module.bot import cleanup_pending_task_memory
             for tid in task_ids:
                 cleanup_pending_task_memory(tid)
         except Exception:
             pass
-    total = deleted_active + deleted_failed + deleted_pending
 
     return jsonify({
         "code": "1",
@@ -626,6 +726,21 @@ def web_retry_task():
     if not task_id:
         return jsonify({"code": "0", "message": "task_id required"})
 
+    # PostgreSQL backend: atomic state-machine transition (failed -> pending), zero fake retry_ tasks
+    storage = get_storage()
+    if storage.backend_name == "postgres":
+        retried = storage.retry_failed(str(task_id))
+        if retried is None:
+            return jsonify({"code": "0", "message": "任务不存在或已在下载队列中"})
+        clear_cancelled_task(
+            retried.composite_key,
+            str(retried.effective_task_id),
+            str(retried.display_id),
+            str(task_id),
+        )
+        return jsonify({"code": "1", "message": "已加入重试队列"})
+
+    # File backend: preserve exact existing retry flow
     # Find the failed entry to get chat_id + msg_id
     failed_list = get_failed_downloads()
     target = None
@@ -681,6 +796,30 @@ def web_batch_retry():
     task_ids = data["task_ids"]
     if not isinstance(task_ids, list):
         return jsonify({"code": "0", "message": "task_ids must be a list"})
+
+    # PostgreSQL backend: direct atomic state-machine transitions (no fake retry_ placeholders)
+    storage = get_storage()
+    if storage.backend_name == "postgres":
+        queued = 0
+        errors = []
+        for task_id in task_ids:
+            retried = storage.retry_failed(str(task_id))
+            if retried is None:
+                errors.append(f"{task_id}: not found or already active")
+                continue
+            clear_cancelled_task(
+                retried.composite_key,
+                str(retried.effective_task_id),
+                str(retried.display_id),
+                str(task_id),
+            )
+            queued += 1
+        return jsonify({
+            "code": "1",
+            "message": f"已加入重试队列 {queued} 个任务" + (f"，{len(errors)} 个失败" if errors else ""),
+            "queued": queued,
+            "errors": errors,
+        })
 
     # M-05(4): Verify _app and event loop are available BEFORE mutating store / writing placeholders
     if not (_app and _app.loop and _app.loop.is_running()):
@@ -995,6 +1134,7 @@ async def _async_retry_download(chat_id, msg_id, from_user_id="", placeholder_ta
             limit=1,
             bot=_bot.bot,
             task_id=_bot.gen_task_id(),
+            task_id_display=get_storage().next_display_id(),
         )
         node.source_chat_id = target_cid
         node.source_message_id = target_msg_id

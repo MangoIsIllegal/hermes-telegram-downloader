@@ -38,6 +38,8 @@ from module.download_stat import (
 )
 from module.filter import Filter
 from module.runtime import runtime
+from module.storage import get_storage
+from module.storage.base import parse_seq_from_display
 from module.task_store import save_task, complete_task, get_running_tasks, update_task_progress, get_pending_tasks, update_download_state
 from module.get_chat_history_v2 import get_chat_history_v2
 from module.language import Language, _t
@@ -323,84 +325,43 @@ class DownloadBot:
             await asyncio.sleep(3)
 
     def _sync_local_tasks_on_startup(self) -> list:
-        """S-02 + S-03: Synchronously restore local persisted task state before starting consumer.
+        """S-02 + S-03 + M3: Synchronously restore persisted task state via StorageBackend.
 
-        Pure local file operations (no network I/O, no sleep):
-        1. Reset ONLY single-message tasks (with message_id/source_message_id) to 'pending'.
-        2. Mark batch tasks ('batch_download', 'forward', or legacy range 'download' without msg_id)
-           as 'interrupted' so they never head-of-line block single-message consumption.
-        3. Remove leftover 'config' tasks (handled by download_all_chat).
-        4. Sync self.task_id to max existing int task_id (f6e92bb protection).
-        5. Sync task_counter.json to max existing display sequence number.
+        Pure storage operations (no Telegram network I/O, no sleep):
+        1. Delegate interrupted task recovery to storage.recover_interrupted_tasks()
+           (single-message fetching/downloading -> pending, batch/forward -> interrupted,
+           leftover config tasks removed).
+        2. Sync self.task_id to max existing int task_id via storage.get_max_task_id().
+        3. Sync daily display counter to max existing sequence number via storage.sync_min_seq().
         """
         all_tasks = []
         try:
+            storage = get_storage()
+            storage.recover_interrupted_tasks()
             all_tasks = get_running_tasks()
-            if not all_tasks:
-                return []
-
-            from module.task_store import remove_task, update_download_state
-
-            single_reset = 0
-            batch_interrupted = 0
-            for task_data in all_tasks:
-                tid = task_data.get("task_id")
-                if tid is None:
-                    continue
-                ttype = task_data.get("task_type", "")
-                extra = task_data.get("extra_data", {}) or {}
-                has_msg_id = bool(extra.get("message_id") or extra.get("source_message_id"))
-
-                if ttype == "config":
-                    remove_task(tid)
-                    continue
-                if ttype == "retry":
-                    # Leave transient retry placeholders untouched; consumer skips task_type=="retry"
-                    continue
-                if ttype in ("batch_download", "forward") or (ttype == "download" and not has_msg_id):
-                    if task_data.get("download_state") != "interrupted":
-                        update_download_state(tid, "interrupted")
-                    batch_interrupted += 1
-                    continue
-
-                # Single-message task: reset downloading -> pending for controlled consumption
-                if has_msg_id and task_data.get("download_state") != "pending":
-                    update_download_state(tid, "pending")
-                    single_reset += 1
-
-            if single_reset or batch_interrupted:
-                logger.info(
-                    f"Startup local task sync: {len(all_tasks)} persisted tasks "
-                    f"(single reset to pending={single_reset}, batch marked interrupted={batch_interrupted})"
-                )
 
             # Sync self.task_id to max existing internal id before any new task or consumer runs
             try:
-                max_tid = max(
-                    (t.get("task_id") for t in all_tasks if isinstance(t.get("task_id"), int)),
-                    default=0,
-                )
+                max_tid = storage.get_max_task_id()
                 if max_tid > self.task_id:
                     self.task_id = max_tid
                     logger.info(f"Synced internal task_id counter to {max_tid} (max existing)")
             except Exception as e:
                 logger.warning(f"Failed to sync internal task_id counter: {e}")
 
-            # Sync persistent display counter to max of all task display IDs
+            # Sync persistent display counter to max of today's task display IDs
             try:
-                from module.task_store import _lock, _parse_seq_from_display, _set_seq
                 max_seq = 0
                 today = time.strftime("%m%d")
                 for task_data in all_tasks:
                     extra = task_data.get("extra_data", {}) or {}
                     display = extra.get("task_id_display", "")
-                    if display:
-                        seq = _parse_seq_from_display(display)
+                    if display and str(display).startswith(f"{today}-"):
+                        seq = parse_seq_from_display(display)
                         if seq > max_seq:
                             max_seq = seq
                 if max_seq > 0:
-                    with _lock:
-                        _set_seq(today, max_seq)
+                    storage.sync_min_seq(today, max_seq)
                     logger.info(
                         f"Updated persistent task counter to {max_seq} (from {len(all_tasks)} tasks)"
                     )
@@ -1271,6 +1232,7 @@ async def direct_download(
         limit=1,
         bot=download_bot.bot,
         task_id=_bot.gen_task_id(),
+        task_id_display=get_storage().next_display_id(),
     )
 
     # node.client = client
@@ -1549,6 +1511,7 @@ async def download_from_bot(client: pyrogram.Client, message: pyrogram.types.Mes
                 end_offset_id=end_offset_id,
                 bot=_bot.bot,
                 task_id=_bot.gen_task_id(),
+                task_id_display=get_storage().next_display_id(),
             )
             _bot.add_task_node(node)
             save_task(
@@ -1666,6 +1629,7 @@ async def get_forward_task_node(
         task_id=_bot.gen_task_id(),
         task_type=task_type,
         topic_id=topic_id,
+        task_id_display=get_storage().next_display_id(),
     )
 
     if target_msg_id and reply_comment:
@@ -1860,17 +1824,23 @@ async def forward_msg(node: TaskNode, message_id: int):
 # Global flood wait cooldown is now unified in pyrogram_extension._unified_flood_wait
 
 async def _consume_one_pending():
-    """Consume exactly one pending task from bot_tasks.json.
-    Single-shot, no loop. Sends TG notification on consumption.
+    """Consume exactly one pending task via StorageBackend.claim_next_pending().
+    Single-shot, no loop. Atomically claims pending -> fetching, releases back to
+    pending on any transient error/cooldown, and transitions to downloading on handoff.
     """
     import logging
     logger = logging.getLogger("bot.pending")
+    claimed_task_id = None
+    handed_off = False
+    terminal_failed = False
+    storage = get_storage()
     try:
-        from module.task_store import get_pending_tasks, update_download_state, remove_task
+        from module.task_store import remove_task
         add_download_task = _bot.add_download_task
-        pending = get_pending_tasks()
-        if not pending:
+        client = _bot.client
+        if not client:
             return
+
         # 并发守卫：通过共享 runtime 读取内存计数器，彻底消除 __main__ 双模块陷阱 (M1)
         in_queue_count = len(getattr(_bot, '_in_queue', set()))
         consuming_count = len(getattr(_bot, '_consuming', set()))
@@ -1881,53 +1851,27 @@ async def _consume_one_pending():
             logger.debug(f"Pending consumer: concurrency guard blocked (active={_active} in_queue={in_queue_count} consuming={consuming_count} max={max_tasks})")
             return
 
-        # S-01 + S-03: Find first consumable single-message pending task without head-of-line blocking
-        task_data = None
-        for t in pending:
-            if t.get("download_state") != "pending":
-                continue
-            tid = t.get("task_id")
-            if not tid:
-                continue
-            if tid in _bot._in_queue or tid in _bot._consuming:
-                continue
-            ttype = t.get("task_type", "")
-            # Config tasks are handled by download_all_chat: remove and continue
-            if ttype == "config":
-                remove_task(tid)
-                cleanup_pending_task_memory(tid)
-                logger.info(f"Skipped config task {tid} (handled by download_all_chat)")
-                continue
-            # S-01: Skip /batch_retry placeholder entries; _async_retry_download replaces them atomically
-            if ttype == "retry":
-                continue
-            # S-03: Skip batch range / forward tasks (they run independently, not via single-message consumer)
-            if ttype in ("batch_download", "forward"):
-                continue
-            t_chat_id = t.get("chat_id")
-            t_extra = t.get("extra_data", {}) or {}
-            t_msg_id = t_extra.get("message_id") or t_extra.get("source_message_id")
-            # S-03: Never break/return on incomplete entries — skip to next consumable task
-            if not t_chat_id or not t_msg_id:
-                continue
-            task_data = t
-            break
-        if not task_data:
-            return
-        task_id = task_data.get("task_id")
-        chat_id = task_data.get("chat_id")
-        extra = task_data.get("extra_data", {}) or {}
-        msg_id = extra.get("message_id") or extra.get("source_message_id")
-        from_user_id = task_data.get("from_user_id", "")
-        client = _bot.client
-        if not client:
-            return
-
-        # Check unified flood wait cooldown (shared with edit_message, download_media)
+        # Check unified flood wait cooldown BEFORE claiming a pending task
         if is_flood_wait_active():
             from module.pyrogram_extension import get_flood_wait_remaining
             remaining = int(get_flood_wait_remaining())
             logger.debug(f"Pending consumer: unified FLOOD_WAIT cooldown, {remaining}s remaining")
+            return
+
+        exclude_ids = set(getattr(_bot, '_in_queue', set())) | set(getattr(_bot, '_consuming', set()))
+        claimed = storage.claim_next_pending(exclude_task_ids=exclude_ids)
+        if claimed is None:
+            return
+
+        task_id = claimed.effective_task_id
+        claimed_task_id = task_id
+        chat_id = claimed.chat_id
+        extra = dict(claimed.extra_data or {})
+        msg_id = claimed.message_id or extra.get("message_id") or extra.get("source_message_id")
+        from_user_id = claimed.from_user_id or ""
+        display_id = claimed.display_id or extra.get("task_id_display") or str(task_id)
+
+        if not chat_id or not msg_id:
             return
 
         try:
@@ -1948,14 +1892,10 @@ async def _consume_one_pending():
                 try:
                     msg = await asyncio.wait_for(client.get_messages(cid, int(msg_id)), timeout=300)
                 except asyncio.TimeoutError:
-                    # TG 静默限速：get_messages 300s 超时
-                    # 9-24 用户确认：永不判死（诉求3——300s×3 也只是
-                    # "TG 没响应"，不等于任务坏了；S1 静默限速可以挂
-                    # 24h+。改无限退避，任务保持 pending
                     _pending_timeout_counts[task_id] = _pending_timeout_counts.get(task_id, 0) + 1
                     consecutive = _pending_timeout_counts[task_id]
                     from module.pyrogram_extension import _unified_flood_wait
-                    backoff = min(60 * consecutive, 600)  # 60s→…→600s 封顶
+                    backoff = min(60 * consecutive, 600)
                     _unified_flood_wait["until"] = time.time() + backoff + 5
                     _unified_flood_wait["reason"] = f"get_messages 超时疑似限速 chat {cid} msg {msg_id} (第{consecutive}次)"
                     if consecutive % 5 == 1:
@@ -1964,9 +1904,8 @@ async def _consume_one_pending():
                             f"chat {cid} msg {msg_id}, backoff {backoff}s. "
                             f"Task stays pending (never fails on network)."
                         )
-                    return  # 保持 pending
+                    return
                 except pyrogram.errors.exceptions.flood_420.FloodWait as e:
-                    # Don't move to failed list — keep pending, set unified cooldown
                     wait_val = getattr(e, "value", 60)
                     from module.pyrogram_extension import _unified_flood_wait
                     _unified_flood_wait["until"] = time.time() + wait_val + 5
@@ -1975,13 +1914,12 @@ async def _consume_one_pending():
                         f"Pending consumer: FLOOD_WAIT {wait_val}s on get_messages "
                         f"(chat {cid} msg {msg_id}), pausing consumer. Task stays pending."
                     )
-                    # Notify user about rate limit pause
                     if from_user_id and _bot and _bot.bot:
                         try:
                             notify_text = (
                                 f"⏸️ TG 限速暂停\n"
                                 f"需要等待 {wait_val} 秒\n"
-                                f"任务: {extra.get('task_id_display', str(task_id))} 保持待执行\n"
+                                f"任务: {display_id} 保持待执行\n"
                                 f"原因: FloodWait (get_messages)"
                             )
                             await _bot.bot.send_message(int(from_user_id), notify_text)
@@ -1989,9 +1927,7 @@ async def _consume_one_pending():
                             pass
                     return
                 except Exception as e:
-                    # 防御性检测：如果异常是 TimeoutError 类型，按限速处理
                     if isinstance(e, TimeoutError):
-                        # 9-24 用户确认：永不判死（网络类只退避不预算）
                         _pending_timeout_counts[task_id] = _pending_timeout_counts.get(task_id, 0) + 1
                         consecutive = _pending_timeout_counts[task_id]
                         backoff = min(60 * consecutive, 600)
@@ -2003,11 +1939,7 @@ async def _consume_one_pending():
                                 f"Pending consumer: TimeoutError x{consecutive} for chat {cid} msg {msg_id}: {e}, "
                                 f"backoff {backoff}s. Task stays pending (never fails on network)."
                             )
-                        return  # 保持 pending，不 remove_task
-                    # 9-23 判死审计批次2：网络类异常不再一次判死——
-                    # 重连窗口期 "Client has not been started yet" 曾连环误杀
-                    # 20+ 任务。复用 _pending_timeout_counts 计数（与超时
-                    # 路径同款），3 次才判死；期间设 cooldown 保持 pending。
+                        return
                     _net_err_str = str(e)
                     _is_net_err = (
                         "client has not been started" in _net_err_str.lower()
@@ -2017,12 +1949,6 @@ async def _consume_one_pending():
                         or "flood" in _net_err_str.lower()
                     )
                     if _is_net_err:
-                        # 9-24 用户确认：网络类 get_messages 失败永不判死
-                        # （诉求3：网络类只退避不预算）。删 3 次判死分支——
-                        # 断网期 pending consumer 每 3s 一轮，3 次仅需 9 秒，
-                        # 断网必死（0916-1124 死于 Connection lost x3）。
-                        # 改为无上限退避（60s→120s→180s 封顶 180s），
-                        # 任务保持 pending，网络恢复自动继续
                         _pending_timeout_counts[task_id] = _pending_timeout_counts.get(task_id, 0) + 1
                         consecutive = _pending_timeout_counts[task_id]
                         backoff = min(60 * consecutive, 180)
@@ -2031,25 +1957,25 @@ async def _consume_one_pending():
                         _unified_flood_wait["reason"] = (
                             f"get_messages 网络错误 chat {cid} msg {msg_id} (第{consecutive}次)"
                         )
-                        if consecutive % 5 == 1:  # 限频告警：每5次记一条
+                        if consecutive % 5 == 1:
                             logger.warning(
                                 f"Pending consumer: get_messages network error x{consecutive} "
                                 f"for chat {cid} msg {msg_id}: {e}, "
                                 f"backoff {backoff}s. Task stays pending (never fails on network)."
                             )
-                        return  # 保持 pending，不 remove_task
+                        return
                     logger.warning(f"Pending consumer: get_messages failed for chat {cid} msg {msg_id}: {e}, moving to failed")
+                    terminal_failed = True
                     try:
                         from module.download_stat import add_failed_download
-                        task_id_display = extra.get("task_id_display", str(task_id))
                         add_failed_download(
                             chat_id=cid,
                             msg_id=msg_id,
-                            task_id=task_id_display,
+                            task_id=display_id,
                             file_name="",
                             error_message=f"获取消息失败: {e}",
                             total_size=0,
-                            source_link="",
+                            source_link=claimed.source_link or "",
                             from_user_id=str(from_user_id) if from_user_id else "",
                         )
                     except Exception:
@@ -2059,18 +1985,19 @@ async def _consume_one_pending():
                     return
             if not msg or msg.empty:
                 logger.warning(f"Pending consumer: msg {msg_id} not found in chat {cid}, moving to failed")
+                terminal_failed = True
                 try:
                     from module.download_stat import add_failed_download
-                    task_id_display = extra.get("task_id_display", str(task_id))
-                    source_link = ""
-                    if extra.get("source_chat_id") and extra.get("source_message_id"):
-                        sid = extra["source_chat_id"]
+                    source_link = claimed.source_link or ""
+                    if not source_link and (claimed.source_chat_id or extra.get("source_chat_id")) and (claimed.source_message_id or extra.get("source_message_id")):
+                        sid = claimed.source_chat_id or extra["source_chat_id"]
+                        smid = claimed.source_message_id or extra["source_message_id"]
                         link_id = str(sid)[4:] if str(sid).startswith("-100") else str(sid)
-                        source_link = f"https://t.me/c/{link_id}/{extra['source_message_id']}"
+                        source_link = f"https://t.me/c/{link_id}/{smid}"
                     add_failed_download(
                         chat_id=cid,
                         msg_id=msg_id,
-                        task_id=task_id_display,
+                        task_id=display_id,
                         file_name="",
                         error_message="消息不存在或已被删除",
                         total_size=0,
@@ -2082,16 +2009,13 @@ async def _consume_one_pending():
                 remove_task(task_id)
                 cleanup_pending_task_memory(task_id)
                 return
-            # get_messages 成功 — 清除连续超时计数
             _pending_timeout_counts.pop(task_id, None)
         finally:
             _bot._consuming.discard(task_id)
+
         node = _bot.task_node.get(int(task_id)) if str(task_id).isdigit() else _bot.task_node.get(task_id)
         if not node:
             from module.app import TaskNode
-            # Preserve original task_id_display and source info from extra_data
-            # so recovered tasks keep their original display ID (e.g. 0626-784)
-            # instead of generating a new one (0628-1241)
             node = TaskNode(
                 chat_id=cid,
                 from_user_id=from_user_id or cid,
@@ -2099,36 +2023,28 @@ async def _consume_one_pending():
                 limit=1,
                 bot=_bot.bot,
                 task_id=task_id,
-                task_id_display=extra.get("task_id_display", ""),
+                task_id_display=display_id,
             )
-            node.source_chat_id = extra.get("source_chat_id", 0)
-            node.source_message_id = extra.get("source_message_id", 0)
-            node.source_chat_title = extra.get("source_chat_title", "")
+            node.source_chat_id = claimed.source_chat_id or extra.get("source_chat_id", 0) or 0
+            node.source_message_id = claimed.source_message_id or extra.get("source_message_id", 0) or 0
+            node.source_chat_title = claimed.chat_title or extra.get("source_chat_title", "") or ""
             _bot.add_task_node(node)
-        # Clear any stale cancelled flag before starting download (L-04(3))
         clear_cancelled_task(f"{cid}_{msg_id}", str(task_id))
 
-        # Mark as in-queue (in-memory, not persisted). Worker will remove on pickup.
         _bot._in_queue.add(task_id)
         node.is_running = True
 
-        # Create placeholder in _download_result via locked API (S-10) so WebUI shows
-        # the task immediately without unsynchronized direct dict mutation.
         if ensure_placeholder(
             chat_id=cid,
             msg_id=int(msg_id),
             task_id=task_id,
             task_id_display=getattr(node, "task_id_display", str(task_id)),
-            source_chat_title=getattr(msg.chat, "title", "") or extra.get("source_chat_title", ""),
+            source_chat_title=getattr(msg.chat, "title", "") or claimed.chat_title or extra.get("source_chat_title", ""),
             source_chat_id=cid,
             source_message_id=int(msg_id),
         ):
             logger.info(f"Placeholder created in _download_result for task {task_id} (chat {cid} msg {msg_id})")
 
-        # Send notification BEFORE add_download_task to avoid race condition:
-        # if we queue first, worker may finish a small file before send_message
-        # returns, causing reply_message_id=0 and missing final status notification
-        # Skip if reply_message_id already set (e.g. recovery task already sent B6)
         if from_user_id and _bot and _bot.bot and not node.reply_message_id:
             try:
                 chat_name = getattr(msg.chat, "title", str(cid))
@@ -2140,37 +2056,39 @@ async def _consume_one_pending():
                 )
                 recovery_msg = await _bot.bot.send_message(int(from_user_id), notify_text)
                 node.reply_message_id = recovery_msg.id
-                node.last_edit_msg = ""       # Force first progress update to trigger
-                node.last_progress_pct = -1   # Force first 20% bucket to trigger
+                node.last_edit_msg = ""
+                node.last_progress_pct = -1
             except Exception as e:
                 logger.warning(f"Pending consumer notification failed: {e}")
 
         await add_download_task(msg, node)
-        # Mark as downloading so concurrency guard counts this task.
-        # Without this, get_downloading_tasks() can't see it, and the
-        # guard keeps feeding new tasks beyond max_download_task.
-        update_download_state(task_id, "downloading")
+        storage.mark_downloading(task_id)
+        handed_off = True
         logger.info(f"Pending consumer: queued task {task_id} (msg {msg_id}) to download queue")
     except Exception as e:
         logger.warning(f"Pending consumer error: {e}")
+    finally:
+        # Release claimed task back to 'pending' if fetching was aborted by transient error
+        if claimed_task_id is not None and not handed_off and not terminal_failed:
+            try:
+                storage.update_download_state(claimed_task_id, "pending")
+            except Exception as rel_err:
+                logger.warning(f"Failed to release claimed task {claimed_task_id} back to pending: {rel_err}")
 
 
 async def _pending_consumer_loop():
     """Periodically fill the worker queue with pending tasks.
 
-    Runs every 2s. Each tick consumes ONE pending task — the concurrency
-    guard inside _consume_one_pending checks downloading + in_queue + consuming
-    >= max_download_task and returns early if all slots are full.
-    This prevents over-filling when get_messages is fast (cached messages).
+    Runs every 2s. Uses lightweight O(1) limit=1 check on StorageBackend before
+    calling _consume_one_pending().
     """
     import logging
     logger = logging.getLogger("bot.pending_loop")
     while True:
         try:
             await asyncio.sleep(2)
-            from module.task_store import get_pending_tasks
-            pending = get_pending_tasks()
-            if pending:
+            _, total_pending = get_storage().list_pending(offset=0, limit=1)
+            if total_pending > 0:
                 await _consume_one_pending()
         except asyncio.CancelledError:
             break

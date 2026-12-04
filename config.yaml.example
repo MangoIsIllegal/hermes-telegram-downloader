@@ -50,3 +50,31 @@ proxy:
   hostname: 172.17.0.1
   port: 20172
 log_level: DEBUG
+
+# 存储后端配置（缺省本段时默认 backend: file，零侵入兼容存量 JSON 部署）
+storage:
+  # 可选值: "file"（默认，兼容现有 ./log/*.json）| "postgres"（切换至 PostgreSQL）
+  backend: file
+
+  # 本地 JSON 文件后端配置（仅 backend=file 时生效）
+  file:
+    data_dir: ./log                # 维持 ./log，兼容现有挂载 ./log:/app/log/
+
+  # PostgreSQL 后端配置（仅 backend=postgres 时生效）
+  # 敏感信息保护：推荐通过环境变量 TGDOWN_PG_PASSWORD 注入密码（优先级高于此处的 password 明文）
+  postgres:
+    host: 127.0.0.1                # PostgreSQL 主机地址（Docker bridge 访问宿主机一般填宿主机网桥网关）
+    port: 5432                     # PostgreSQL 端口（按实际部署端口填写）
+    dbname: tgdown                 # 建议在 PostgreSQL 中建独立数据库与角色
+    user: tgdown
+    password: ""                   # 留空并通过环境变量 TGDOWN_PG_PASSWORD 注入，避免明文落盘
+    sslmode: prefer                # NAS 内网可用 disable / prefer
+    pool_min: 2                    # 最小常驻连接数
+    pool_max: 8                    # 最大连接数（匹配 1~6 worker + Flask 并发读）
+    connect_timeout: 5             # 建连超时（秒）
+    statement_timeout_ms: 10000    # 单条 SQL 硬超时（毫秒），防止拖死 worker/Flask
+    auto_migrate: true             # 启动时自动执行幂等 DDL（module/storage/migrations/001_init.sql）
+    # 启动自检失败策略: "fail_fast"（推荐默认，3次指数退避 2s/4s/8s 后非零退出，由 compose restart 拉起）
+    #                   | "fallback_file"（应急回退本地 JSON，有双写脑裂风险，不推荐常态使用）
+    on_startup_failure: fail_fast
+

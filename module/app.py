@@ -188,15 +188,9 @@ class TaskNode:
         self.source_chat_id: int = 0
         self.source_message_id: int = 0
 
-        # Generate sequential display id (persistent across restarts)
-        if task_id_display:
-            self.task_id_display = task_id_display
-        else:
-            from module.task_store import _get_next_seq, _lock
-            date_str = time.strftime('%m%d')
-            with _lock:
-                seq = _get_next_seq(date_str)
-            self.task_id_display = f"{date_str}-{seq}"
+        # M5: Display ID is assigned explicitly by task creation entry points
+        # via storage.next_display_id() — never burn task_counter inside __init__.
+        self.task_id_display: str = task_id_display or ""
 
     def skip_msg_id(self, msg_id: int):
         """Skip if message id out of range"""
@@ -408,6 +402,7 @@ class Application:
         self.media_types: List[str] = []
         self.file_formats: dict = {}
         self.proxy: dict = {}
+        self.storage_config: dict = {}
         self.restart_program = False
         self.config: dict = {}
         self.app_data: dict = {}
@@ -483,6 +478,10 @@ class Application:
         # option
         if _config.get("proxy"):
             self.proxy = _config["proxy"]
+        if isinstance(_config.get("storage"), dict):
+            self.storage_config = dict(_config["storage"])
+        else:
+            self.storage_config = {}
         if _config.get("restart_program"):
             self.restart_program = _config["restart_program"]
         if _config.get("file_path_prefix"):

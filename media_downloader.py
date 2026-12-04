@@ -4,6 +4,7 @@ from enum import Enum
 import logging
 import os
 import shutil
+import sys
 import time
 from typing import List, Optional, Tuple, Union
 
@@ -42,6 +43,7 @@ from module.pyrogram_extension import (
     upload_telegram_chat,
 )
 from module.runtime import runtime
+from module.storage import StorageStartupError, get_storage, init_storage, shutdown_storage
 from module.web import init_web
 from utils.format import truncate_filename, validate_title
 from utils.log import LogFilter
@@ -375,27 +377,23 @@ def _cleanup_stale_temp_files():
     # Build {basename -> max_size} index of completed target files under app.save_path
     completed_index: dict = {}
 
-    # 1. Seed from startup-loaded download_history (verify file exists under app.save_path)
+    # 1. Seed from storage completed records (works for both file and postgres backends)
     try:
-        history_snapshot = snapshot_download_result()
-        for _cid, msgs in history_snapshot.items():
-            for _mid, entry in msgs.items():
-                total_size = entry.get("total_size", 0)
-                down_byte = entry.get("down_byte", 0)
-                if total_size > 0 and down_byte >= total_size:
-                    fpath = entry.get("file_name", "")
-                    if fpath and os.path.isfile(fpath):
-                        try:
-                            real_fp = os.path.realpath(fpath)
-                            if os.path.commonpath([save_root, real_fp]) == save_root:
-                                bname = os.path.basename(real_fp)
-                                fsize = os.path.getsize(real_fp)
-                                if fsize > completed_index.get(bname, -1):
-                                    completed_index[bname] = fsize
-                        except (OSError, ValueError):
-                            pass
+        completed_records, _ = get_storage().list_completed(offset=0, limit=0)
+        for rec in completed_records:
+            fpath = rec.save_path or rec.file_name or ""
+            if fpath and os.path.isfile(fpath):
+                try:
+                    real_fp = os.path.realpath(fpath)
+                    if os.path.commonpath([save_root, real_fp]) == save_root:
+                        bname = os.path.basename(real_fp)
+                        fsize = os.path.getsize(real_fp)
+                        if fsize > completed_index.get(bname, -1):
+                            completed_index[bname] = fsize
+                except (OSError, ValueError):
+                    pass
     except Exception as e:
-        logger.warning(f"Startup temp cleanup: failed indexing download_history: {e}")
+        logger.warning(f"Startup temp cleanup: failed indexing completed storage records: {e}")
 
     # 2. Scan app.save_path for completed files (covers cleared history / arbitrary file_path_prefix)
     if os.path.isdir(save_root):
@@ -1292,7 +1290,11 @@ def _check_config() -> bool:
             format="{time:YYYY-MM-DD HH:mm:ss.SSS} | {level:<8} | {name}:{function}:{line} - {message}",
         )
 
-        load_downloads()
+        init_storage(app.config)
+        load_downloads(force=True)
+    except StorageStartupError as e:
+        logger.error(f"Storage initialization failed (fail_fast): {e}")
+        return False
     except Exception as e:
         logger.exception(f"load config error: {e}")
         return False
@@ -1924,6 +1926,7 @@ def main():
         logger.info(_t("Stopped!"))
         logger.info(f"{_t('update config')}......")
         app.update_config()
+        shutdown_storage()
         logger.success(
             f"{_t('Updated last read message_id to config file')},"
             f"{_t('total download')} {app.total_download_task}, "
@@ -1932,5 +1935,6 @@ def main():
 
 
 if __name__ == "__main__":
-    if _check_config():
-        main()
+    if not _check_config():
+        sys.exit(1)
+    main()

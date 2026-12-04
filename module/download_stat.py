@@ -1,18 +1,36 @@
-"""Download Stat"""
+"""Download Stat — live runtime metrics + thin facade over module.storage.
+
+High-frequency transient metrics (down_byte, speed, eta, heartbeat, throttle_state)
+stay strictly in memory protected by a single threading.RLock().
+Persistent state (completed history, failed downloads, paused markers, chat titles)
+is delegated to module.storage.get_storage() so both File and PostgreSQL backends
+behave consistently without ever writing to PG inside Pyrogram progress callbacks.
+"""
+
+from __future__ import annotations
+
 import asyncio
-import json
+import logging
 import os
-import tempfile
 import threading
 import time
 from enum import Enum
 from typing import Iterable, Optional
 
-from loguru import logger
-from pyrogram import Client
+try:
+    from loguru import logger
+except ImportError:  # pragma: no cover - stdlib fallback for unit tests
+    logger = logging.getLogger("module.download_stat")  # type: ignore[assignment]
+
+try:
+    from pyrogram import Client
+except ImportError:  # pragma: no cover - stdlib fallback for unit tests
+    Client = object  # type: ignore[assignment,misc]
 
 from module.app import TaskNode
 from module.runtime import runtime
+from module.storage import get_storage
+from module.storage.base import safe_int
 from utils.format import format_byte
 
 
@@ -24,22 +42,14 @@ class DownloadState(Enum):
 
 
 # Unified reentrant lock protecting all in-memory state:
-# _download_result / _failed_downloads / _paused_tasks / _cancelled_tasks /
+# _download_result / _paused_tasks / _cancelled_tasks /
 # _chat_titles / _task_heartbeat / _task_id_heartbeat / _throttle_state.
-# Rules: NEVER await and NEVER perform disk I/O while holding _sync_lock.
+# Rules: NEVER await and NEVER perform disk/DB I/O while holding _sync_lock.
 _sync_lock = threading.RLock()
-
-# Dedicated lock for atomic disk writes (log/download_history.json, log/paused_tasks.json).
-_io_lock = threading.Lock()
 
 _download_result: dict = {}
 _download_state: DownloadState = DownloadState.Downloading
 _paused_tasks: set = set()
-
-# 10-24：暂停状态持久化——暂停是用户明确意图，容器重启丢失会导致
-# 已暂停任务在重启后悄悄恢复下载。存 log/paused_tasks.json，启动时恢复。
-_PAUSED_TASKS_FILE = os.path.join(os.path.abspath("."), "log", "paused_tasks.json")
-_HISTORY_FILE = os.path.join(os.path.abspath("."), "log", "download_history.json")
 _downloads_loaded: bool = False
 
 # L-04(3): Cancelled incomplete tasks with timestamp TTL (7 days) to prevent unbounded growth
@@ -47,26 +57,20 @@ _CANCELLED_TASK_TTL = 7 * 24 * 3600
 _CANCELLED_TASK_MAX = 5000
 _cancelled_tasks: dict = {}  # key (str) -> cancel timestamp (float)
 
-_failed_downloads: list = []
-_chat_titles: dict = {}  # chat_id (str) -> chat_title mapping
+_chat_titles: dict = {}  # chat_id (str) -> chat_title in-memory mirror
 
 # 任务进度心跳 — 每次 Pyrogram 进度回调/pickup/退避更新
 # S-11: 同时维护 composite_key (chat_id_msg_id) 和 task_id 维度聚合心跳
 _task_heartbeat: dict = {}      # composite_key -> last heartbeat timestamp
 _task_id_heartbeat: dict = {}   # str(task_id) -> last heartbeat timestamp
-# 9-24 watchdog 降级：此常量现在是"告警阈值"而非"判死阈值"——
-# 超过只记日志（silent throttle S1），30min 僵尸兜底在 media_downloader.py
 _TASK_HEARTBEAT_TIMEOUT = 300
 
 # 静默限速检测状态机 (WebUI 横幅 + TG 告警)
-# IDLE(since=0,notified=False) → 速度<阈值 → SLOW_PENDING(since=T,notified=False)
-# SLOW_PENDING → 持续120s → THROTTLED(发TG通知) | 速度恢复 → IDLE(静默)
-# THROTTLED → 速度恢复 → IDLE(发TG解除通知) | 下载完成 → 保持(基数保留给下个任务)
 _throttle_state: dict = {
-    "since": 0.0,             # 低速开始时间
-    "notified": False,        # 是否已发过限速触发通知
-    "last_active_time": 0.0,  # 最后一次进度回调时间
-    "recovery_since": 0.0,    # 速度恢复开始时间（用于解除判定）
+    "since": 0.0,
+    "notified": False,
+    "last_active_time": 0.0,
+    "recovery_since": 0.0,
 }
 _SLOW_THRESHOLD_BPS = 200 * 1024   # 200 KB/s
 _SLOW_SUSTAIN_SEC = 120            # 持续 120 秒触发
@@ -80,62 +84,6 @@ def _norm_id(v) -> str:
     return str(v).strip()
 
 
-def _atomic_write_json(target_path: str, payload, indent: Optional[int] = 2):
-    """Write JSON atomically inside _io_lock using same-directory NamedTemporaryFile + os.replace."""
-    parent_dir = os.path.dirname(os.path.abspath(target_path))
-    os.makedirs(parent_dir, exist_ok=True)
-    prefix = f".{os.path.basename(target_path)}."
-    tmp_path = None
-    with _io_lock:
-        try:
-            with tempfile.NamedTemporaryFile(
-                mode="w",
-                encoding="utf-8",
-                dir=parent_dir,
-                prefix=prefix,
-                suffix=".tmp",
-                delete=False,
-            ) as tmp_f:
-                tmp_path = tmp_f.name
-                json.dump(payload, tmp_f, ensure_ascii=False, indent=indent)
-                tmp_f.flush()
-                os.fsync(tmp_f.fileno())
-            os.replace(tmp_path, target_path)
-            tmp_path = None
-        finally:
-            if tmp_path and os.path.exists(tmp_path):
-                try:
-                    os.remove(tmp_path)
-                except OSError:
-                    pass
-
-
-def _load_paused_tasks():
-    """启动时从磁盘恢复暂停集合。"""
-    try:
-        if os.path.exists(_PAUSED_TASKS_FILE):
-            with open(_PAUSED_TASKS_FILE, "r", encoding="utf-8") as f:
-                data = json.load(f)
-            if isinstance(data, list):
-                with _sync_lock:
-                    _paused_tasks.update(str(x) for x in data)
-    except Exception:
-        pass  # 损坏文件不阻塞启动，等价于无暂停任务
-
-
-def _save_paused_tasks():
-    """暂停集合原子落盘（pause/resume 时调用，严禁持 _sync_lock 时调用）。"""
-    try:
-        with _sync_lock:
-            paused_snapshot = sorted(_paused_tasks)
-        _atomic_write_json(_PAUSED_TASKS_FILE, paused_snapshot, indent=0)
-    except Exception as e:
-        logger.warning(f"Failed to save paused tasks: {e}")
-
-
-_load_paused_tasks()
-
-
 def _prune_cancelled_tasks_locked(now: Optional[float] = None):
     """Evict expired entries from _cancelled_tasks (caller must hold _sync_lock)."""
     if not _cancelled_tasks:
@@ -146,7 +94,6 @@ def _prune_cancelled_tasks_locked(now: Optional[float] = None):
     for k in expired:
         _cancelled_tasks.pop(k, None)
     if len(_cancelled_tasks) > _CANCELLED_TASK_MAX:
-        # Evict oldest entries first
         excess = len(_cancelled_tasks) - _CANCELLED_TASK_MAX
         oldest = sorted(_cancelled_tasks.items(), key=lambda kv: kv[1])[:excess]
         for k, _ in oldest:
@@ -187,10 +134,7 @@ def clear_cancelled_task(*keys):
 
 
 def has_active_download() -> bool:
-    """是否存在真实在跑的下载任务（非暂停/非取消，0<已下<总量）。
-
-    10-25：静默限速横幅的显示闸 & S-06 24h 重启器活跃判据。
-    """
+    """是否存在真实在跑的下载任务（非暂停/非取消，0<已下<总量）。"""
     try:
         with _sync_lock:
             now = time.time()
@@ -249,21 +193,14 @@ def snapshot_download_result() -> dict:
 
 
 def snapshot_failed_downloads() -> list:
-    """Return a thread-safe snapshot list of _failed_downloads."""
-    with _sync_lock:
-        return [dict(item) for item in _failed_downloads]
+    """Return a thread-safe snapshot list of failed downloads via active storage backend."""
+    rows, _ = get_storage().list_failed(offset=0, limit=0)
+    return [r.to_legacy_failed_dict() for r in rows]
 
 
 def get_completed_count() -> int:
-    """Return count of completed entries under _sync_lock."""
-    count = 0
-    with _sync_lock:
-        for messages in _download_result.values():
-            for value in messages.values():
-                total_size = value.get("total_size", 0)
-                if total_size > 0 and value.get("down_byte", 0) >= total_size:
-                    count += 1
-    return count
+    """Return count of completed downloads via active storage backend."""
+    return get_storage().count_completed()
 
 
 def ensure_placeholder(
@@ -312,8 +249,7 @@ def ensure_placeholder(
 
 
 def clear_completed_downloads() -> int:
-    """Clear all completed download records from memory and persist (without touching disk files or _cancelled_tasks)."""
-    cleared = 0
+    """Clear all completed download records from memory and active storage backend."""
     with _sync_lock:
         for chat_id, messages in list(_download_result.items()):
             for msg_id, value in list(messages.items()):
@@ -321,12 +257,9 @@ def clear_completed_downloads() -> int:
                 down_byte = value.get("down_byte", 0)
                 if total_size > 0 and down_byte >= total_size:
                     del _download_result[chat_id][msg_id]
-                    cleared += 1
             if chat_id in _download_result and not _download_result[chat_id]:
                 del _download_result[chat_id]
-    if cleared > 0:
-        save_downloads()
-    return cleared
+    return get_storage().clear_completed()
 
 
 def get_total_download_speed() -> int:
@@ -364,7 +297,7 @@ def set_download_state(state: DownloadState):
 
 
 def is_task_paused(task_id) -> bool:
-    """Check if a specific task is paused"""
+    """Check if a specific task is paused (O(1) in-memory mirror, safe inside progress callback)."""
     if task_id is None or task_id == "":
         return False
     with _sync_lock:
@@ -438,17 +371,19 @@ def _reset_throttle_state():
 
 
 def pause_task(task_id) -> bool:
-    """Pause a specific download task by task_id and immediately zero its speed (L-02(3))."""
+    """Pause a specific download task by task_id and immediately zero its speed."""
     task_id_str = str(task_id)
+    extra_keys = set()
     with _sync_lock:
         _paused_tasks.add(task_id_str)
-        # O(1) direct lookup when task_id is composite key "<chat_id>_<msg_id>"
         zeroed = False
         if "_" in task_id_str:
             raw_cid, raw_mid = task_id_str.rsplit("_", 1)
             entry = _download_result.get(_norm_id(raw_cid), {}).get(_norm_id(raw_mid))
             if entry is not None:
                 entry["download_speed"] = 0
+                if entry.get("task_id"):
+                    extra_keys.add(str(entry["task_id"]))
                 zeroed = True
         if not zeroed:
             for chat_id, messages in _download_result.items():
@@ -456,38 +391,61 @@ def pause_task(task_id) -> bool:
                     composite_key = f"{chat_id}_{msg_id}"
                     if composite_key == task_id_str or str(value.get("task_id", "")) == task_id_str:
                         value["download_speed"] = 0
+                        extra_keys.add(composite_key)
+                        if value.get("task_id"):
+                            extra_keys.add(str(value["task_id"]))
+        _paused_tasks.update(extra_keys)
         _throttle_state["notified"] = False
         _throttle_state["since"] = 0.0
         _throttle_state["recovery_since"] = 0.0
-    _save_paused_tasks()
+    try:
+        get_storage().pause_task(task_id_str)
+    except Exception as e:
+        logger.warning(f"Failed to persist pause_task({task_id_str}): {e}")
     return True
 
 
 def resume_task(task_id) -> bool:
-    """Resume a specific download task by task_id"""
+    """Resume a specific download task by task_id."""
     task_id_str = str(task_id)
-    removed = False
+    removed_mem = False
     with _sync_lock:
         if task_id_str in _paused_tasks:
             _paused_tasks.discard(task_id_str)
+            removed_mem = True
+        # Also remove linked composite_key / task_id mirrors
+        for chat_id, messages in _download_result.items():
+            for msg_id, value in messages.items():
+                composite_key = f"{chat_id}_{msg_id}"
+                val_tid = str(value.get("task_id", ""))
+                if composite_key == task_id_str or val_tid == task_id_str:
+                    if composite_key in _paused_tasks:
+                        _paused_tasks.discard(composite_key)
+                        removed_mem = True
+                    if val_tid and val_tid in _paused_tasks:
+                        _paused_tasks.discard(val_tid)
+                        removed_mem = True
+        if removed_mem:
             _throttle_state["notified"] = False
             _throttle_state["since"] = 0.0
             _throttle_state["recovery_since"] = 0.0
-            removed = True
-    if removed:
-        _save_paused_tasks()
-        return True
-    return False
+
+    removed_store = False
+    try:
+        removed_store = get_storage().resume_task(task_id_str)
+    except Exception as e:
+        logger.warning(f"Failed to persist resume_task({task_id_str}): {e}")
+    return removed_mem or removed_store
 
 
 def delete_task(task_id) -> bool:
-    """Delete a specific task from download results by task_id.
+    """Delete a specific task from download results and active storage backend.
 
     L-04(3): Only mark _cancelled_tasks when deleting an INCOMPLETE task so
     deleting completed history never blocks future re-downloads of the same message.
     """
     task_id_str = str(task_id)
-    found = False
+    found_mem = False
     with _sync_lock:
         for chat_id, messages in list(_download_result.items()):
             for msg_id, value in list(messages.items()):
@@ -504,31 +462,39 @@ def delete_task(task_id) -> bool:
                         _cancelled_tasks[composite_key] = now
                         if val_tid:
                             _cancelled_tasks[val_tid] = now
+                    _paused_tasks.discard(task_id_str)
+                    _paused_tasks.discard(composite_key)
+                    if val_tid:
+                        _paused_tasks.discard(val_tid)
                     del _download_result[chat_id][msg_id]
                     if not _download_result[chat_id]:
                         del _download_result[chat_id]
-                    found = True
+                    found_mem = True
                     break
-            if found:
+            if found_mem:
                 break
-    if found:
-        save_downloads()
-    return found
+
+    deleted_store = get_storage().delete_task(task_id_str) is not None
+    return found_mem or deleted_store
 
 
 def delete_download_result_entry(chat_id, msg_id) -> bool:
     """Delete a specific entry from _download_result by (chat_id, msg_id)."""
     found = False
+    was_complete = False
     cid = _norm_id(chat_id)
     mid = _norm_id(msg_id)
     with _sync_lock:
         if cid in _download_result and mid in _download_result[cid]:
+            val = _download_result[cid][mid]
+            total_size = val.get("total_size", 0)
+            was_complete = total_size > 0 and val.get("down_byte", 0) >= total_size
             del _download_result[cid][mid]
             if not _download_result[cid]:
                 del _download_result[cid]
             found = True
-    if found:
-        save_downloads()
+    if was_complete:
+        get_storage().delete_completed_by_chat_msg(chat_id, msg_id)
     return found
 
 
@@ -542,26 +508,22 @@ def add_failed_download(
     source_link="",
     from_user_id="",
 ):
-    """Track a failed download"""
-    global _failed_downloads
-    composite_key = f"{chat_id}_{msg_id}"
-    with _sync_lock:
-        _failed_downloads = [
-            f for f in _failed_downloads
-            if f"{f.get('chat_id', '')}_{f.get('msg_id', '')}" != composite_key
-        ]
-        _failed_downloads.append({
-            "chat_id": chat_id,
-            "msg_id": msg_id,
-            "task_id": str(task_id),
-            "file_name": file_name,
-            "error_message": error_message,
-            "total_size": total_size,
-            "source_link": source_link,
-            "from_user_id": from_user_id,
-            "timestamp": time.time(),
-        })
-    save_downloads()  # 失败时立即持久化（锁外）
+    """Record a failed download via active storage backend."""
+    cid_int = safe_int(chat_id, 0)
+    if cid_int is None:
+        cid_int = 0
+    mid_int = safe_int(msg_id)
+    get_storage().mark_failed(
+        task_id=safe_int(task_id),
+        chat_id=cid_int,
+        msg_id=mid_int,
+        display_id=str(task_id),
+        file_name=file_name or "",
+        error_message=error_message or "Unknown error",
+        total_size=int(total_size or 0),
+        source_link=source_link or "",
+        from_user_id=from_user_id or "",
+    )
 
 
 def get_failed_downloads() -> list:
@@ -570,36 +532,49 @@ def get_failed_downloads() -> list:
 
 
 def set_chat_title(chat_id, title: str):
-    """Cache chat title for a chat_id"""
+    """Cache chat title for a chat_id in memory and active storage backend."""
+    if not title:
+        return
+    cid = str(chat_id)
+    changed = False
     with _sync_lock:
-        _chat_titles[str(chat_id)] = title
+        if _chat_titles.get(cid) != title:
+            _chat_titles[cid] = title
+            changed = True
+    if changed:
+        try:
+            get_storage().set_chat_title(chat_id, title)
+        except Exception as e:
+            logger.warning(f"Failed to persist chat title for {chat_id}: {e}")
 
 
 def get_chat_title(chat_id) -> str:
-    """Get cached chat title, fallback to chat_id string"""
+    """Get cached chat title, fallback to storage backend then chat_id string."""
+    cid = str(chat_id)
     with _sync_lock:
-        return _chat_titles.get(str(chat_id), str(chat_id))
+        cached = _chat_titles.get(cid)
+    if cached:
+        return cached
+    try:
+        title = get_storage().get_chat_title(chat_id)
+        if title and title != cid:
+            with _sync_lock:
+                _chat_titles[cid] = title
+            return title
+    except Exception:
+        pass
+    return cid
 
 
 def remove_failed_download(task_id) -> bool:
-    """Remove a failed download entry by task_id"""
-    global _failed_downloads
-    removed = False
-    with _sync_lock:
-        before = len(_failed_downloads)
-        _failed_downloads = [
-            f for f in _failed_downloads if str(f.get("task_id", "")) != str(task_id)
-        ]
-        removed = len(_failed_downloads) < before
-    if removed:
-        save_downloads()
-    return removed
+    """Remove a failed download entry by task_id."""
+    return get_storage().remove_failed(str(task_id))
 
 
 def batch_delete_tasks(task_ids: list) -> int:
-    """Delete multiple tasks from download results. Returns count deleted (single disk flush)."""
+    """Delete multiple tasks from download results and active storage backend."""
     task_id_set = {str(tid) for tid in task_ids}
-    deleted = 0
+    deleted_mem = 0
     now = time.time()
     with _sync_lock:
         _prune_cancelled_tasks_locked(now)
@@ -615,28 +590,21 @@ def batch_delete_tasks(task_ids: list) -> int:
                         _cancelled_tasks[composite_key] = now
                         if val_tid:
                             _cancelled_tasks[val_tid] = now
+                    _paused_tasks.discard(composite_key)
+                    if val_tid:
+                        _paused_tasks.discard(val_tid)
                     del _download_result[chat_id][msg_id]
-                    deleted += 1
+                    deleted_mem += 1
             if chat_id in _download_result and not _download_result[chat_id]:
                 del _download_result[chat_id]
-    if deleted > 0:
-        save_downloads()
-    return deleted
+
+    deleted_store = len(get_storage().batch_delete([str(t) for t in task_ids]))
+    return max(deleted_mem, deleted_store)
 
 
 def batch_delete_failed(task_ids: list) -> int:
     """Delete multiple failed downloads. Returns count deleted."""
-    global _failed_downloads
-    with _sync_lock:
-        before = len(_failed_downloads)
-        task_id_set = {str(tid) for tid in task_ids}
-        _failed_downloads = [
-            f for f in _failed_downloads if str(f.get("task_id", "")) not in task_id_set
-        ]
-        deleted = before - len(_failed_downloads)
-    if deleted > 0:
-        save_downloads()
-    return deleted
+    return get_storage().batch_delete_failed([str(t) for t in task_ids])
 
 
 async def update_download_status(
@@ -648,7 +616,7 @@ async def update_download_status(
     node: TaskNode,
     client: Client,
 ):
-    """update_download_status"""
+    """update_download_status — high-frequency callback, writes storage ONLY on completion."""
     cur_time = time.time()
 
     if node.is_stop_transmission:
@@ -663,15 +631,13 @@ async def update_download_status(
         client.stop_transmission()
         return
 
-    # Check if this individual task is paused (by composite key or task_id)
+    # Check if this individual task is paused (O(1) in-memory mirror)
     while is_task_paused(composite_key) or is_task_paused(node.task_id):
         if node.is_stop_transmission or is_task_cancelled(composite_key) or is_task_cancelled(node.task_id):
             client.stop_transmission()
             return
         await asyncio.sleep(1)
-        # 10-24：暂停期间持续 touch 心跳（含 task_id 维度）防 30min/1h zombie 误杀
         touch_task_heartbeat(composite_key, task_id=node.task_id)
-        # 10-25：全部暂停/无活跃下载时清空静默限速状态机
         _maybe_reset_throttle_if_idle()
 
     while get_download_state() == DownloadState.StopDownload:
@@ -682,12 +648,10 @@ async def update_download_status(
         touch_task_heartbeat(composite_key, task_id=node.task_id)
         _maybe_reset_throttle_if_idle()
 
-    # 更新进度心跳（composite_key + task_id 双维度）
     touch_task_heartbeat(composite_key, task_id=node.task_id)
-    # S-06 + M1: 通过共享 runtime 记录进度并清零连续重启次数
     runtime.record_progress(cur_time)
 
-    _need_save = False
+    _completed_payload: Optional[dict] = None
     _placeholder_resolved = False
     _throttle_action = None  # None / "notify" / "clear"
 
@@ -701,8 +665,6 @@ async def update_download_status(
             and existing.get("total_size", 0) > 0
             and existing.get("down_byte", 0) >= existing.get("total_size", 0)
         )
-        # M-01: When re-downloading a previously completed message, reset timing/byte counters
-        # so we never compute a negative byte delta or inherit stale start_time.
         _is_redownload = _existing_completed and (
             down_byte < total_size or str(existing.get("task_id", "")) != str(node.task_id)
         )
@@ -715,7 +677,6 @@ async def update_download_status(
             each_second_total_download = entry["each_second_total_download"]
             end_time = entry["end_time"]
 
-            # 检测占位符 → 真实数据转换，标记需要立即刷新 bot 消息
             _prev_total = entry.get("total_size", 0)
             _placeholder_resolved = _prev_total <= 1 and total_size > 1
 
@@ -727,8 +688,6 @@ async def update_download_status(
                 each_second_total_download = 0
 
             download_speed = max(download_speed, 0)
-
-            # Compute progress under lock so Flask reads a single atomic value
             _progress = round(down_byte / total_size * 100, 1) if total_size > 0 else 0
 
             entry["down_byte"] = down_byte
@@ -739,11 +698,21 @@ async def update_download_status(
             entry["download_speed"] = download_speed
             entry["each_second_total_download"] = each_second_total_download
 
-            # Mark completion time when download finishes
             if down_byte >= total_size and total_size > 0:
                 entry["end_time"] = cur_time
                 entry["download_speed"] = 0
-                _need_save = True
+                _completed_payload = {
+                    "task_id": entry.get("task_id", node.task_id),
+                    "chat_id": safe_int(node.chat_id, 0) or 0,
+                    "msg_id": safe_int(message_id),
+                    "display_id": entry.get("task_id_display") or getattr(node, "task_id_display", ""),
+                    "file_name": file_name,
+                    "save_path": file_name,
+                    "total_size": total_size,
+                    "chat_title": entry.get("source_chat_title") or _chat_titles.get(cid, ""),
+                    "start_time": float(entry.get("start_time") or start_time or cur_time),
+                    "end_time": cur_time,
+                }
         else:
             each_second_total_download = down_byte
             _progress = round(down_byte / total_size * 100, 1) if total_size > 0 else 0
@@ -764,7 +733,18 @@ async def update_download_status(
             }
             if down_byte >= total_size and total_size > 0:
                 _download_result[cid][mid]["download_speed"] = 0
-                _need_save = True
+                _completed_payload = {
+                    "task_id": node.task_id,
+                    "chat_id": safe_int(node.chat_id, 0) or 0,
+                    "msg_id": safe_int(message_id),
+                    "display_id": getattr(node, "task_id_display", ""),
+                    "file_name": file_name,
+                    "save_path": file_name,
+                    "total_size": total_size,
+                    "chat_title": getattr(node, "source_chat_title", "") or _chat_titles.get(cid, ""),
+                    "start_time": float(start_time or cur_time),
+                    "end_time": cur_time,
+                }
 
         # === 静默限速检测（锁内只设 flag，锁外发通知）===
         _throttle_state["last_active_time"] = cur_time
@@ -773,7 +753,6 @@ async def update_download_status(
             cur_speed = dl_entry.get("download_speed", 0)
             dl_total = dl_entry.get("total_size", 0)
             dl_down = dl_entry.get("down_byte", 0)
-            # 只在实际下载中（有进度、未完成）才检测
             if dl_total > 0 and 0 < dl_down < dl_total:
                 if cur_speed < _SLOW_THRESHOLD_BPS:
                     _throttle_state["recovery_since"] = 0.0
@@ -799,13 +778,26 @@ async def update_download_status(
                         _throttle_state["notified"] = False
                         _throttle_state["recovery_since"] = 0.0
 
-    # 下载完成时锁外持久化（避免在 _sync_lock 内做磁盘 I/O）
-    if _need_save:
-        save_downloads()
+    # Persist state transition ONLY on completion (lock-free, never on intermediate progress)
+    if _completed_payload is not None:
+        try:
+            get_storage().mark_completed(**_completed_payload)
+        except Exception as e:
+            logger.warning(f"Failed to persist completed download: {e}")
+
+    # When placeholder resolves to real file metadata, update storage once (fetching -> downloading)
+    if _placeholder_resolved and getattr(node, "task_id", None):
+        try:
+            get_storage().mark_downloading(
+                node.task_id,
+                file_name=file_name,
+                total_size=total_size,
+            )
+        except Exception as e:
+            logger.warning(f"Failed to mark_downloading for task {node.task_id}: {e}")
 
     # === 静默限速通知（锁外发送，避免 await 阻塞锁）===
     if _throttle_action == "notify" and node.bot and getattr(node, "from_user_id", ""):
-        # M1: 通过共享 runtime 递增错误计数并触发重连
         try:
             runtime.inc_conn_errors(3)
             asyncio.create_task(runtime.maybe_reconnect_client())
@@ -832,19 +824,16 @@ async def update_download_status(
         except Exception:
             pass
 
-    # 占位符→真实数据转换时强制刷新 bot 消息（避免卡在"获取文件信息中..."）
     if _placeholder_resolved and node.bot:
         node.last_progress_pct = -1
         from module.pyrogram_extension import report_bot_status
         await report_bot_status(node.bot, node, immediate_reply=True)
 
-    # Send initial progress report when download first starts
     if node.bot and not node.initial_progress_reported and down_byte > 0:
         node.initial_progress_reported = True
         from module.pyrogram_extension import report_bot_status
         await report_bot_status(node.bot, node)
 
-    # Report progress at every 20% milestone during active download
     elif node.bot and node.initial_progress_reported and down_byte > 0:
         from module.pyrogram_extension import report_bot_status
         total = 0
@@ -867,86 +856,63 @@ async def update_download_status(
 
 
 def save_downloads():
-    """Save completed and failed downloads to file atomically (lock-free disk I/O)."""
+    """Flush persistent download history (no-op for ACID PostgreSQL backend)."""
     try:
-        with _sync_lock:
-            completed = []
-            for chat_id, messages in _download_result.items():
-                for msg_id, value in messages.items():
-                    total_size = value.get("total_size", 0)
-                    if total_size > 0 and value.get("down_byte", 0) >= total_size:
-                        completed.append({
-                            "task_id": str(value.get("task_id", "")),
-                            "chat_id": str(chat_id),
-                            "msg_id": str(msg_id),
-                            "file_name": value.get("file_name", ""),
-                            "total_size": total_size,
-                            "chat_title": value.get("source_chat_title", "") or _chat_titles.get(str(chat_id), str(chat_id)),
-                            "start_time": value.get("start_time", 0),
-                            "end_time": value.get("end_time", 0),
-                            "task_id_display": value.get("task_id_display", ""),
-                        })
-            failed_snapshot = [dict(f) for f in _failed_downloads]
-            chat_titles_snapshot = dict(_chat_titles)
-
-        data = {
-            "completed": completed,
-            "failed": failed_snapshot,
-            "chat_titles": chat_titles_snapshot,
-        }
-
-        _atomic_write_json(_HISTORY_FILE, data, indent=2)
-        logger.info(
-            f"Saved {len(completed)} completed, {len(failed_snapshot)} failed downloads"
-        )
+        storage = get_storage()
+        flush_fn = getattr(storage, "flush", None)
+        if callable(flush_fn):
+            flush_fn()
     except Exception as e:
-        logger.warning(f"Failed to save download history: {e}")
+        logger.warning(f"Failed to flush download history: {e}")
 
 
 def load_downloads(force: bool = False):
-    """Load completed and failed downloads from file."""
-    global _failed_downloads, _chat_titles, _downloads_loaded
+    """Hydrate in-memory mirrors (paused set, chat titles, and completed map in file mode) from storage."""
+    global _downloads_loaded
     with _sync_lock:
         if _downloads_loaded and not force:
             return
+
     try:
-        if not os.path.exists(_HISTORY_FILE):
-            with _sync_lock:
-                _downloads_loaded = True
-            return
+        storage = get_storage()
+        paused = storage.list_paused_identifiers()
+        titles = storage.get_all_chat_titles()
 
-        with open(_HISTORY_FILE, "r", encoding="utf-8") as f:
-            data = json.load(f)
-
-        completed_items = data.get("completed", [])
-        failed_items = data.get("failed", [])
-        titles = data.get("chat_titles", {})
+        completed_records = []
+        if storage.backend_name == "file":
+            completed_records, _ = storage.list_completed(offset=0, limit=0)
 
         with _sync_lock:
-            _chat_titles = dict(titles) if isinstance(titles, dict) else {}
-            for item in completed_items:
-                chat_id = _norm_id(item.get("chat_id", ""))
-                msg_id = _norm_id(item.get("msg_id", ""))
-                if chat_id and msg_id:
-                    if chat_id not in _download_result:
-                        _download_result[chat_id] = {}
-                    _download_result[chat_id][msg_id] = {
-                        "down_byte": item.get("total_size", 0),
-                        "total_size": item.get("total_size", 0),
-                        "file_name": item.get("file_name", ""),
-                        "start_time": item.get("start_time", 0),
-                        "end_time": item.get("end_time", 0),
-                        "download_speed": 0,
-                        "each_second_total_download": 0,
-                        "task_id": item.get("task_id", ""),
-                        "task_id_display": item.get("task_id_display", ""),
-                        "source_chat_title": item.get("chat_title", ""),
-                    }
-            _failed_downloads = list(failed_items) if isinstance(failed_items, list) else []
+            _paused_tasks.clear()
+            _paused_tasks.update(paused)
+            _chat_titles.clear()
+            _chat_titles.update(titles)
+
+            if storage.backend_name == "file":
+                # Keep completed entries mirrored in _download_result for 100% file-mode compat
+                for rec in completed_records:
+                    cid = _norm_id(rec.chat_id)
+                    mid = _norm_id(rec.message_id)
+                    if cid and mid:
+                        if cid not in _download_result:
+                            _download_result[cid] = {}
+                        _download_result[cid][mid] = {
+                            "down_byte": rec.total_size,
+                            "total_size": rec.total_size,
+                            "file_name": rec.save_path or rec.file_name,
+                            "start_time": rec.started_at or rec.created_at or 0,
+                            "end_time": rec.completed_at or rec.started_at or 0,
+                            "download_speed": 0,
+                            "each_second_total_download": 0,
+                            "task_id": str(rec.effective_task_id or ""),
+                            "task_id_display": rec.display_id or "",
+                            "source_chat_title": rec.chat_title or "",
+                        }
             _downloads_loaded = True
 
         logger.info(
-            f"Loaded {len(completed_items)} completed, {len(failed_items)} failed downloads"
+            f"Hydrated download_stat from storage (backend={storage.backend_name}, "
+            f"paused={len(paused)}, chat_titles={len(titles)}, completed={storage.count_completed()})"
         )
     except Exception as e:
-        logger.warning(f"Failed to load download history: {e}")
+        logger.warning(f"Failed to load download history from storage: {e}")
