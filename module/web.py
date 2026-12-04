@@ -542,6 +542,30 @@ def web_batch_delete():
     })
 
 
+@_flask_app.route("/clear_completed", methods=["POST"])
+def clear_completed():
+    """Clear all completed download records from memory and persist, without touching disk files."""
+    try:
+        from module.download_stat import _sync_lock, save_downloads
+
+        download_result = get_download_result()
+        cleared = 0
+        with _sync_lock:
+            for chat_id, messages in list(download_result.items()):
+                for msg_id, value in list(messages.items()):
+                    total_size = value.get("total_size", 0)
+                    down_byte = value.get("down_byte", 0)
+                    if down_byte == total_size and total_size > 0:
+                        del download_result[chat_id][msg_id]
+                        cleared += 1
+                if chat_id in download_result and not download_result[chat_id]:
+                    del download_result[chat_id]
+            save_downloads()
+        return jsonify({"code": "1", "cleared": cleared})
+    except Exception as e:
+        return jsonify({"code": "0", "message": str(e)})
+
+
 @_flask_app.route("/retry_task", methods=["POST"])
 def web_retry_task():
     """Retry a failed download task - re-download the file"""

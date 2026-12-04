@@ -1,913 +1,2713 @@
 <!DOCTYPE html>
-<html lang="zh-CN" data-theme="light" data-density="comfortable" data-accent="teal">
+<html lang="zh-CN" data-theme="light">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<meta name="description" content="TG Down — Telegram 频道批量下载器：实时队列、断点续传、限速监控。">
-<meta name="theme-color" media="(prefers-color-scheme: dark)" content="#0E1116">
-<meta name="theme-color" media="(prefers-color-scheme: light)" content="#F4F5F7">
+<meta name="description" content="TG Down — Telegram 频道批量下载器：实时队列监控、断点续传、并发调度与限速感知。">
+<meta name="theme-color" media="(prefers-color-scheme: dark)" content="#13161C">
+<meta name="theme-color" media="(prefers-color-scheme: light)" content="#F0F4F9">
 <meta name="application-name" content="TG Down">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="mobile-web-app-capable" content="yes">
-<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-status-bar-style" content="default" id="metaAppleStatus">
 <meta name="apple-mobile-web-app-title" content="TG下载">
 <link rel="manifest" href="/static/manifest.json">
 <link rel="icon" type="image/svg+xml" href="/static/icons/favicon.svg">
 <link rel="icon" type="image/png" sizes="192x192" href="/static/icons/icon-192.png">
 <link rel="apple-touch-icon" sizes="180x180" href="/static/icons/icon-180.png">
-<title>TG Down · Telegram Downloader</title>
+<title>TG Down · Telegram 批量下载控制台</title>
 <style>
-/* ============ Design Tokens ============ */
-:root{
-  --bg:#F4F5F7; --panel:#FFFFFF; --panel2:#F1F3F6; --raised:#FFFFFF;
-  --line:rgba(16,22,35,.08); --line2:rgba(16,22,35,.16);
-  --ink:#141A24; --muted:#5D6878; --dim:#8B95A3;
-  --accent:#0FA99A; --accent-ink:#FFFFFF;
-  --green:#12A46B; --amber:#C98A12; --red:#D64545;
-  --shadow:0 12px 32px rgba(16,22,35,.12);
-  --r:10px; --r-sm:7px; --r-lg:14px;
-  --font:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;
-  --mono:ui-monospace,"SF Mono","Cascadia Mono",Consolas,monospace;
-  --row-py:12px; --row-gap:10px;
-}
-html[data-density="compact"]{ --row-py:8px; --row-gap:6px; }
-html[data-theme="dark"]{
-  --bg:#0E1116; --panel:#151A21; --panel2:#1B222B; --raised:#202834;
-  --line:rgba(255,255,255,.07); --line2:rgba(255,255,255,.13);
-  --ink:#E9EDF3; --muted:#8D97A5; --dim:#6E7887;
-  --accent:#3ECFC0; --accent-ink:#04211E;
-  --green:#37D399; --amber:#F0B445; --red:#F0716F;
-  --shadow:0 12px 40px rgba(0,0,0,.45);
-}
-html[data-accent="blue"]{ --accent:#3B82C4; --accent-ink:#FFFFFF; }
-html[data-theme="dark"][data-accent="blue"]{ --accent:#5AA7F0; --accent-ink:#071B2E; }
-html[data-accent="amber"]{ --accent:#B97C0A; --accent-ink:#FFFFFF; }
-html[data-theme="dark"][data-accent="amber"]{ --accent:#E3A63B; --accent-ink:#231603; }
+/* ==========================================================================
+   TG Down — Material Design 3 Operate Console (Production)
+   Light default, Dark tonal elevation, Tabular numerals, >=44px touch targets
+   ========================================================================== */
+:root {
+  /* M3 Tonal Surface Roles (Light) */
+  --md-surface: #FFFFFF;
+  --md-surface-dim: #E7ECF2;
+  --md-surface-container-lowest: #FFFFFF;
+  --md-surface-container-low: #F0F4F9;
+  --md-surface-container: #E9EEF6;
+  --md-surface-container-high: #DFE6F0;
+  --md-surface-container-highest: #D4DCE8;
 
-/* ============ Base ============ */
-*{ box-sizing:border-box; margin:0; padding:0; }
-html{ -webkit-text-size-adjust:100%; }
-body{
-  background:var(--bg); color:var(--ink); font-family:var(--font);
-  font-size:14px; line-height:1.45; min-height:100vh;
-  transition:background .2s ease,color .2s ease;
-}
-::selection{ background:color-mix(in srgb,var(--accent) 30%,transparent); }
-button{ font:inherit; color:inherit; background:none; border:0; cursor:pointer; }
-input,select{ font:inherit; color:inherit; }
-svg{ display:block; flex-shrink:0; }
-.num{ font-family:var(--mono); font-variant-numeric:tabular-nums; }
-.dim{ color:var(--dim); }
-:focus-visible{ outline:2px solid color-mix(in srgb,var(--accent) 70%,transparent); outline-offset:2px; border-radius:4px; }
-[hidden]{ display:none !important; }
+  /* M3 Content & Outline */
+  --md-on-surface: #1F1F1F;
+  --md-on-surface-variant: #444746;
+  --md-on-surface-muted: #5F6368;
+  --md-outline: #747775;
+  --md-outline-variant: #DDE3EA;
 
-/* ============ App bar ============ */
-.appbar{
-  position:sticky; top:0; z-index:40;
-  background:color-mix(in srgb,var(--bg) 85%,transparent);
-  backdrop-filter:blur(14px); -webkit-backdrop-filter:blur(14px);
-  border-bottom:1px solid var(--line);
-  padding-top:env(safe-area-inset-top);
-}
-.appbar-in{
-  max-width:1160px; margin:0 auto; padding:10px 20px;
-  display:flex; align-items:center; gap:18px; min-height:56px;
-}
-.brand{ display:flex; align-items:center; gap:10px; min-width:0; }
-.brand-mark{
-  width:30px; height:30px; border-radius:8px; flex-shrink:0;
-  background:linear-gradient(145deg,#46E0CE,#1EA698);
-  display:grid; place-items:center; color:#062522;
-}
-.brand-name{ font-size:15px; font-weight:650; letter-spacing:.2px; white-space:nowrap; }
-.brand-sub{ font-size:11px; color:var(--dim); margin-top:-1px; }
-.version-chip{
-  font-family:var(--mono); font-size:10px; color:var(--dim);
-  border:1px solid var(--line); border-radius:99px; padding:1px 7px; margin-left:2px;
-  white-space:nowrap;
-}
-.statline{ display:flex; align-items:center; gap:16px; margin-left:auto; font-size:12px; color:var(--muted); }
-.stat{ display:flex; align-items:center; gap:6px; white-space:nowrap; }
-.stat .v{ font-family:var(--mono); font-variant-numeric:tabular-nums; font-size:13px; color:var(--ink); font-weight:600; }
-.stat .k{ font-size:11px; }
-.dot{ width:7px; height:7px; border-radius:50%; display:inline-block; }
-.dot.live{ background:var(--green); box-shadow:0 0 0 3px color-mix(in srgb,var(--green) 18%,transparent); }
-.appbar-actions{ display:flex; align-items:center; gap:6px; }
-.icon-btn{
-  width:34px; height:34px; border-radius:8px; display:grid; place-items:center;
-  color:var(--muted); border:1px solid transparent; transition:background .15s,color .15s;
-}
-.icon-btn:hover{ background:var(--panel2); color:var(--ink); }
+  /* M3 Primary (Google Cobalt Blue) */
+  --md-primary: #0B57D0;
+  --md-primary-hover: #0842A0;
+  --md-on-primary: #FFFFFF;
+  --md-primary-container: #D3E3FD;
+  --md-on-primary-container: #041E49;
 
-/* settings popover */
-.pop{
-  position:absolute; right:16px; top:calc(100% + 8px); z-index:60;
-  width:268px; background:var(--raised); border:1px solid var(--line2);
-  border-radius:var(--r-lg); box-shadow:var(--shadow); padding:14px;
-  display:none;
-}
-.pop.open{ display:block; animation:pop .14s ease; }
-@keyframes pop{ from{ opacity:0; transform:translateY(-4px);} to{ opacity:1; transform:none;} }
-.pop h4{ font-size:12px; color:var(--muted); font-weight:600; margin-bottom:10px; letter-spacing:.3px; }
-.field{ display:flex; align-items:center; justify-content:space-between; gap:12px; padding:7px 0; }
-.field label{ font-size:13px; }
-.select{
-  appearance:none; background:var(--panel2) url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='6'%3E%3Cpath d='M1 1l4 4 4-4' stroke='%238D97A5' fill='none' stroke-width='1.5' stroke-linecap='round'/%3E%3C/svg%3E") no-repeat right 10px center;
-  border:1px solid var(--line2); border-radius:var(--r-sm); color:var(--ink);
-  padding:6px 28px 6px 10px; font-family:var(--mono); font-size:13px;
-}
-.pop .hint{ font-size:11px; color:var(--dim); border-top:1px solid var(--line); margin-top:10px; padding-top:9px; }
-.seg{ display:flex; background:var(--panel2); border:1px solid var(--line); border-radius:8px; padding:2px; }
-.seg button{ flex:1; padding:4px 0; font-size:11.5px; border-radius:6px; color:var(--muted); transition:background .12s,color .12s; }
-.seg button.on{ background:var(--raised); color:var(--ink); box-shadow:0 1px 3px rgba(0,0,0,.12); }
+  /* M3 Semantic Status Tokens */
+  --md-success: #146C2E;
+  --md-success-container: #D7F5E0;
+  --md-on-success-container: #0A3818;
 
-/* ============ Tabs ============ */
-.tabs-wrap{ max-width:1160px; margin:0 auto; padding:0 20px; }
-.tabs{ display:flex; gap:4px; padding:8px 0; overflow-x:auto; scrollbar-width:none; }
-.tabs::-webkit-scrollbar{ display:none; }
-.tab{
-  display:flex; align-items:center; gap:7px; padding:7px 13px;
-  border-radius:8px; font-size:13px; font-weight:550; color:var(--muted);
-  white-space:nowrap; transition:background .15s,color .15s; position:relative;
-}
-.tab:hover{ color:var(--ink); background:var(--panel2); }
-.tab.active{ color:var(--ink); background:var(--panel); box-shadow:inset 0 0 0 1px var(--line); }
-.tab .cnt{
-  font-family:var(--mono); font-size:11px; font-weight:600; line-height:1;
-  padding:2px 6px; border-radius:99px; background:var(--panel2); color:var(--muted);
-  border:1px solid var(--line);
-}
-.tab.active .cnt{ color:var(--accent); border-color:color-mix(in srgb,var(--accent) 35%,transparent); }
-.tab .cnt.warn{ color:var(--amber); }
-.tab .cnt.err{ color:var(--red); }
+  --md-warning: #9A5B00;
+  --md-warning-strong: #B45309;
+  --md-warning-container: #FEF3C7;
+  --md-on-warning-container: #451A03;
+  --md-warning-border: #F5D08A;
 
-/* ============ Main ============ */
-main{ max-width:1160px; margin:0 auto; padding:6px 20px 120px; }
+  --md-error: #B3261E;
+  --md-on-error: #FFFFFF;
+  --md-error-container: #FCE8E6;
+  --md-on-error-container: #410E0B;
+  --md-error-border: #F5C2BE;
 
-/* alerts */
-.alert{
-  display:flex; align-items:center; gap:12px; margin:10px 0 14px;
-  padding:10px 14px; border-radius:var(--r);
-  background:color-mix(in srgb,var(--amber) 9%,var(--panel));
-  border:1px solid color-mix(in srgb,var(--amber) 26%,transparent);
-}
-.alert .a-ico{ color:var(--amber); }
-.alert .a-body{ flex:1; min-width:0; }
-.alert .a-title{ font-size:13px; font-weight:600; }
-.alert .a-sub{ font-size:11.5px; color:var(--muted); margin-top:1px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
-.alert .a-time{ font-family:var(--mono); font-size:17px; font-weight:650; color:var(--amber); font-variant-numeric:tabular-nums; white-space:nowrap; }
+  --md-neutral-container: #E8ECEF;
+  --md-on-neutral-container: #3C4043;
 
-/* toolbar */
-.toolbar{ display:flex; align-items:center; gap:12px; padding:10px 2px; }
-.toolbar .grow{ flex:1; }
-.toolbar .count{ font-size:12px; color:var(--dim); }
-.check{
-  appearance:none; width:15px; height:15px; border-radius:4px; flex-shrink:0;
-  border:1.5px solid var(--line2); background:transparent; cursor:pointer;
-  display:inline-grid; place-items:center; transition:background .12s,border-color .12s;
-  vertical-align:middle;
-}
-.check:checked{ background:var(--accent); border-color:var(--accent); }
-.check:checked::after{ content:""; width:8px; height:5px; border-left:2px solid var(--accent-ink); border-bottom:2px solid var(--accent-ink); transform:rotate(-45deg) translateY(-1px); }
-.check-row{ display:flex; align-items:center; gap:8px; font-size:12px; color:var(--muted); cursor:pointer; user-select:none; }
-.check-row:hover{ color:var(--ink); }
+  /* State Layers */
+  --state-hover: rgba(11, 87, 208, 0.05);
+  --state-pressed: rgba(11, 87, 208, 0.10);
+  --state-selected: rgba(11, 87, 208, 0.08);
+  --scrim: rgba(15, 23, 42, 0.42);
 
-.btn{
-  display:inline-flex; align-items:center; gap:6px;
-  padding:7px 12px; border-radius:var(--r-sm); font-size:12.5px; font-weight:550;
-  border:1px solid var(--line2); color:var(--ink); background:transparent;
-  transition:background .15s,border-color .15s; white-space:nowrap;
-}
-.btn:hover{ background:var(--panel2); }
-.btn.primary{ background:var(--accent); border-color:var(--accent); color:var(--accent-ink); }
-.btn.primary:hover{ filter:brightness(1.06); }
-.btn.ghost-warn{ color:var(--amber); border-color:color-mix(in srgb,var(--amber) 40%,transparent); }
-.btn.ghost-warn:hover{ background:color-mix(in srgb,var(--amber) 10%,transparent); }
-.btn:disabled{ opacity:.5; cursor:default; }
-.btn-sm{ padding:5px 9px; font-size:12px; }
+  /* Elevation Shadows */
+  --elev-1: 0 1px 2px rgba(0, 0, 0, 0.06), 0 1px 3px 1px rgba(0, 0, 0, 0.04);
+  --elev-2: 0 2px 6px 2px rgba(0, 0, 0, 0.08), 0 1px 2px rgba(0, 0, 0, 0.06);
+  --elev-3: 0 8px 24px 4px rgba(15, 23, 42, 0.14), 0 2px 6px rgba(15, 23, 42, 0.08);
 
-/* ============ Task rows ============ */
-.list{ display:flex; flex-direction:column; }
-.row{
-  display:grid; grid-template-columns:auto minmax(0,1fr) auto auto;
-  align-items:center; gap:14px;
-  padding:var(--row-py) 12px; border-radius:var(--r);
-  border:1px solid transparent; border-bottom:1px solid var(--line);
-  transition:background .12s;
-}
-.row:last-child{ border-bottom-color:transparent; }
-.row:hover{ background:var(--panel); }
-.row.selected{ background:color-mix(in srgb,var(--accent) 7%,var(--panel)); }
-.row-main{ min-width:0; }
-.row-title{
-  font-size:13.5px; font-weight:560; color:var(--ink);
-  overflow:hidden; display:-webkit-box; -webkit-line-clamp:2; -webkit-box-orient:vertical;
-  word-break:break-all;
-}
-.row-meta{ display:flex; flex-wrap:wrap; align-items:center; gap:6px; margin-top:3px; font-size:12px; color:var(--dim); }
-.row-meta .sep{ color:var(--line2); }
-.badge{
-  display:inline-flex; align-items:center; gap:5px; font-size:11px; font-weight:600;
-  padding:1px 7px; border-radius:99px; line-height:1.6;
-  border:1px solid transparent; white-space:nowrap;
-}
-.badge.download{ color:var(--accent); background:color-mix(in srgb,var(--accent) 10%,transparent); border-color:color-mix(in srgb,var(--accent) 22%,transparent); }
-.badge.paused{ color:var(--amber); background:color-mix(in srgb,var(--amber) 10%,transparent); border-color:color-mix(in srgb,var(--amber) 22%,transparent); }
-.badge.fetch{ color:var(--muted); background:var(--panel2); border-color:var(--line); }
-.badge.waiting{ color:var(--muted); background:var(--panel2); border-color:var(--line); }
-.badge.done{ color:var(--green); background:color-mix(in srgb,var(--green) 10%,transparent); border-color:color-mix(in srgb,var(--green) 22%,transparent); }
-.badge.err{ color:var(--red); background:color-mix(in srgb,var(--red) 10%,transparent); border-color:color-mix(in srgb,var(--red) 22%,transparent); }
-.badge .bdot{ width:5px; height:5px; border-radius:50%; background:currentColor; }
+  /* Radii (M3 Shape Scale) */
+  --r-xs: 6px;
+  --r-sm: 10px;
+  --r-md: 14px;
+  --r-lg: 20px;
+  --r-xl: 24px;
+  --r-full: 9999px;
 
-.progress{ margin-top:8px; display:flex; align-items:center; gap:10px; }
-.track{ flex:1; height:5px; border-radius:99px; background:var(--panel2); overflow:hidden; position:relative; }
-html[data-theme="light"] .track{ background:#E8EBF0; }
-.fill{ height:100%; border-radius:99px; background:var(--accent); transition:width .6s cubic-bezier(.3,.8,.4,1); }
-.fill.paused{ background:var(--amber); }
-.fill.done{ background:var(--green); }
-.fill.indet{ width:35% !important; animation:indet 1.3s ease-in-out infinite; background:var(--dim); }
-@keyframes indet{ 0%{ transform:translateX(-40%);} 60%{ transform:translateX(160%);} 100%{ transform:translateX(260%);} }
-.progress .pct{ font-family:var(--mono); font-size:11.5px; color:var(--muted); font-variant-numeric:tabular-nums; min-width:44px; text-align:right; }
+  /* Typography */
+  --font-sans: "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei UI", "Segoe UI", -apple-system, BlinkMacSystemFont, Roboto, sans-serif;
+  --font-mono: "SF Mono", "JetBrains Mono", "Cascadia Mono", Consolas, ui-monospace, monospace;
 
-.row-nums{ text-align:right; min-width:88px; }
-.row-nums .spd{ font-family:var(--mono); font-size:12.5px; font-weight:600; font-variant-numeric:tabular-nums; }
-.row-nums .spd.active{ color:var(--accent); }
-.row-nums .spd.paused{ color:var(--amber); }
-.row-nums .spd.off{ color:var(--dim); }
-.row-nums .eta{ font-size:11px; color:var(--dim); margin-top:2px; font-family:var(--mono); }
-.row-act{ display:flex; gap:4px; }
-.row-act .icon-btn{ width:30px; height:30px; border:1px solid var(--line); color:var(--muted); }
-.row-act .icon-btn:hover{ color:var(--ink); background:var(--panel2); }
-.row-act .icon-btn.danger:hover{ color:var(--red); border-color:color-mix(in srgb,var(--red) 40%,transparent); background:color-mix(in srgb,var(--red) 8%,transparent); }
+  /* Motion */
+  --ease-standard: cubic-bezier(0.2, 0, 0, 1);
+  --ease-decel: cubic-bezier(0.05, 0.7, 0.1, 1);
+  --dur-fast: 150ms;
+  --dur-med: 250ms;
 
-/* error / source lines */
-.errline{ margin-top:6px; display:flex; align-items:flex-start; gap:6px; font-size:12px; color:var(--red); }
-.errline svg{ margin-top:1px; }
-.srcline{ margin-top:4px; font-size:11.5px; color:var(--dim); display:flex; align-items:center; gap:5px; min-width:0; }
-.srcline span{ overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
-.srcline a{ color:var(--muted); text-decoration:none; border-bottom:1px dashed var(--line2); overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
-.srcline a:hover{ color:var(--accent); }
+  /* Comfortable Density (Single Fixed Tier) */
+  --row-py: 14px;
+  --row-px: 20px;
+  --rail-w: 272px;
+}
 
-/* search */
-.search{
-  display:flex; align-items:center; gap:8px; flex:1; max-width:420px;
-  background:var(--panel); border:1px solid var(--line); border-radius:var(--r-sm);
-  padding:7px 11px; color:var(--dim); transition:border-color .15s;
-}
-.search:focus-within{ border-color:color-mix(in srgb,var(--accent) 45%,transparent); }
-.search input{ flex:1; background:none; border:0; outline:0; color:var(--ink); font-size:13px; min-width:0; }
-.search input::placeholder{ color:var(--dim); }
+html[data-theme="dark"] {
+  --md-surface: #1A1D24;
+  --md-surface-dim: #111318;
+  --md-surface-container-lowest: #14171D;
+  --md-surface-container-low: #13161C;
+  --md-surface-container: #20242D;
+  --md-surface-container-high: #282D38;
+  --md-surface-container-highest: #323846;
 
-.list-foot{ text-align:center; padding:16px 0 4px; font-size:12px; color:var(--dim); }
+  --md-on-surface: #E3E6EC;
+  --md-on-surface-variant: #C4C7CE;
+  --md-on-surface-muted: #939AA6;
+  --md-outline: #7D8490;
+  --md-outline-variant: #2D323E;
 
-.empty{ text-align:center; padding:64px 0 40px; }
-.empty .e-ico{ color:var(--dim); margin:0 auto 12px; opacity:.7; }
-.empty h3{ font-size:14px; font-weight:560; color:var(--muted); }
-.empty p{ font-size:12px; color:var(--dim); margin-top:3px; }
+  --md-primary: #A8C7FA;
+  --md-primary-hover: #C2D8FC;
+  --md-on-primary: #062E6F;
+  --md-primary-container: #004A77;
+  --md-on-primary-container: #C2E7FF;
 
-/* loading spinner row */
-.spin-line{ display:flex; align-items:center; justify-content:center; gap:8px; padding:14px 0; font-size:12px; color:var(--dim); }
-.spinner{ width:15px; height:15px; border-radius:50%; border:2px solid var(--line2); border-top-color:var(--accent); animation:spin .8s linear infinite; }
-@keyframes spin{ to{ transform:rotate(360deg);} }
+  --md-success: #81C995;
+  --md-success-container: #133A22;
+  --md-on-success-container: #C4EED0;
 
-/* ============ Batch bar ============ */
-.batchbar{
-  position:fixed; left:50%; transform:translateX(-50%);
-  bottom:calc(18px + env(safe-area-inset-bottom)); z-index:50;
-  display:none; align-items:center; gap:10px;
-  background:var(--raised); border:1px solid var(--line2);
-  box-shadow:var(--shadow); border-radius:var(--r-lg);
-  padding:8px 10px 8px 16px; font-size:12.5px;
-}
-.batchbar.show{ display:flex; animation:pop .16s ease; }
-.batchbar .n{ font-family:var(--mono); font-weight:650; color:var(--accent); }
+  --md-warning: #FFCC80;
+  --md-warning-strong: #FFB74D;
+  --md-warning-container: #38250A;
+  --md-on-warning-container: #FFE0B2;
+  --md-warning-border: #5C3D11;
 
-/* ============ Toast ============ */
-.toast{
-  position:fixed; top:calc(70px + env(safe-area-inset-top)); right:20px; z-index:80;
-  background:var(--raised); border:1px solid var(--line2); box-shadow:var(--shadow);
-  border-radius:var(--r); padding:10px 14px; font-size:12.5px; color:var(--ink);
-  display:flex; align-items:center; gap:8px; opacity:0; pointer-events:none;
-  transform:translateY(-6px); transition:opacity .18s,transform .18s;
-  max-width:min(90vw,420px);
-}
-.toast.show{ opacity:1; transform:none; }
-.toast .t-ico{ color:var(--accent); }
-.toast.err .t-ico{ color:var(--red); }
-.toast.ok .t-ico{ color:var(--green); }
+  --md-error: #F2B8B5;
+  --md-on-error: #601410;
+  --md-error-container: #441918;
+  --md-on-error-container: #F9DEDC;
+  --md-error-border: #6E2826;
 
-/* ============ Modal ============ */
-.overlay{
-  position:fixed; inset:0; z-index:90; display:none;
-  background:rgba(10,14,20,.45); backdrop-filter:blur(3px);
-  align-items:center; justify-content:center; padding:20px;
-}
-.overlay.open{ display:flex; }
-.modal{
-  width:100%; max-width:400px; background:var(--raised);
-  border:1px solid var(--line2); border-radius:var(--r-lg);
-  box-shadow:var(--shadow); padding:20px; animation:pop .15s ease;
-}
-.modal h3{ font-size:15px; font-weight:650; margin-bottom:4px; }
-.modal .m-sub{ font-size:12px; color:var(--muted); }
-.modal .m-file{
-  margin-top:12px; background:var(--panel2); border:1px solid var(--line);
-  border-radius:var(--r-sm); padding:10px 12px; font-size:12.5px;
-  word-break:break-all; line-height:1.5;
-}
-.modal .m-file .m-path{ color:var(--dim); font-size:11.5px; margin-top:3px; font-family:var(--mono); }
-.modal .m-warn{
-  margin-top:10px; display:flex; gap:8px; align-items:flex-start;
-  font-size:12px; color:var(--amber);
-  background:color-mix(in srgb,var(--amber) 8%,transparent);
-  border:1px solid color-mix(in srgb,var(--amber) 22%,transparent);
-  border-radius:var(--r-sm); padding:9px 11px;
-}
-.modal .m-ok{
-  margin-top:10px; display:flex; gap:8px; align-items:center;
-  font-size:12px; color:var(--muted);
-  background:var(--panel2); border:1px solid var(--line);
-  border-radius:var(--r-sm); padding:9px 11px;
-}
-.modal .m-opt{ margin-top:12px; }
-.modal .m-actions{ display:flex; justify-content:flex-end; gap:8px; margin-top:18px; }
-.btn.danger{ background:var(--red); border-color:var(--red); color:#fff; }
-.btn.danger:hover{ filter:brightness(1.07); }
+  --md-neutral-container: #282D38;
+  --md-on-neutral-container: #C4C7CE;
 
-/* ============ Bottom nav (mobile) ============ */
-.bottomnav{
-  position:fixed; bottom:0; left:0; right:0; z-index:45; display:none;
-  background:color-mix(in srgb,var(--bg) 94%,transparent);
-  backdrop-filter:blur(14px); -webkit-backdrop-filter:blur(14px);
-  border-top:1px solid var(--line);
-  padding:6px 8px calc(6px + env(safe-area-inset-bottom));
-}
-.bottomnav .bn-in{ display:flex; justify-content:space-around; }
-.bn-item{
-  flex:1; max-width:90px; display:flex; flex-direction:column; align-items:center; gap:3px;
-  padding:5px 0 3px; border-radius:8px; color:var(--dim); font-size:10px; font-weight:550;
-  position:relative;
-}
-.bn-item.active{ color:var(--accent); }
-.bn-item .bnum{
-  position:absolute; top:1px; left:calc(50% + 8px);
-  font-family:var(--mono); font-size:9px; font-weight:700; line-height:1;
-  background:var(--accent); color:var(--accent-ink);
-  border-radius:99px; padding:1.5px 4.5px;
-}
-.bn-item.warn .bnum{ background:var(--amber); color:#231603; }
-.bn-item.err .bnum{ background:var(--red); color:#fff; }
-.bn-item .bnum:empty{ display:none; }
+  --state-hover: rgba(168, 199, 250, 0.06);
+  --state-pressed: rgba(168, 199, 250, 0.12);
+  --state-selected: rgba(168, 199, 250, 0.11);
+  --scrim: rgba(0, 0, 0, 0.65);
 
-/* ============ Responsive ============ */
-@media (max-width:760px){
-  .appbar-in{ padding:8px 14px; gap:10px; }
-  .brand-sub, .version-chip{ display:none; }
-  .statline .k{ display:none; }
-  .statline{ gap:12px; }
-  .tabs-wrap{ display:none; }
-  main{ padding:8px 12px 130px; }
-  .bottomnav{ display:block; }
-  .row{ grid-template-columns:auto minmax(0,1fr) auto; gap:10px; padding:calc(var(--row-py) + 2px) 6px; }
-  .row-nums{ display:none; }
-  .row-act{ display:flex; flex-direction:column; gap:3px; }
-  .row-act .icon-btn{ width:38px; height:38px; border:0; }
-  .tid-wrap{ display:none; }
-  .progress{ margin-top:7px; }
-  .toolbar{ flex-wrap:wrap; gap:8px; }
-  .search{ max-width:none; flex-basis:100%; }
-  .batchbar{ bottom:calc(74px + env(safe-area-inset-bottom)); }
-  .alert{ padding:9px 11px; gap:9px; }
-  .alert .a-time{ font-size:15px; }
-  .alert .a-sub{ white-space:normal; display:-webkit-box; -webkit-line-clamp:2; -webkit-box-orient:vertical; }
+  --elev-1: 0 1px 3px rgba(0, 0, 0, 0.32);
+  --elev-2: 0 3px 10px rgba(0, 0, 0, 0.42);
+  --elev-3: 0 12px 32px rgba(0, 0, 0, 0.56);
 }
-@media (prefers-reduced-motion:reduce){
-  *,*::before,*::after{ animation:none !important; transition:none !important; }
+
+/* ================= Reset & Base ================= */
+*, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+html { -webkit-text-size-adjust: 100%; height: 100%; }
+body {
+  background: var(--md-surface-container-low);
+  color: var(--md-on-surface);
+  font-family: var(--font-sans);
+  font-size: 14px;
+  line-height: 1.5;
+  min-height: 100%;
+  -webkit-font-smoothing: antialiased;
+  transition: background-color var(--dur-med) var(--ease-standard), color var(--dur-med) var(--ease-standard);
+}
+button, input, select { font: inherit; color: inherit; }
+button { background: none; border: 0; cursor: pointer; -webkit-tap-highlight-color: transparent; }
+svg { display: block; flex-shrink: 0; }
+a { color: var(--md-primary); text-decoration: none; }
+a:hover { text-decoration: underline; }
+[hidden] { display: none !important; }
+:focus-visible {
+  outline: 2px solid var(--md-primary);
+  outline-offset: 2px;
+}
+.mono, .num {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+.sr-only {
+  position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px;
+  overflow: hidden; clip: rect(0,0,0,0); white-space: nowrap; border: 0;
+}
+
+/* ================= App Shell (M3 Adaptive Layout) ================= */
+.app-shell {
+  display: flex;
+  min-height: 100vh;
+  max-width: 1520px;
+  margin: 0 auto;
+}
+
+/* ================= Left Navigation Drawer / Rail (Desktop) ================= */
+.nav-rail {
+  width: var(--rail-w);
+  flex-shrink: 0;
+  position: sticky;
+  top: 0;
+  height: 100vh;
+  display: flex;
+  flex-direction: column;
+  padding: 16px 14px 14px;
+  gap: 14px;
+  overflow-y: auto;
+  scrollbar-width: thin;
+}
+
+/* Brand Block */
+.brand-row {
+  display: flex;
+  align-items: center;
+  gap: 11px;
+  padding: 4px 6px;
+}
+.brand-mark {
+  width: 38px;
+  height: 38px;
+  border-radius: 12px;
+  background: var(--md-primary);
+  color: var(--md-on-primary);
+  display: grid;
+  place-items: center;
+  box-shadow: var(--elev-1);
+}
+.brand-text { min-width: 0; flex: 1; }
+.brand-title {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 16px;
+  font-weight: 700;
+  letter-spacing: -0.01em;
+  line-height: 1.2;
+}
+.version-pill {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-weight: 600;
+  color: var(--md-on-surface-muted);
+  background: var(--md-surface-container);
+  border: 1px solid var(--md-outline-variant);
+  padding: 1px 7px;
+  border-radius: var(--r-full);
+  line-height: 1.5;
+}
+.brand-sub {
+  font-size: 11.5px;
+  color: var(--md-on-surface-muted);
+  margin-top: 1px;
+}
+
+/* M3 Extended Global Action Button (Pause / Resume All) */
+.global-fab {
+  width: 100%;
+  min-height: 48px;
+  padding: 0 18px;
+  border-radius: var(--r-md);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  font-size: 14px;
+  font-weight: 600;
+  background: var(--md-primary-container);
+  color: var(--md-on-primary-container);
+  box-shadow: var(--elev-1);
+  transition: background-color var(--dur-fast) var(--ease-standard),
+              box-shadow var(--dur-fast) var(--ease-standard),
+              transform var(--dur-fast) var(--ease-standard);
+}
+.global-fab:hover { box-shadow: var(--elev-2); filter: brightness(0.97); }
+.global-fab:active { transform: scale(0.99); }
+.global-fab.is-paused {
+  background: var(--md-primary);
+  color: var(--md-on-primary);
+}
+.global-fab.is-paused:hover { background: var(--md-primary-hover); filter: none; }
+
+/* Navigation Destinations */
+.nav-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.nav-item {
+  position: relative;
+  width: 100%;
+  min-height: 48px;
+  padding: 0 14px 0 16px;
+  border-radius: var(--r-full);
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  font-size: 14px;
+  font-weight: 500;
+  color: var(--md-on-surface-variant);
+  transition: background-color var(--dur-fast) var(--ease-standard), color var(--dur-fast) var(--ease-standard);
+}
+.nav-item:hover {
+  background: var(--state-hover);
+  color: var(--md-on-surface);
+}
+.nav-item.active {
+  background: var(--md-primary-container);
+  color: var(--md-on-primary-container);
+  font-weight: 650;
+}
+.nav-item .nav-label { flex: 1; text-align: left; }
+.nav-badge {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  font-size: 11.5px;
+  font-weight: 650;
+  min-width: 24px;
+  height: 22px;
+  padding: 0 7px;
+  border-radius: var(--r-full);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--md-surface-container);
+  color: var(--md-on-surface-variant);
+}
+.nav-item.active .nav-badge {
+  background: var(--md-surface);
+  color: var(--md-primary);
+}
+.nav-badge.warn {
+  background: var(--md-warning-container);
+  color: var(--md-warning);
+}
+.nav-badge.err {
+  background: var(--md-error-container);
+  color: var(--md-error);
+}
+
+/* Telemetry & Concurrency Card in Rail */
+.telemetry-card {
+  margin-top: auto;
+  background: var(--md-surface);
+  border: 1px solid var(--md-outline-variant);
+  border-radius: var(--r-lg);
+  padding: 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.tele-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.tele-kicker {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--md-on-surface-muted);
+}
+.status-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--md-success);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--md-success) 22%, transparent);
+}
+.status-dot.paused {
+  background: var(--md-warning);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--md-warning) 22%, transparent);
+}
+.status-dot.flood {
+  background: var(--md-error);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--md-error) 22%, transparent);
+}
+.tele-state-tag {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--md-success);
+}
+.tele-state-tag.paused { color: var(--md-warning); }
+.tele-state-tag.flood { color: var(--md-error); }
+
+.tele-speed-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+}
+.tele-speed-val {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  font-size: 21px;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+  color: var(--md-on-surface);
+  line-height: 1.1;
+}
+.sparkline-wrap {
+  width: 100%;
+  height: 36px;
+  border-radius: var(--r-xs);
+  background: var(--md-surface-container-low);
+  padding: 4px 2px 2px;
+  overflow: hidden;
+}
+.sparkline-svg { width: 100%; height: 100%; }
+
+.tele-divider {
+  height: 1px;
+  background: var(--md-outline-variant);
+}
+
+/* Worker Slots & Direct Concurrency Control (1~6) */
+.worker-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 12px;
+}
+.worker-head .wk-label { color: var(--md-on-surface-muted); font-weight: 500; }
+.worker-head .wk-val {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  font-weight: 700;
+  color: var(--md-on-surface);
+}
+.worker-head .wk-val span { color: var(--md-on-surface-muted); font-weight: 500; }
+
+.worker-slots {
+  display: grid;
+  grid-template-columns: repeat(6, 1fr);
+  gap: 5px;
+  margin-top: 6px;
+}
+.slot-bar {
+  height: 6px;
+  border-radius: var(--r-full);
+  background: var(--md-surface-container-high);
+  transition: background-color var(--dur-fast) var(--ease-standard), opacity var(--dur-fast);
+}
+.slot-bar.off { opacity: 0.3; border: 1px dashed var(--md-outline); background: transparent; }
+.slot-bar.active { background: var(--md-primary); }
+.slot-bar.paused { background: var(--md-warning); }
+.slot-bar.fetch { background: var(--md-outline); }
+
+.concurrency-group {
+  display: grid;
+  grid-template-columns: repeat(6, 1fr);
+  gap: 4px;
+  margin-top: 8px;
+}
+.conc-btn {
+  min-height: 44px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  position: relative;
+}
+.conc-btn:disabled { opacity: 0.5; cursor: not-allowed; }
+.conc-btn::before {
+  content: attr(data-n);
+  width: 100%;
+  max-width: 44px;
+  height: 32px;
+  border-radius: var(--r-xs);
+  display: grid;
+  place-items: center;
+  font-family: var(--font-mono);
+  font-size: 12.5px;
+  font-weight: 650;
+  color: var(--md-on-surface-variant);
+  background: var(--md-surface-container-low);
+  border: 1px solid transparent;
+  transition: all var(--dur-fast) var(--ease-standard);
+}
+.conc-btn:hover:not(:disabled)::before {
+  background: var(--md-surface-container-high);
+  color: var(--md-on-surface);
+}
+.conc-btn[aria-pressed="true"]::before {
+  background: var(--md-primary);
+  color: var(--md-on-primary);
+  box-shadow: var(--elev-1);
+}
+.conc-hint {
+  font-size: 11px;
+  color: var(--md-on-surface-muted);
+  margin-top: 2px;
+}
+
+/* Rail Utility Footer */
+.rail-footer {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding-top: 2px;
+}
+.rail-util-btn {
+  min-width: 44px;
+  min-height: 44px;
+  padding: 0 12px;
+  border-radius: var(--r-full);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--md-on-surface-variant);
+  transition: background-color var(--dur-fast), color var(--dur-fast);
+}
+.rail-util-btn:hover {
+  background: var(--state-hover);
+  color: var(--md-on-surface);
+}
+
+/* ================= Mobile Top App Bar (hidden on desktop) ================= */
+.mobile-topbar {
+  display: none;
+  position: sticky;
+  top: 0;
+  z-index: 40;
+  background: var(--md-surface-container-low);
+  border-bottom: 1px solid var(--md-outline-variant);
+  padding-top: env(safe-area-inset-top);
+}
+.mobile-topbar-in {
+  height: 58px;
+  padding: 0 10px 0 14px;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.mobile-brand {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  min-width: 0;
+}
+.mobile-brand .brand-mark { width: 32px; height: 32px; border-radius: 10px; }
+.mobile-brand-name { font-size: 15.5px; font-weight: 700; white-space: nowrap; }
+.mobile-stat-pill {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 5px 10px;
+  border-radius: var(--r-full);
+  background: var(--md-surface);
+  border: 1px solid var(--md-outline-variant);
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  font-size: 11.5px;
+  font-weight: 650;
+  color: var(--md-on-surface);
+  min-height: 34px;
+}
+.mobile-stat-pill .sep { color: var(--md-outline-variant); }
+.mobile-stat-pill .wk { color: var(--md-on-surface-muted); }
+
+/* ================= Workspace Container ================= */
+.workspace-wrap {
+  flex: 1;
+  min-width: 0;
+  padding: 16px 20px 28px 6px;
+  display: flex;
+  flex-direction: column;
+}
+.workspace-sheet {
+  flex: 1;
+  background: var(--md-surface);
+  border: 1px solid var(--md-outline-variant);
+  border-radius: var(--r-xl);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  min-height: calc(100vh - 36px);
+}
+
+/* Tablet Telemetry Strip (shown 768px..1023px only) */
+.tablet-telemetry {
+  display: none;
+  align-items: center;
+  gap: 14px;
+  padding: 10px 20px;
+  background: var(--md-surface-container-low);
+  border-bottom: 1px solid var(--md-outline-variant);
+  font-size: 12.5px;
+}
+
+/* Workspace Header */
+.ws-header {
+  padding: 20px 24px 16px;
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 16px;
+  flex-wrap: wrap;
+}
+.ws-title-group { min-width: 0; }
+.ws-title {
+  font-size: 22px;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+  line-height: 1.25;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.ws-subtitle {
+  margin-top: 4px;
+  font-size: 13px;
+  color: var(--md-on-surface-muted);
+}
+.ws-header-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+/* ================= Alert Banners (Silent Throttle & FloodWait) ================= */
+.banners-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 0 24px 14px;
+}
+.banners-stack:empty { display: none; }
+
+.md-banner {
+  position: relative;
+  overflow: hidden;
+  border-radius: var(--r-md);
+  padding: 12px 16px;
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  border: 1px solid transparent;
+}
+.md-banner.throttle {
+  background: var(--md-warning-container);
+  color: var(--md-on-warning-container);
+  border-color: var(--md-warning-border);
+}
+.md-banner.flood {
+  background: var(--md-error-container);
+  color: var(--md-on-error-container);
+  border-color: var(--md-error-border);
+}
+.banner-icon {
+  width: 36px;
+  height: 36px;
+  border-radius: var(--r-sm);
+  display: grid;
+  place-items: center;
+  flex-shrink: 0;
+}
+.md-banner.throttle .banner-icon {
+  background: color-mix(in srgb, var(--md-warning) 14%, transparent);
+  color: var(--md-warning);
+}
+.md-banner.flood .banner-icon {
+  background: color-mix(in srgb, var(--md-error) 14%, transparent);
+  color: var(--md-error);
+}
+.banner-body { flex: 1; min-width: 0; }
+.banner-title {
+  font-size: 13.5px;
+  font-weight: 700;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.banner-tag {
+  font-size: 11px;
+  font-weight: 650;
+  padding: 1px 8px;
+  border-radius: var(--r-full);
+  background: color-mix(in srgb, currentColor 12%, transparent);
+}
+.banner-sub {
+  font-size: 12.5px;
+  opacity: 0.88;
+  margin-top: 2px;
+}
+.banner-metric {
+  text-align: right;
+  flex-shrink: 0;
+}
+.banner-metric-label {
+  font-size: 10.5px;
+  font-weight: 600;
+  opacity: 0.75;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+.banner-metric-val {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  font-size: 19px;
+  font-weight: 750;
+  line-height: 1.2;
+}
+.md-banner.throttle .banner-metric-val { color: var(--md-warning); }
+.md-banner.flood .banner-metric-val { color: var(--md-error); }
+
+.banner-progress {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: 3px;
+  background: color-mix(in srgb, var(--md-error) 16%, transparent);
+}
+.banner-progress-fill {
+  height: 100%;
+  background: var(--md-error);
+  transition: width 0.9s linear;
+}
+
+/* ================= Toolbar & Controls ================= */
+.panel-toolbar {
+  padding: 6px 24px 10px;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  border-bottom: 1px solid var(--md-outline-variant);
+  flex-wrap: wrap;
+}
+.toolbar-spacer { flex: 1; }
+.toolbar-meta {
+  font-size: 12.5px;
+  color: var(--md-on-surface-muted);
+  white-space: nowrap;
+}
+
+/* Accessible Checkbox with >=44px hit target */
+.check-hit {
+  min-width: 44px;
+  min-height: 44px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  border-radius: var(--r-full);
+  margin: -10px -6px -10px -10px;
+  transition: background-color var(--dur-fast);
+  user-select: none;
+}
+.check-hit:hover { background: var(--state-hover); }
+.check-hit.with-label {
+  padding: 0 12px 0 10px;
+  gap: 10px;
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--md-on-surface-variant);
+}
+.md-check {
+  appearance: none;
+  width: 18px;
+  height: 18px;
+  border-radius: 4px;
+  border: 2px solid var(--md-outline);
+  background: transparent;
+  display: inline-grid;
+  place-items: center;
+  flex-shrink: 0;
+  cursor: pointer;
+  transition: background-color var(--dur-fast), border-color var(--dur-fast);
+}
+.md-check:checked, .md-check:indeterminate {
+  background: var(--md-primary);
+  border-color: var(--md-primary);
+}
+.md-check:checked::after {
+  content: "";
+  width: 10px;
+  height: 6px;
+  border-left: 2.2px solid var(--md-on-primary);
+  border-bottom: 2.2px solid var(--md-on-primary);
+  transform: rotate(-45deg) translateY(-1px);
+}
+.md-check:indeterminate::after {
+  content: "";
+  width: 10px;
+  height: 2.2px;
+  background: var(--md-on-primary);
+  border-radius: 2px;
+}
+
+/* M3 Buttons (All >=44px interactive height) */
+.md-btn {
+  min-height: 40px;
+  padding: 0 16px;
+  border-radius: var(--r-full);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  font-size: 13px;
+  font-weight: 600;
+  white-space: nowrap;
+  position: relative;
+  transition: background-color var(--dur-fast), border-color var(--dur-fast), color var(--dur-fast);
+}
+.md-btn::after {
+  content: "";
+  position: absolute;
+  inset: -2px 0;
+}
+.md-btn.filled {
+  background: var(--md-primary);
+  color: var(--md-on-primary);
+}
+.md-btn.filled:hover:not(:disabled) { background: var(--md-primary-hover); }
+.md-btn.tonal {
+  background: var(--md-primary-container);
+  color: var(--md-on-primary-container);
+}
+.md-btn.tonal:hover:not(:disabled) { filter: brightness(0.96); }
+.md-btn.outlined {
+  border: 1px solid var(--md-outline-variant);
+  color: var(--md-on-surface);
+  background: var(--md-surface);
+}
+.md-btn.outlined:hover:not(:disabled) { background: var(--state-hover); border-color: var(--md-outline); }
+.md-btn.text { color: var(--md-primary); padding: 0 12px; }
+.md-btn.text:hover:not(:disabled) { background: var(--state-hover); }
+.md-btn.danger {
+  background: var(--md-error);
+  color: var(--md-on-error);
+}
+.md-btn.danger:hover:not(:disabled) { filter: brightness(1.07); }
+.md-btn.danger-tonal {
+  background: var(--md-error-container);
+  color: var(--md-on-error-container);
+}
+.md-btn.danger-tonal:hover:not(:disabled) { filter: brightness(0.96); }
+.md-btn:disabled { opacity: 0.45; cursor: not-allowed; }
+
+/* M3 Icon Button (Strict 44px x 44px touch target) */
+.icon-btn {
+  width: 44px;
+  height: 44px;
+  border-radius: var(--r-full);
+  display: inline-grid;
+  place-items: center;
+  color: var(--md-on-surface-variant);
+  transition: background-color var(--dur-fast), color var(--dur-fast);
+  flex-shrink: 0;
+}
+.icon-btn:hover { background: var(--state-hover); color: var(--md-on-surface); }
+.icon-btn.primary-tint { color: var(--md-primary); }
+.icon-btn.primary-tint:hover { background: var(--md-primary-container); color: var(--md-on-primary-container); }
+.icon-btn.danger:hover { background: var(--md-error-container); color: var(--md-error); }
+
+/* M3 Search Bar (Completed Tab) */
+.search-field {
+  flex: 1;
+  min-width: 220px;
+  max-width: 440px;
+  height: 44px;
+  border-radius: var(--r-full);
+  background: var(--md-surface-container-low);
+  border: 1px solid var(--md-outline-variant);
+  display: flex;
+  align-items: center;
+  padding: 0 6px 0 16px;
+  gap: 10px;
+  color: var(--md-on-surface-muted);
+  transition: background-color var(--dur-fast), border-color var(--dur-fast), box-shadow var(--dur-fast);
+}
+.search-field:focus-within {
+  background: var(--md-surface);
+  border-color: var(--md-primary);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--md-primary) 16%, transparent);
+}
+.search-field input {
+  flex: 1;
+  min-width: 0;
+  border: 0;
+  outline: 0;
+  background: transparent;
+  font-size: 13.5px;
+  color: var(--md-on-surface);
+}
+.search-field input::placeholder { color: var(--md-on-surface-muted); }
+.search-clear {
+  width: 36px;
+  height: 36px;
+  border-radius: var(--r-full);
+  display: grid;
+  place-items: center;
+  color: var(--md-on-surface-muted);
+}
+.search-clear:hover { background: var(--md-surface-container-high); color: var(--md-on-surface); }
+
+/* Mobile Quick Controls Row (visible only on mobile in Active tab) */
+.mobile-quick-bar {
+  display: none;
+  padding: 0 16px 12px;
+  gap: 8px;
+}
+
+/* ================= Task Lists & Rows ================= */
+.task-list {
+  display: flex;
+  flex-direction: column;
+}
+.task-row {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto auto;
+  align-items: center;
+  gap: 14px;
+  padding: var(--row-py) var(--row-px);
+  border-bottom: 1px solid var(--md-outline-variant);
+  transition: background-color var(--dur-fast) var(--ease-standard);
+}
+.task-row:hover { background: var(--state-hover); }
+.task-row.selected { background: var(--state-selected); }
+
+.task-main { min-width: 0; }
+.task-title-line {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+}
+.file-kind-ico {
+  margin-top: 2px;
+  width: 20px;
+  height: 20px;
+  border-radius: 6px;
+  display: grid;
+  place-items: center;
+  background: var(--md-surface-container-low);
+  color: var(--md-on-surface-muted);
+  flex-shrink: 0;
+}
+.task-row.st-download .file-kind-ico {
+  background: var(--md-primary-container);
+  color: var(--md-primary);
+}
+.task-row.st-done .file-kind-ico {
+  background: var(--md-success-container);
+  color: var(--md-success);
+}
+.task-row.st-err .file-kind-ico {
+  background: var(--md-error-container);
+  color: var(--md-error);
+}
+.task-title {
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--md-on-surface);
+  line-height: 1.4;
+  overflow: hidden;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  word-break: break-word;
+}
+
+.task-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 8px;
+  margin-top: 5px;
+  font-size: 12px;
+  color: var(--md-on-surface-muted);
+}
+.meta-sep { color: var(--md-outline-variant); user-select: none; }
+.meta-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  max-width: 220px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.meta-tid {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  padding: 1px 6px;
+  border-radius: 5px;
+  background: var(--md-surface-container-low);
+  color: var(--md-on-surface-variant);
+}
+
+/* Status Badges */
+.st-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11.5px;
+  font-weight: 650;
+  padding: 1px 9px;
+  border-radius: var(--r-full);
+  line-height: 1.65;
+  white-space: nowrap;
+}
+.st-badge .bdot { width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
+.st-badge.download { background: var(--md-primary-container); color: var(--md-on-primary-container); }
+.st-badge.paused { background: var(--md-warning-container); color: var(--md-warning); }
+.st-badge.waiting, .st-badge.fetch { background: var(--md-neutral-container); color: var(--md-on-neutral-container); }
+.st-badge.done { background: var(--md-success-container); color: var(--md-success); }
+.st-badge.err { background: var(--md-error-container); color: var(--md-error); }
+
+/* M3 Linear Progress Bar */
+.prog-wrap {
+  margin-top: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+.prog-bar-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.prog-track {
+  flex: 1;
+  height: 6px;
+  border-radius: var(--r-full);
+  background: var(--md-surface-container);
+  overflow: hidden;
+  position: relative;
+}
+.prog-fill {
+  height: 100%;
+  border-radius: var(--r-full);
+  background: var(--md-primary);
+  transition: width 0.65s var(--ease-standard);
+}
+.prog-fill.paused { background: var(--md-warning); }
+.prog-fill.indet {
+  width: 34% !important;
+  background: var(--md-outline);
+  animation: md-indet 1.4s var(--ease-standard) infinite;
+}
+@keyframes md-indet {
+  0% { transform: translateX(-110%); }
+  100% { transform: translateX(310%); }
+}
+.prog-pct {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  font-size: 12px;
+  font-weight: 650;
+  color: var(--md-on-surface-variant);
+  min-width: 46px;
+  text-align: right;
+}
+.prog-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  font-size: 11.5px;
+  color: var(--md-on-surface-muted);
+}
+.prog-mobile-spd { display: none; }
+
+/* Right Numeric Column (Desktop) */
+.task-nums {
+  text-align: right;
+  min-width: 112px;
+  padding-right: 4px;
+}
+.task-spd {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  font-size: 13.5px;
+  font-weight: 700;
+  color: var(--md-primary);
+}
+.task-spd.paused { color: var(--md-warning); }
+.task-spd.off { color: var(--md-on-surface-muted); font-weight: 500; }
+.task-eta {
+  margin-top: 2px;
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  font-size: 11.5px;
+  color: var(--md-on-surface-muted);
+}
+
+.task-actions {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+}
+
+/* Completed Path Strip */
+.path-strip {
+  margin-top: 7px;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 100%;
+  padding: 3px 6px 3px 9px;
+  border-radius: var(--r-xs);
+  background: var(--md-surface-container-low);
+  color: var(--md-on-surface-muted);
+  font-size: 11.5px;
+}
+.path-strip code {
+  font-family: var(--font-mono);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.mini-copy-btn {
+  min-width: 28px;
+  min-height: 28px;
+  padding: 0 7px;
+  border-radius: 5px;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--md-primary);
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+.mini-copy-btn:hover { background: var(--md-primary-container); }
+
+/* Failed Reason & Source Link */
+.fail-reason {
+  margin-top: 8px;
+  padding: 8px 11px;
+  border-radius: var(--r-sm);
+  background: var(--md-error-container);
+  color: var(--md-on-error-container);
+  font-size: 12.5px;
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  line-height: 1.45;
+  word-break: break-word;
+}
+.fail-reason svg { margin-top: 2px; color: var(--md-error); }
+.source-link-row {
+  margin-top: 6px;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--md-on-surface-muted);
+  min-width: 0;
+}
+.source-link-row a {
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* Pending Queue Index Pill */
+.q-idx {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  font-size: 11px;
+  font-weight: 650;
+  color: var(--md-on-surface-muted);
+  background: var(--md-surface-container);
+  padding: 1px 6px;
+  border-radius: 5px;
+  flex-shrink: 0;
+  margin-top: 2px;
+}
+
+/* List Footer / Infinite Scroll */
+.list-footer {
+  padding: 18px 24px 28px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+  font-size: 12.5px;
+  color: var(--md-on-surface-muted);
+}
+.spin-row {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12.5px;
+  color: var(--md-on-surface-muted);
+}
+.spinner {
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  border: 2px solid var(--md-outline-variant);
+  border-top-color: var(--md-primary);
+  animation: spin 0.75s linear infinite;
+}
+@keyframes spin { to { transform: rotate(360deg); } }
+
+/* Empty State */
+.empty-state {
+  padding: 72px 24px;
+  text-align: center;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+}
+.empty-ico {
+  width: 56px;
+  height: 56px;
+  border-radius: var(--r-lg);
+  background: var(--md-surface-container-low);
+  color: var(--md-on-surface-muted);
+  display: grid;
+  place-items: center;
+}
+.empty-state h3 { font-size: 15px; font-weight: 650; color: var(--md-on-surface); }
+.empty-state p { font-size: 13px; color: var(--md-on-surface-muted); max-width: 320px; }
+
+/* ================= Floating Batch Action Bar ================= */
+.batch-bar {
+  position: fixed;
+  left: 50%;
+  bottom: calc(22px + env(safe-area-inset-bottom));
+  transform: translate(-50%, 16px);
+  z-index: 55;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 10px 8px 18px;
+  border-radius: var(--r-full);
+  background: var(--md-on-surface);
+  color: var(--md-surface);
+  box-shadow: var(--elev-3);
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity var(--dur-fast) var(--ease-standard), transform var(--dur-med) var(--ease-decel);
+  max-width: calc(100vw - 24px);
+  flex-wrap: wrap;
+}
+.batch-bar.show {
+  opacity: 1;
+  pointer-events: auto;
+  transform: translate(-50%, 0);
+}
+.batch-count {
+  font-size: 13px;
+  font-weight: 600;
+  white-space: nowrap;
+  margin-right: 4px;
+}
+.batch-count .num {
+  color: var(--md-primary-container);
+  font-weight: 750;
+}
+html[data-theme="dark"] .batch-count .num { color: var(--md-primary); }
+.batch-btn {
+  min-height: 38px;
+  padding: 0 14px;
+  border-radius: var(--r-full);
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12.5px;
+  font-weight: 650;
+  color: var(--md-surface);
+  background: rgba(255, 255, 255, 0.14);
+  white-space: nowrap;
+}
+html[data-theme="dark"] .batch-btn { background: rgba(0, 0, 0, 0.16); }
+.batch-btn:hover { background: rgba(255, 255, 255, 0.24); }
+html[data-theme="dark"] .batch-btn:hover { background: rgba(0, 0, 0, 0.28); }
+.batch-btn.primary {
+  background: var(--md-primary);
+  color: var(--md-on-primary);
+}
+.batch-btn.danger {
+  background: var(--md-error);
+  color: var(--md-on-error);
+}
+
+/* ================= M3 Bottom Navigation Bar (Mobile) ================= */
+.bottom-nav {
+  display: none;
+  position: fixed;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  z-index: 45;
+  background: var(--md-surface-container-low);
+  border-top: 1px solid var(--md-outline-variant);
+  padding: 6px 6px calc(8px + env(safe-area-inset-bottom));
+}
+.bottom-nav-in {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 4px;
+}
+.bn-item {
+  min-height: 56px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  color: var(--md-on-surface-variant);
+  font-size: 11px;
+  font-weight: 550;
+  position: relative;
+}
+.bn-pill {
+  width: 60px;
+  height: 32px;
+  border-radius: var(--r-full);
+  display: grid;
+  place-items: center;
+  position: relative;
+  transition: background-color var(--dur-fast) var(--ease-standard), color var(--dur-fast);
+}
+.bn-item.active {
+  color: var(--md-on-surface);
+  font-weight: 700;
+}
+.bn-item.active .bn-pill {
+  background: var(--md-primary-container);
+  color: var(--md-on-primary-container);
+}
+.bn-badge {
+  position: absolute;
+  top: 1px;
+  right: 6px;
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  font-size: 9.5px;
+  font-weight: 750;
+  line-height: 1;
+  padding: 2px 5px;
+  border-radius: var(--r-full);
+  background: var(--md-primary);
+  color: var(--md-on-primary);
+}
+.bn-badge.warn { background: var(--md-warning); color: #FFFFFF; }
+.bn-badge.err { background: var(--md-error); color: var(--md-on-error); }
+.bn-badge:empty { display: none; }
+
+/* ================= M3 Dialog Modal ================= */
+.modal-scrim {
+  position: fixed;
+  inset: 0;
+  z-index: 90;
+  background: var(--scrim);
+  display: none;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+}
+.modal-scrim.open { display: flex; }
+.md-dialog {
+  width: 100%;
+  max-width: 440px;
+  background: var(--md-surface);
+  border: 1px solid var(--md-outline-variant);
+  border-radius: var(--r-xl);
+  box-shadow: var(--elev-3);
+  padding: 24px;
+  animation: pop-in var(--dur-fast) var(--ease-decel);
+}
+@keyframes pop-in {
+  from { opacity: 0; transform: translateY(8px) scale(0.98); }
+  to { opacity: 1; transform: none; }
+}
+.dialog-title { font-size: 18px; font-weight: 700; color: var(--md-on-surface); }
+.dialog-sub { font-size: 13px; color: var(--md-on-surface-muted); margin-top: 4px; }
+.dialog-file-box {
+  margin-top: 14px;
+  padding: 12px 14px;
+  border-radius: var(--r-md);
+  background: var(--md-surface-container-low);
+  border: 1px solid var(--md-outline-variant);
+}
+.dialog-file-name { font-size: 13.5px; font-weight: 600; word-break: break-word; }
+.dialog-file-path {
+  margin-top: 4px;
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  color: var(--md-on-surface-muted);
+  word-break: break-all;
+}
+.dialog-callout {
+  margin-top: 12px;
+  padding: 10px 12px;
+  border-radius: var(--r-sm);
+  font-size: 12.5px;
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+}
+.dialog-callout.warn {
+  background: var(--md-warning-container);
+  color: var(--md-on-warning-container);
+  border: 1px solid var(--md-warning-border);
+}
+.dialog-callout.info {
+  background: var(--md-surface-container-low);
+  color: var(--md-on-surface-variant);
+  border: 1px solid var(--md-outline-variant);
+}
+.dialog-check-opt {
+  margin-top: 12px;
+  padding: 6px 10px;
+  border-radius: var(--r-sm);
+  border: 1px solid var(--md-outline-variant);
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 46px;
+  cursor: pointer;
+  font-size: 13.5px;
+  font-weight: 550;
+}
+.dialog-check-opt:hover { background: var(--state-hover); }
+.dialog-actions {
+  margin-top: 22px;
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+/* ================= Mobile / Tablet Settings Bottom Sheet ================= */
+.sheet-scrim {
+  position: fixed;
+  inset: 0;
+  z-index: 85;
+  background: var(--scrim);
+  display: none;
+  align-items: flex-end;
+  justify-content: center;
+}
+.sheet-scrim.open { display: flex; }
+.md-sheet {
+  width: 100%;
+  max-width: 520px;
+  background: var(--md-surface);
+  border-radius: var(--r-xl) var(--r-xl) 0 0;
+  padding: 12px 20px calc(22px + env(safe-area-inset-bottom));
+  box-shadow: var(--elev-3);
+  animation: sheet-up var(--dur-med) var(--ease-decel);
+}
+@keyframes sheet-up {
+  from { transform: translateY(100%); }
+  to { transform: translateY(0); }
+}
+.sheet-handle {
+  width: 36px;
+  height: 4px;
+  border-radius: var(--r-full);
+  background: var(--md-outline-variant);
+  margin: 0 auto 14px;
+}
+.sheet-title {
+  font-size: 16px;
+  font-weight: 700;
+  margin-bottom: 14px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+.sheet-section { margin-bottom: 16px; }
+.sheet-label {
+  font-size: 12px;
+  font-weight: 650;
+  color: var(--md-on-surface-muted);
+  margin-bottom: 8px;
+}
+.seg-pair {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 6px;
+  background: var(--md-surface-container-low);
+  padding: 4px;
+  border-radius: var(--r-md);
+}
+.seg-pair button {
+  min-height: 40px;
+  border-radius: var(--r-sm);
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--md-on-surface-variant);
+}
+.seg-pair button.on {
+  background: var(--md-surface);
+  color: var(--md-primary);
+  box-shadow: var(--elev-1);
+}
+
+/* ================= M3 Snackbar / Toast ================= */
+.snackbar {
+  position: fixed;
+  right: 24px;
+  bottom: 24px;
+  z-index: 100;
+  min-height: 48px;
+  max-width: min(92vw, 420px);
+  padding: 10px 16px;
+  border-radius: var(--r-sm);
+  background: #202124;
+  color: #F8F9FA;
+  box-shadow: var(--elev-3);
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  font-size: 13px;
+  font-weight: 500;
+  opacity: 0;
+  pointer-events: none;
+  transform: translateY(10px);
+  transition: opacity var(--dur-fast), transform var(--dur-med) var(--ease-decel);
+}
+html[data-theme="dark"] .snackbar {
+  background: #E3E6EC;
+  color: #1A1D24;
+}
+.snackbar.show {
+  opacity: 1;
+  pointer-events: auto;
+  transform: none;
+}
+.snackbar .sn-ico { color: #81C995; }
+.snackbar.err .sn-ico { color: #F28B82; }
+.snackbar.info .sn-ico { color: #8AB4F8; }
+html[data-theme="dark"] .snackbar .sn-ico { color: #146C2E; }
+html[data-theme="dark"] .snackbar.err .sn-ico { color: #B3261E; }
+html[data-theme="dark"] .snackbar.info .sn-ico { color: #0B57D0; }
+
+/* ================= Responsive Breakpoints ================= */
+/* Tablet (768px - 1023px): Compact Rail */
+@media (max-width: 1023px) and (min-width: 768px) {
+  :root { --rail-w: 88px; }
+  .nav-rail {
+    padding: 14px 8px;
+    align-items: center;
+  }
+  .brand-text, .global-fab span, .telemetry-card { display: none; }
+  .brand-row { padding: 4px; }
+  .global-fab { width: 52px; padding: 0; border-radius: var(--r-md); }
+  .nav-list { width: 100%; align-items: center; gap: 6px; }
+  .nav-item {
+    flex-direction: column;
+    gap: 3px;
+    padding: 6px 4px;
+    min-height: 54px;
+    border-radius: var(--r-md);
+    font-size: 11px;
+  }
+  .nav-item .nav-label { flex: 0; text-align: center; }
+  .nav-badge {
+    position: absolute;
+    top: 3px;
+    right: 6px;
+    min-width: 18px;
+    height: 17px;
+    font-size: 10px;
+    padding: 0 4px;
+  }
+  .rail-footer {
+    margin-top: auto;
+    flex-direction: column;
+  }
+  .rail-util-btn span { display: none; }
+  .tablet-telemetry { display: flex; }
+  .workspace-wrap { padding: 12px 14px 20px 4px; }
+}
+
+/* Mobile (< 768px): Top Bar + Bottom Nav + Sheet */
+@media (max-width: 767px) {
+  .app-shell { display: block; }
+  .nav-rail, .tablet-telemetry { display: none !important; }
+  .mobile-topbar { display: block; }
+  .bottom-nav { display: block; }
+  .workspace-wrap { padding: 0; }
+  .workspace-sheet {
+    border-radius: 0;
+    border: 0;
+    min-height: calc(100vh - 58px);
+    padding-bottom: calc(96px + env(safe-area-inset-bottom));
+  }
+  .ws-header { padding: 16px 16px 10px; }
+  .ws-title { font-size: 19px; }
+  .mobile-quick-bar { display: flex; }
+  .banners-stack { padding: 0 14px 12px; }
+  .md-banner { padding: 11px 12px; gap: 10px; flex-wrap: wrap; }
+  .banner-icon { width: 32px; height: 32px; }
+  .banner-metric-val { font-size: 16px; }
+  .panel-toolbar { padding: 6px 14px 10px; gap: 8px; }
+  .search-field { order: -1; max-width: none; min-width: 0; flex-basis: 100%; margin-bottom: 2px; }
+  .task-row {
+    grid-template-columns: auto minmax(0, 1fr) auto;
+    gap: 8px;
+    padding: 13px 10px 13px 12px;
+    align-items: start;
+  }
+  .task-nums { display: none; }
+  .prog-mobile-spd {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    font-family: var(--font-mono);
+    font-variant-numeric: tabular-nums;
+    font-weight: 650;
+  }
+  .prog-mobile-spd .spd-live { color: var(--md-primary); }
+  .prog-mobile-spd .spd-paused { color: var(--md-warning); }
+  .task-actions { flex-direction: column; gap: 0; margin-top: -4px; }
+  .batch-bar {
+    bottom: calc(80px + env(safe-area-inset-bottom));
+    padding: 6px 8px 6px 14px;
+    gap: 6px;
+  }
+  .snackbar {
+    left: 14px;
+    right: 14px;
+    bottom: calc(82px + env(safe-area-inset-bottom));
+    max-width: none;
+  }
+}
+
+/* Reduced Motion Accessibility */
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
 }
 </style>
 </head>
 <body>
 
-<!-- ================= App bar ================= -->
-<header class="appbar">
-  <div class="appbar-in">
-    <div class="brand">
-      <div class="brand-mark">
-        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v12"/><path d="M6 11l6 6 6-6"/><path d="M4 19h16"/></svg>
+<!-- ================= Mobile Top App Bar ================= -->
+<header class="mobile-topbar">
+  <div class="mobile-topbar-in">
+    <div class="mobile-brand">
+      <div class="brand-mark" aria-hidden="true">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M12 4v11"/><path d="M7 10.5L12 15.5l5-5"/><path d="M5 19.5h14"/></svg>
       </div>
-      <div>
-        <div class="brand-name">TG Down</div>
-        <div class="brand-sub">Telegram Downloader</div>
-      </div>
-      <span class="version-chip" id="versionChip" hidden></span>
+      <span class="mobile-brand-name">TG Down</span>
     </div>
 
-    <div class="statline">
-      <div class="stat" title="全局下载速度">
-        <span class="dot live"></span>
-        <span class="v" id="totalSpeed">0.00 B/s</span>
-        <span class="k">总速度</span>
-      </div>
-      <div class="stat" title="活跃 worker / 并发上限">
-        <span class="v" id="activeStat">0<span style="color:var(--dim)">/–</span></span>
-        <span class="k">worker</span>
-      </div>
-    </div>
+    <button class="mobile-stat-pill" id="mobileStatPill" title="点击调整并发数与主题" aria-label="实时速度与并发设置">
+      <span class="status-dot" id="mobStatusDot"></span>
+      <span id="mobSpeed">0.00 B/s</span>
+      <span class="sep">|</span>
+      <span class="wk" id="mobWorkers">0/–</span>
+    </button>
 
-    <div class="appbar-actions">
-      <button class="icon-btn" id="themeBtn" title="切换主题" aria-label="切换主题">
-        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path id="themeIconPath" d="M12 3v1m0 16v1m9-9h-1M4 12H3m15.36 6.36l-.7-.7M6.34 6.34l-.7-.7m12.02 0l-.7.7M6.34 17.66l-.7.7M12 8a4 4 0 100 8 4 4 0 000-8z"/></svg>
-      </button>
-      <button class="icon-btn" id="gearBtn" title="设置" aria-label="设置">
-        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 00.33 1.82l.06.06a2 2 0 11-2.83 2.83l-.06-.06a1.65 1.65 0 00-1.82-.33 1.65 1.65 0 00-1 1.51V21a2 2 0 11-4 0v-.09A1.65 1.65 0 009 19.4a1.65 1.65 0 00-1.82.33l-.06.06a2 2 0 11-2.83-2.83l.06-.06a1.65 1.65 0 00.33-1.82 1.65 1.65 0 00-1.51-1H3a2 2 0 110-4h.09A1.65 1.65 0 004.6 9a1.65 1.65 0 00-.33-1.82l-.06-.06a2 2 0 112.83-2.83l.06.06a1.65 1.65 0 001.82.33H9a1.65 1.65 0 001-1.51V3a2 2 0 114 0v.09a1.65 1.65 0 001 1.51 1.65 1.65 0 001.82-.33l.06-.06a2 2 0 112.83 2.83l-.06.06a1.65 1.65 0 00-.33 1.82V9a1.65 1.65 0 001.51 1H21a2 2 0 110 4h-.09a1.65 1.65 0 00-1.51 1z"/></svg>
-      </button>
-      <div class="pop" id="settingsPop">
-        <h4>下载设置</h4>
-        <div class="field">
-          <label for="workersSel">并发任务数</label>
-          <select class="select" id="workersSel">
-            <option>1</option><option>2</option><option>3</option><option>4</option><option>5</option><option>6</option>
-          </select>
-        </div>
-        <div class="hint">并发数即时生效，按选择值精确拉起 worker</div>
-        <h4 style="margin-top:13px">外观</h4>
-        <div class="seg" data-tweak="theme" style="margin-bottom:7px">
-          <button data-val="light">浅色</button><button data-val="dark">深色</button>
-        </div>
-        <div class="seg" data-tweak="density" style="margin-bottom:7px">
-          <button data-val="comfortable">舒适</button><button data-val="compact">紧凑</button>
-        </div>
-        <div class="seg" data-tweak="accent">
-          <button data-val="teal">青</button><button data-val="blue">冰蓝</button><button data-val="amber">琥珀</button>
-        </div>
-      </div>
-    </div>
+    <button class="icon-btn" id="mobThemeBtn" aria-label="切换浅色或深色主题" title="切换主题">
+      <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path class="theme-icon-path" d="M21 12.8A9 9 0 1111.2 3 7 7 0 0021 12.8z"/></svg>
+    </button>
+    <button class="icon-btn" id="mobSheetBtn" aria-label="下载设置与并发数" title="下载设置">
+      <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M4 21v-7M4 10V3M12 21v-9M12 8V3M20 21v-5M20 12V3M1 14h6M9 8h6M17 16h6"/></svg>
+    </button>
   </div>
 </header>
 
-<!-- ================= Tabs ================= -->
-<div class="tabs-wrap">
-  <nav class="tabs" role="tablist">
-    <button class="tab active" role="tab" data-tab="active">下载中 <span class="cnt" id="cntActive" hidden></span></button>
-    <button class="tab" role="tab" data-tab="pending">待下载 <span class="cnt warn" id="cntPending" hidden></span></button>
-    <button class="tab" role="tab" data-tab="completed">已完成 <span class="cnt" id="cntCompleted" hidden></span></button>
-    <button class="tab" role="tab" data-tab="failed">失败 <span class="cnt err" id="cntFailed" hidden></span></button>
-  </nav>
-</div>
-
-<!-- ================= Main ================= -->
-<main>
-  <!-- ===== 下载中 ===== -->
-  <section data-panel="active">
-    <div class="alert" id="throttleAlert" hidden>
-      <svg class="a-ico" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M13 2L3 14h7l-1 8 10-12h-7l1-8z"/></svg>
-      <div class="a-body">
-        <div class="a-title">TG 静默限速中 · 下载照常进行</div>
-        <div class="a-sub">下载速度持续低于 200 KB/s，已被 Telegram 限制。保持下载即可，无需干预。</div>
+<div class="app-shell">
+  <!-- ================= Left Navigation Rail (Desktop & Tablet) ================= -->
+  <aside class="nav-rail" aria-label="主导航与控制台">
+    <div class="brand-row">
+      <div class="brand-mark" aria-hidden="true">
+        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M12 4v11"/><path d="M7 10.5L12 15.5l5-5"/><path d="M5 19.5h14"/></svg>
       </div>
-      <div class="a-time num" id="throttleTime">0h00m</div>
-    </div>
-    <div class="alert" id="floodAlert" hidden>
-      <svg class="a-ico" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 3"/></svg>
-      <div class="a-body">
-        <div class="a-title">TG 限速等待中 · 自动恢复</div>
-        <div class="a-sub" id="floodReason">Telegram API 频率限制，正在等待恢复</div>
+      <div class="brand-text">
+        <div class="brand-title">
+          TG Down
+          <span class="version-pill" id="versionChip" hidden></span>
+        </div>
+        <div class="brand-sub">Telegram 批量下载器</div>
       </div>
-      <div class="a-time num" id="floodTime">0s</div>
     </div>
 
-    <div class="toolbar">
-      <label class="check-row"><input type="checkbox" class="check" id="selAllActive">全选</label>
-      <span class="grow"></span>
-      <span class="count" id="activeCount"></span>
-      <button class="btn ghost-warn btn-sm" id="globalPause">
-        <svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor"><path d="M6 4h4v16H6zM14 4h4v16h-4z"/></svg>
-        <span id="globalPauseText">全部暂停</span>
+    <!-- Global Pause / Resume Extended FAB -->
+    <button class="global-fab" id="railGlobalPause" aria-live="polite">
+      <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M6 5h4v14H6zM14 5h4v14h-4z"/></svg>
+      <span>全部暂停</span>
+    </button>
+
+    <!-- 4 Main Navigation Tabs -->
+    <nav class="nav-list" role="tablist" aria-label="任务队列视图">
+      <button class="nav-item active" role="tab" aria-selected="true" data-tab="active">
+        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v12"/><path d="M7 10l5 5 5-5"/><path d="M5 19h14"/></svg>
+        <span class="nav-label">下载中</span>
+        <span class="nav-badge" id="cntActive" hidden></span>
+      </button>
+      <button class="nav-item" role="tab" aria-selected="false" data-tab="pending">
+        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>
+        <span class="nav-label">待下载</span>
+        <span class="nav-badge warn" id="cntPending" hidden></span>
+      </button>
+      <button class="nav-item" role="tab" aria-selected="false" data-tab="completed">
+        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M22 11.08V12a10 10 0 11-5.93-9.14"/><path d="M22 4L12 14.01l-3-3"/></svg>
+        <span class="nav-label">已完成</span>
+        <span class="nav-badge" id="cntCompleted" hidden></span>
+      </button>
+      <button class="nav-item" role="tab" aria-selected="false" data-tab="failed">
+        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 8v4m0 4h.01"/></svg>
+        <span class="nav-label">失败</span>
+        <span class="nav-badge err" id="cntFailed" hidden></span>
+      </button>
+    </nav>
+
+    <!-- Live Telemetry & Direct Concurrency Control -->
+    <section class="telemetry-card" aria-label="实时速率与并发调度">
+      <div class="tele-head">
+        <span class="tele-kicker">
+          <span class="status-dot" id="railStatusDot"></span>
+          全局总速度
+        </span>
+        <span class="tele-state-tag" id="railStateTag">同步中</span>
+      </div>
+      <div class="tele-speed-row">
+        <div class="tele-speed-val" id="totalSpeed">0.00 B/s</div>
+      </div>
+      <div class="sparkline-wrap" aria-hidden="true">
+        <svg class="sparkline-svg" viewBox="0 0 220 32" preserveAspectRatio="none">
+          <defs>
+            <linearGradient id="sparkGrad" x1="0" y1="0" x2="0" y2="1">
+              <stop offset="0%" stop-color="var(--md-primary)" stop-opacity="0.28"/>
+              <stop offset="100%" stop-color="var(--md-primary)" stop-opacity="0.01"/>
+            </linearGradient>
+          </defs>
+          <path id="sparkArea" d="" fill="url(#sparkGrad)"/>
+          <path id="sparkLine" d="" fill="none" stroke="var(--md-primary)" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+        </svg>
+      </div>
+
+      <div class="tele-divider"></div>
+
+      <div>
+        <div class="worker-head">
+          <span class="wk-label">活跃 Worker / 并发上限</span>
+          <span class="wk-val" id="activeStat">0<span>/–</span></span>
+        </div>
+        <div class="worker-slots" id="workerSlots" aria-hidden="true"></div>
+        <div class="concurrency-group" id="railConcGroup" role="group" aria-label="并发任务数设置（1到6）">
+          <button class="conc-btn" data-n="1" aria-label="并发数 1" aria-pressed="false"></button>
+          <button class="conc-btn" data-n="2" aria-label="并发数 2" aria-pressed="false"></button>
+          <button class="conc-btn" data-n="3" aria-label="并发数 3" aria-pressed="false"></button>
+          <button class="conc-btn" data-n="4" aria-label="并发数 4" aria-pressed="false"></button>
+          <button class="conc-btn" data-n="5" aria-label="并发数 5" aria-pressed="false"></button>
+          <button class="conc-btn" data-n="6" aria-label="并发数 6" aria-pressed="false"></button>
+        </div>
+        <div class="conc-hint">选择 1–6 即时生效，按选择值精确拉起 worker</div>
+      </div>
+    </section>
+
+    <!-- Rail Footer Utilities -->
+    <div class="rail-footer">
+      <button class="rail-util-btn" id="themeBtn" title="切换浅色/深色主题" aria-label="切换浅色或深色主题">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path class="theme-icon-path" d="M21 12.8A9 9 0 1111.2 3 7 7 0 0021 12.8z"/></svg>
+        <span id="themeLabel">深色</span>
       </button>
     </div>
+  </aside>
 
-    <div class="list" id="listActive"></div>
-    <div class="empty" id="emptyActive" hidden>
-      <svg class="e-ico" width="34" height="34" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v12"/><path d="M6 11l6 6 6-6"/><path d="M4 19h16"/></svg>
-      <h3>暂无下载任务</h3><p>任务开始后会在这里显示</p>
-    </div>
-  </section>
-
-  <!-- ===== 待下载 ===== -->
-  <section data-panel="pending" hidden>
-    <div class="toolbar">
-      <label class="check-row"><input type="checkbox" class="check" id="selAllPending">全选</label>
-      <span class="grow"></span>
-      <span class="count" id="pendingCountLabel"></span>
-    </div>
-    <div class="list" id="listPending"></div>
-    <div class="spin-line" id="pendingLoading" hidden><span class="spinner"></span>加载中…</div>
-    <div class="empty" id="emptyPending" hidden>
-      <svg class="e-ico" width="34" height="34" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 3"/></svg>
-      <h3>没有待下载任务</h3><p>转发链接或消息给 bot 即可入队</p>
-    </div>
-    <div class="list-foot" id="pendingFoot" hidden></div>
-  </section>
-
-  <!-- ===== 已完成 ===== -->
-  <section data-panel="completed" hidden>
-    <div class="toolbar">
-      <div class="search">
-        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="M21 21l-4.3-4.3"/></svg>
-        <input id="completedSearch" placeholder="搜索文件名 / 频道 / task..." autocomplete="off">
+  <!-- ================= Main Workspace ================= -->
+  <div class="workspace-wrap">
+    <main class="workspace-sheet">
+      <!-- Tablet Telemetry Bar -->
+      <div class="tablet-telemetry">
+        <span class="status-dot" id="tabStatusDot"></span>
+        <span>总速度 <strong class="num" id="tabSpeed">0.00 B/s</strong></span>
+        <span class="meta-sep">·</span>
+        <span>Worker <strong class="num" id="tabWorkers">0/–</strong></span>
+        <span class="toolbar-spacer"></span>
+        <button class="md-btn outlined" id="tabConcBtn">并发设置</button>
       </div>
-      <span class="grow"></span>
-      <span class="count" id="completedCountLabel"></span>
-    </div>
-    <div class="list" id="listCompleted"></div>
-    <div class="spin-line" id="completedLoading" hidden><span class="spinner"></span>加载中…</div>
-    <div class="empty" id="emptyCompleted" hidden>
-      <svg class="e-ico" width="34" height="34" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M20 6L9 17l-5-5"/></svg>
-      <h3>暂无已完成任务</h3><p>完成的下载会在这里显示</p>
-    </div>
-    <div class="list-foot" id="completedFoot" hidden></div>
-  </section>
 
-  <!-- ===== 失败 ===== -->
-  <section data-panel="failed" hidden>
-    <div class="toolbar">
-      <label class="check-row"><input type="checkbox" class="check" id="selAllFailed">全选</label>
-      <span class="grow"></span>
-      <span class="count" id="failedCountLabel"></span>
-    </div>
-    <div class="list" id="listFailed"></div>
-    <div class="empty" id="emptyFailed" hidden>
-      <svg class="e-ico" width="34" height="34" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M12 9v4m0 4h.01M10.3 4l-8 14a1.8 1.8 0 001.6 2.7h16.2a1.8 1.8 0 001.6-2.7l-8-14a1.8 1.8 0 00-3.4 0z"/></svg>
-      <h3>暂无失败任务</h3><p>失败的下载会在这里显示</p>
-    </div>
-  </section>
-</main>
+      <!-- Workspace Header -->
+      <div class="ws-header">
+        <div class="ws-title-group">
+          <h1 class="ws-title" id="wsTitle">下载中</h1>
+          <p class="ws-subtitle" id="wsSubtitle">正在同步队列状态…</p>
+        </div>
+        <div class="ws-header-actions" id="wsHeaderActions"></div>
+      </div>
 
-<!-- ================= Batch bar ================= -->
-<div class="batchbar" id="batchBar">
-  <span>已选 <span class="n" id="batchN">0</span> 项</span>
-  <button class="btn btn-sm primary" id="batchRetry">
-    <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 11-2.6-6.3"/><path d="M21 3v6h-6"/></svg>
-    重试选中
-  </button>
-  <button class="btn btn-sm" id="batchDelete">删除选中</button>
-  <button class="btn btn-sm" id="batchClear" style="border-color:transparent">取消</button>
+      <!-- Mobile Quick Controls (Active Tab) -->
+      <div class="mobile-quick-bar" id="mobileQuickBar">
+        <button class="md-btn tonal" id="mobGlobalPause" style="flex:1">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor"><path d="M6 5h4v14H6zM14 5h4v14h-4z"/></svg>
+          <span>全部暂停</span>
+        </button>
+        <button class="md-btn outlined" id="mobConcQuick">
+          <span>并发 <strong class="num" id="mobConcVal">–</strong></span>
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M6 9l6 6 6-6"/></svg>
+        </button>
+      </div>
+
+      <!-- Global Telegram Rate-Limit Banners -->
+      <div class="banners-stack" id="bannersStack" aria-live="polite" hidden>
+        <!-- TG Silent Throttle Banner -->
+        <div class="md-banner throttle" id="throttleBanner" role="status" hidden>
+          <div class="banner-icon" aria-hidden="true">
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M13 2L3 14h8l-1 8 11-12h-8l0-8z"/></svg>
+          </div>
+          <div class="banner-body">
+            <div class="banner-title">
+              TG 静默限速中
+              <span class="banner-tag">下载照常进行</span>
+            </div>
+            <div class="banner-sub">下载速度持续低于 200 KB/s，已被 Telegram 限制。保持下载即可，无需干预。</div>
+          </div>
+          <div class="banner-metric">
+            <div class="banner-metric-label">累计时长</div>
+            <div class="banner-metric-val" id="throttleElapsed">0m00s</div>
+          </div>
+        </div>
+
+        <!-- TG FloodWait Banner -->
+        <div class="md-banner flood" id="floodBanner" role="alert" hidden>
+          <div class="banner-icon" aria-hidden="true">
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>
+          </div>
+          <div class="banner-body">
+            <div class="banner-title">
+              TG 限速等待中
+              <span class="banner-tag">自动恢复</span>
+            </div>
+            <div class="banner-sub" id="floodReason">Telegram API 频率限制，正在等待恢复</div>
+          </div>
+          <div class="banner-metric">
+            <div class="banner-metric-label">剩余等待</div>
+            <div class="banner-metric-val" id="floodRemaining">0s</div>
+          </div>
+          <div class="banner-progress" aria-hidden="true">
+            <div class="banner-progress-fill" id="floodProgressFill" style="width:100%"></div>
+          </div>
+        </div>
+      </div>
+
+      <!-- ========== PANEL 1: 下载中 ========== -->
+      <section data-panel="active" role="tabpanel" aria-label="下载中任务">
+        <div class="panel-toolbar">
+          <label class="check-hit with-label">
+            <input type="checkbox" class="md-check" id="selAllActive">
+            <span>全选</span>
+          </label>
+          <span class="toolbar-spacer"></span>
+          <span class="toolbar-meta num" id="activeToolbarMeta"></span>
+        </div>
+        <div class="task-list" id="listActive"></div>
+        <div class="empty-state" id="emptyActive" hidden>
+          <div class="empty-ico">
+            <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v12"/><path d="M7 10l5 5 5-5"/><path d="M5 19h14"/></svg>
+          </div>
+          <h3>暂无下载任务</h3>
+          <p>任务开始后会在这里显示</p>
+        </div>
+      </section>
+
+      <!-- ========== PANEL 2: 待下载 ========== -->
+      <section data-panel="pending" role="tabpanel" aria-label="待下载队列" hidden>
+        <div class="panel-toolbar">
+          <label class="check-hit with-label">
+            <input type="checkbox" class="md-check" id="selAllPending">
+            <span>全选已加载</span>
+          </label>
+          <span class="toolbar-spacer"></span>
+          <span class="toolbar-meta" id="pendingToolbarMeta"></span>
+        </div>
+        <div class="task-list" id="listPending"></div>
+        <div class="empty-state" id="emptyPending" hidden>
+          <div class="empty-ico">
+            <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>
+          </div>
+          <h3>没有待下载任务</h3>
+          <p>转发链接或消息给 bot 即可入队</p>
+        </div>
+        <div class="list-footer" id="pendingFooter" hidden></div>
+      </section>
+
+      <!-- ========== PANEL 3: 已完成 ========== -->
+      <section data-panel="completed" role="tabpanel" aria-label="已完成任务" hidden>
+        <div class="panel-toolbar">
+          <label class="check-hit with-label">
+            <input type="checkbox" class="md-check" id="selAllCompleted">
+            <span>全选</span>
+          </label>
+          <div class="search-field">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="M21 21l-4.3-4.3"/></svg>
+            <input type="search" id="completedSearch" placeholder="搜索文件名 / 频道 / task..." autocomplete="off" aria-label="搜索已完成任务">
+            <button class="search-clear" id="completedSearchClear" title="清除搜索" aria-label="清除搜索" hidden>
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M18 6L6 18M6 6l12 12"/></svg>
+            </button>
+          </div>
+          <span class="toolbar-spacer"></span>
+          <span class="toolbar-meta" id="completedToolbarMeta"></span>
+          <button class="md-btn danger-tonal" id="clearCompletedBtn" disabled title="清空全部已完成下载记录（仅记录，不删除磁盘文件）">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 6h18M8 6V4a1 1 0 011-1h6a1 1 0 011 1v2m3 0v14a2 2 0 01-2 2H7a2 2 0 01-2-2V6"/></svg>
+            <span>清空下载记录</span>
+          </button>
+        </div>
+        <div class="task-list" id="listCompleted"></div>
+        <div class="empty-state" id="emptyCompleted" hidden>
+          <div class="empty-ico">
+            <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M20 6L9 17l-5-5"/></svg>
+          </div>
+          <h3 id="emptyCompletedTitle">暂无已完成任务</h3>
+          <p id="emptyCompletedDesc">完成的下载会在这里显示</p>
+        </div>
+        <div class="list-footer" id="completedFooter" hidden></div>
+      </section>
+
+      <!-- ========== PANEL 4: 失败 ========== -->
+      <section data-panel="failed" role="tabpanel" aria-label="失败任务" hidden>
+        <div class="panel-toolbar">
+          <label class="check-hit with-label">
+            <input type="checkbox" class="md-check" id="selAllFailed">
+            <span>全选</span>
+          </label>
+          <span class="toolbar-spacer"></span>
+          <span class="toolbar-meta" id="failedToolbarMeta"></span>
+        </div>
+        <div class="task-list" id="listFailed"></div>
+        <div class="empty-state" id="emptyFailed" hidden>
+          <div class="empty-ico">
+            <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M22 11.08V12a10 10 0 11-5.93-9.14"/><path d="M22 4L12 14.01l-3-3"/></svg>
+          </div>
+          <h3>暂无失败任务</h3>
+          <p>失败的下载会在这里显示</p>
+        </div>
+      </section>
+    </main>
+  </div>
 </div>
 
-<!-- ================= Bottom nav (mobile) ================= -->
-<nav class="bottomnav" role="tablist">
-  <div class="bn-in">
-    <button class="bn-item active" data-tab="active">
-      <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v12"/><path d="M6 11l6 6 6-6"/><path d="M4 19h16"/></svg>
-      下载中 <span class="bnum" id="bnActive"></span>
+<!-- ================= Mobile Bottom Navigation Bar ================= -->
+<nav class="bottom-nav" role="tablist" aria-label="移动端主导航">
+  <div class="bottom-nav-in">
+    <button class="bn-item active" role="tab" aria-selected="true" data-tab="active">
+      <span class="bn-pill">
+        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v12"/><path d="M7 10l5 5 5-5"/><path d="M5 19h14"/></svg>
+        <span class="bn-badge" id="bnActive"></span>
+      </span>
+      <span>下载中</span>
     </button>
-    <button class="bn-item warn" data-tab="pending">
-      <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 3"/></svg>
-      待下载 <span class="bnum" id="bnPending"></span>
+    <button class="bn-item" role="tab" aria-selected="false" data-tab="pending">
+      <span class="bn-pill">
+        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>
+        <span class="bn-badge warn" id="bnPending"></span>
+      </span>
+      <span>待下载</span>
     </button>
-    <button class="bn-item" data-tab="completed">
-      <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M20 6L9 17l-5-5"/></svg>
-      已完成 <span class="bnum" id="bnCompleted"></span>
+    <button class="bn-item" role="tab" aria-selected="false" data-tab="completed">
+      <span class="bn-pill">
+        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 11.08V12a10 10 0 11-5.93-9.14"/><path d="M22 4L12 14.01l-3-3"/></svg>
+        <span class="bn-badge" id="bnCompleted"></span>
+      </span>
+      <span>已完成</span>
     </button>
-    <button class="bn-item err" data-tab="failed">
-      <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 8v4m0 4h.01"/></svg>
-      失败 <span class="bnum" id="bnFailed"></span>
+    <button class="bn-item" role="tab" aria-selected="false" data-tab="failed">
+      <span class="bn-pill">
+        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 8v4m0 4h.01"/></svg>
+        <span class="bn-badge err" id="bnFailed"></span>
+      </span>
+      <span>失败</span>
     </button>
   </div>
 </nav>
 
-<!-- ================= Modal ================= -->
-<div class="overlay" id="overlay">
-  <div class="modal" role="dialog" aria-modal="true">
-    <h3 id="modalTitle">删除任务</h3>
-    <div class="m-sub" id="modalSub">删除后任务记录无法恢复</div>
-    <div id="modalBody"></div>
-    <div class="m-actions">
-      <button class="btn" id="modalCancel">取消</button>
-      <button class="btn danger" id="modalConfirm">确认删除</button>
+<!-- ================= Floating Batch Action Bar ================= -->
+<div class="batch-bar" id="batchBar" role="region" aria-label="批量操作栏">
+  <span class="batch-count">已选 <span class="num" id="batchCount">0</span> 项</span>
+  <button class="batch-btn" id="batchPauseBtn" hidden>批量暂停</button>
+  <button class="batch-btn primary" id="batchResumeBtn" hidden>批量继续</button>
+  <button class="batch-btn primary" id="batchRetryBtn" hidden>重试选中</button>
+  <button class="batch-btn danger" id="batchDeleteBtn">删除选中</button>
+  <button class="batch-btn" id="batchClearBtn">取消</button>
+</div>
+
+<!-- ================= Delete Confirmation Dialog ================= -->
+<div class="modal-scrim" id="deleteModalScrim" role="presentation">
+  <div class="md-dialog" role="dialog" aria-modal="true" aria-labelledby="delModalTitle">
+    <h2 class="dialog-title" id="delModalTitle">删除任务</h2>
+    <p class="dialog-sub" id="delModalSub">删除后任务记录无法恢复</p>
+    <div id="delModalBody"></div>
+    <div class="dialog-actions">
+      <button class="md-btn text" id="delModalCancel">取消</button>
+      <button class="md-btn danger" id="delModalConfirm">确认删除</button>
     </div>
   </div>
 </div>
 
-<!-- ================= Toast ================= -->
-<div class="toast" id="toast">
-  <svg class="t-ico" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path id="toastIconPath" d="M20 6L9 17l-5-5"/></svg>
-  <span id="toastMsg"></span>
+<!-- ================= Clear Completed Confirmation Dialog ================= -->
+<div class="modal-scrim" id="clearCompletedModalScrim" role="presentation">
+  <div class="md-dialog" role="dialog" aria-modal="true" aria-labelledby="clearModalTitle">
+    <h2 class="dialog-title" id="clearModalTitle">清空下载记录</h2>
+    <p class="dialog-sub">将清空全部已完成下载记录（仅记录，不删除磁盘文件）</p>
+    <div class="dialog-callout info" id="clearModalInfo">
+      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="margin-top:2px"><circle cx="12" cy="12" r="9"/><path d="M12 16v-4m0-4h.01"/></svg>
+      <span id="clearModalInfoText">此操作不会删除已下载到本地磁盘的文件，也不会影响下载中、待下载或失败列表。</span>
+    </div>
+    <div class="dialog-actions">
+      <button class="md-btn text" id="clearModalCancel">取消</button>
+      <button class="md-btn danger" id="clearModalConfirm">确认清空</button>
+    </div>
+  </div>
+</div>
+
+<!-- ================= Mobile / Tablet Settings Bottom Sheet ================= -->
+<div class="sheet-scrim" id="settingsSheetScrim" role="presentation">
+  <div class="md-sheet" role="dialog" aria-modal="true" aria-labelledby="sheetTitle">
+    <div class="sheet-handle" aria-hidden="true"></div>
+    <div class="sheet-title" id="sheetTitle">
+      <span>下载调度与外观</span>
+      <span class="version-pill" id="sheetVersionChip" hidden></span>
+    </div>
+
+    <div class="sheet-section">
+      <div class="sheet-label">并发任务数（1–6 即时生效）</div>
+      <div class="concurrency-group" id="sheetConcGroup" role="group" aria-label="移动端并发任务数">
+        <button class="conc-btn" data-n="1" aria-label="并发数 1" aria-pressed="false"></button>
+        <button class="conc-btn" data-n="2" aria-label="并发数 2" aria-pressed="false"></button>
+        <button class="conc-btn" data-n="3" aria-label="并发数 3" aria-pressed="false"></button>
+        <button class="conc-btn" data-n="4" aria-label="并发数 4" aria-pressed="false"></button>
+        <button class="conc-btn" data-n="5" aria-label="并发数 5" aria-pressed="false"></button>
+        <button class="conc-btn" data-n="6" aria-label="并发数 6" aria-pressed="false"></button>
+      </div>
+    </div>
+
+    <div class="sheet-section">
+      <div class="sheet-label">界面主题</div>
+      <div class="seg-pair" id="sheetThemeSeg">
+        <button data-theme-opt="light" class="on">浅色主题</button>
+        <button data-theme-opt="dark">深色主题</button>
+      </div>
+    </div>
+
+    <div style="display:flex;gap:8px;margin-top:8px">
+      <button class="md-btn filled" id="sheetCloseBtn" style="flex:1">完成</button>
+    </div>
+  </div>
+</div>
+
+<!-- ================= M3 Snackbar / Toast ================= -->
+<div class="snackbar" id="snackbar" role="status" aria-live="polite">
+  <svg class="sn-ico" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path id="snIconPath" d="M20 6L9 17l-5-5"/></svg>
+  <span id="snMsg"></span>
 </div>
 
 <script>
 'use strict';
-/* ================= 小工具 ================= */
+
+/* ==========================================================================
+   Inline SVG Icons & Small Utilities
+   ========================================================================== */
+const ICO = {
+  pause: '<svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor"><path d="M6 5h4v14H6zM14 5h4v14h-4z"/></svg>',
+  play: '<svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor"><path d="M8 5v14l11-7z"/></svg>',
+  trash: '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6h18M8 6V4a1 1 0 011-1h6a1 1 0 011 1v2m3 0v14a2 2 0 01-2 2H7a2 2 0 01-2-2V6"/></svg>',
+  remove: '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M18 6L6 18M6 6l12 12"/></svg>',
+  retry: '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 11-2.6-6.3"/><path d="M21 3v6h-6"/></svg>',
+  video: '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="5" width="15" height="14" rx="2"/><path d="M17 10l5-3v10l-5-3"/></svg>',
+  archive: '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 8v13H3V8"/><path d="M1 3h22v5H1z"/><path d="M10 12h4"/></svg>',
+  audio: '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/></svg>',
+  folder: '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7v10a2 2 0 002 2h14a2 2 0 002-2V9a2 2 0 00-2-2h-6l-2-2H5a2 2 0 00-2 2z"/></svg>',
+  warn: '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 9v4m0 4h.01M10.3 4l-8 14a1.8 1.8 0 001.6 2.7h16.2a1.8 1.8 0 001.6-2.7l-8-14a1.8 1.8 0 00-3.4 0z"/></svg>',
+  link: '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M10 13a5 5 0 007.54.54l3-3a5 5 0 00-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 00-7.54-.54l-3 3a5 5 0 007.07 7.07l1.71-1.71"/></svg>',
+  copy: '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 01-2-2V4a2 2 0 012-2h9a2 2 0 012 2v1"/></svg>',
+  sun: 'M12 3v1m0 16v1m9-9h-1M4 12H3m15.36 6.36l-.7-.7M6.34 6.34l-.7-.7m12.02 0l-.7.7M6.34 17.66l-.7.7M12 8a4 4 0 100 8 4 4 0 000-8z',
+  moon: 'M21 12.8A9 9 0 1111.2 3 7 7 0 0021 12.8z'
+};
+
 const $ = s => document.querySelector(s);
 const $$ = s => document.querySelectorAll(s);
 const esc = s => String(s == null ? '' : s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
-const ICO = {
-  pause:'<svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor"><path d="M6 4h4v16H6zM14 4h4v16h-4z"/></svg>',
-  play:'<svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor"><path d="M8 5v14l11-7z"/></svg>',
-  trash:'<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6h18M8 6V4a1 1 0 011-1h6a1 1 0 011 1v2m3 0v14a2 2 0 01-2 2H7a2 2 0 01-2-2V6"/></svg>',
-  retry:'<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 11-2.6-6.3"/><path d="M21 3v6h-6"/></svg>',
-  close:'<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M18 6L6 18M6 6l12 12"/></svg>',
-  warn:'<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M12 9v4m0 4h.01M10.3 4l-8 14a1.8 1.8 0 001.6 2.7h16.2a1.8 1.8 0 001.6-2.7l-8-14a1.8 1.8 0 00-3.4 0z"/></svg>',
-  folder:'<svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7v10a2 2 0 002 2h14a2 2 0 002-2V9a2 2 0 00-2-2h-6l-2-2H5a2 2 0 00-2 2z"/></svg>',
-};
-async function api(url, opts){ const r = await fetch(url, opts); return r; }
-async function apiJson(url, opts){ const r = await api(url, opts); return r.json(); }
-function post(url, body){
-  return body === undefined
-    ? api(url, { method:'POST' })
-    : api(url, { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify(body) });
+
+async function api(url, opts) { return fetch(url, opts); }
+async function apiJson(url, opts) { const r = await api(url, opts); return r.json(); }
+
+function fmtFlood(s) {
+  const sec = Math.max(0, Math.floor(Number(s) || 0));
+  const m = Math.floor(sec / 60), ss = sec % 60;
+  return m > 0 ? `${m}m ${String(ss).padStart(2, '0')}s` : `${ss}s`;
+}
+function fmtThrottle(s) {
+  const sec = Math.max(0, Math.floor(Number(s) || 0));
+  const h = Math.floor(sec / 3600), m = Math.floor((sec % 3600) / 60), ss = sec % 60;
+  return h > 0
+    ? `${h}h${String(m).padStart(2, '0')}m${String(ss).padStart(2, '0')}s`
+    : `${m}m${String(ss).padStart(2, '0')}s`;
+}
+function formatBytes(bytes) {
+  if (!bytes || !isFinite(bytes) || bytes <= 0) return '0 B';
+  const units = ['B', 'KB', 'MB', 'GB', 'TB'];
+  let idx = 0;
+  let v = bytes;
+  while (v >= 1024 && idx < units.length - 1) {
+    v /= 1024;
+    idx++;
+  }
+  return idx === 0 ? `${Math.round(v)} B` : `${v.toFixed(idx >= 3 ? 2 : 1)} ${units[idx]}`;
+}
+function parseSpeedToMBs(str) {
+  if (!str || typeof str !== 'string') return 0;
+  const m = str.trim().match(/^([\d.]+)\s*([KMGTP]?i?B)\/s$/i);
+  if (!m) return 0;
+  const val = parseFloat(m[1]);
+  if (!isFinite(val)) return 0;
+  const u = m[2].toUpperCase();
+  if (u.startsWith('G')) return val * 1024;
+  if (u.startsWith('M')) return val;
+  if (u.startsWith('K')) return val / 1024;
+  return val / (1024 * 1024);
+}
+function fileKindIcon(name) {
+  const n = (name || '').toLowerCase();
+  if (/\.(zip|tar|gz|7z|rar|gguf|safetensors)$/.test(n)) return ICO.archive;
+  if (/\.(flac|mp3|m4a|wav|aac|ogg)$/.test(n)) return ICO.audio;
+  return ICO.video;
+}
+function copyText(text) {
+  if (!text) return;
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    navigator.clipboard.writeText(text).catch(() => fallbackCopy(text));
+  } else {
+    fallbackCopy(text);
+  }
+}
+function fallbackCopy(text) {
+  try {
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    ta.style.position = 'fixed';
+    ta.style.opacity = '0';
+    document.body.appendChild(ta);
+    ta.select();
+    document.execCommand('copy');
+    document.body.removeChild(ta);
+  } catch (e) {}
 }
 
-/* ================= 全局状态 ================= */
+/* ==========================================================================
+   Global State
+   ========================================================================== */
+const savedTheme = localStorage.getItem('tgdown-m3-theme') || localStorage.getItem('tw-theme') || 'light';
 const state = {
   tab: 'active',
-  version: '', downloadSpeed: '0.00 B/s',
-  isDownloading: true, maxWorkers: null, savingWorkers: false,
-  floodWait: { active:false, remaining:0, reason:'' },
-  throttle: { active:false, elapsed:0 },
-  activeTasks: [], pendingTasks: [], completedTasks: [], failedTasks: [],
-  pendingTotal: 0, completedTotal: 0, completedLastTotal: 0,
-  pendingOffset: 0, pendingLimit: 100, pendingHasMore: true, pendingLoading: false,
-  completedOffset: 0, completedLimit: 100, completedHasMore: true, completedLoading: false,
-  completedSearch: '', completedSearchTimer: null,
+  theme: savedTheme === 'dark' ? 'dark' : 'light',
+  version: '',
+  downloadSpeed: '0.00 B/s',
+  speedHistory: new Array(24).fill(0),
+  isDownloading: true,
+  maxWorkers: null,
+  savingWorkers: false,
+  floodWait: { active: false, remaining: 0, total: 0, reason: '' },
+  throttle: { active: false, elapsed: 0 },
+  activeTasks: [],
+  pendingTasks: [],
+  completedTasks: [],
+  failedTasks: [],
+  pendingTotal: 0,
+  completedTotal: 0,
+  completedLastTotal: 0,
+  completedSearchTotal: 0,
+  completedLoadedOnce: false,
+  pendingOffset: 0,
+  pendingLimit: 100,
+  pendingHasMore: true,
+  pendingLoading: false,
+  completedOffset: 0,
+  completedLimit: 100,
+  completedHasMore: true,
+  completedLoading: false,
+  completedSearch: '',
+  completedSearchTimer: null,
   selected: new Set(),
-  deleteModal: { show:false, loading:false, isBatch:false, taskIds:[], fileExists:false, checkFailed:false, filename:'', filePath:'', deleteFile:false },
+  deleteModal: {
+    open: false,
+    loading: false,
+    isBatch: false,
+    taskIds: [],
+    fileExists: false,
+    checkFailed: false,
+    filename: '',
+    filePath: '',
+    deleteFile: false
+  },
+  clearingCompleted: false
 };
 
-/* ================= Toast ================= */
+const inFlight = {
+  status: false,
+  flood: false,
+  active: false,
+  failed: false
+};
+
+/* ==========================================================================
+   Toast / M3 Snackbar
+   ========================================================================== */
 let toastTimer = null;
-function toast(msg, type='success'){
-  const t = $('#toast');
-  t.classList.remove('err','ok');
-  if (type === 'error'){ t.classList.add('err'); $('#toastIconPath').setAttribute('d','M12 8v4m0 4h.01M10.3 4l-8 14a1.8 1.8 0 001.6 2.7h16.2a1.8 1.8 0 001.6-2.7l-8-14a1.8 1.8 0 00-3.4 0z'); }
-  else if (type === 'success'){ t.classList.add('ok'); $('#toastIconPath').setAttribute('d','M20 6L9 17l-5-5'); }
-  else { $('#toastIconPath').setAttribute('d','M12 8v4m0 4h.01M12 3a9 9 0 100 18 9 9 0 000-18z'); }
-  $('#toastMsg').textContent = msg;
-  t.classList.add('show');
+function showToast(msg, type = 'success') {
+  const bar = $('#snackbar');
+  const ico = $('#snIconPath');
+  bar.classList.remove('err', 'info');
+  if (type === 'error') {
+    bar.classList.add('err');
+    ico.setAttribute('d', 'M12 9v4m0 4h.01M10.3 4l-8 14a1.8 1.8 0 001.6 2.7h16.2a1.8 1.8 0 001.6-2.7l-8-14a1.8 1.8 0 00-3.4 0z');
+  } else if (type === 'info') {
+    bar.classList.add('info');
+    ico.setAttribute('d', 'M12 16v-4m0-4h.01M12 3a9 9 0 100 18 9 9 0 000-18z');
+  } else {
+    ico.setAttribute('d', 'M20 6L9 17l-5-5');
+  }
+  $('#snMsg').textContent = msg;
+  bar.classList.add('show');
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => t.classList.remove('show'), 2500);
+  toastTimer = setTimeout(() => bar.classList.remove('show'), 2600);
 }
 
-/* ================= Tab 切换 ================= */
-function switchTab(tab){
-  state.tab = tab;
-  state.selected.clear(); updateBatchBar();
-  $$('.tab').forEach(b => b.classList.toggle('active', b.dataset.tab === tab));
-  $$('.bn-item').forEach(b => b.classList.toggle('active', b.dataset.tab === tab));
-  $$('section[data-panel]').forEach(s => s.hidden = s.dataset.panel !== tab);
-  if (tab === 'completed' && state.completedTasks.length === 0) resetCompletedList();
-  if (tab === 'pending' && state.pendingTasks.length === 0) fetchPending(true);
-  window.scrollTo({ top: 0 });
-}
-$$('[data-tab]').forEach(b => b.addEventListener('click', () => switchTab(b.dataset.tab)));
+/* ==========================================================================
+   Theme Management (Light Default / Dark Toggle, Syncs PWA theme-color)
+   ========================================================================== */
+function applyTheme() {
+  document.documentElement.dataset.theme = state.theme;
+  localStorage.setItem('tgdown-m3-theme', state.theme);
+  localStorage.setItem('tw-theme', state.theme);
 
-/* ================= 选择 & 批量 ================= */
-function currentTabTasks(){
-  switch (state.tab){
-    case 'active': return state.activeTasks;
-    case 'pending': return state.pendingTasks;
-    case 'completed': return state.completedTasks;
-    case 'failed': return state.failedTasks;
-  }
-  return [];
+  const isDark = state.theme === 'dark';
+  $$('.theme-icon-path').forEach(p => p.setAttribute('d', isDark ? ICO.sun : ICO.moon));
+  $('#themeLabel').textContent = isDark ? '浅色' : '深色';
+
+  $$('#sheetThemeSeg button').forEach(b => b.classList.toggle('on', b.dataset.themeOpt === state.theme));
+
+  // Sync browser / PWA status bar color
+  document.querySelectorAll('meta[name="theme-color"]').forEach(m => m.remove());
+  const meta = document.createElement('meta');
+  meta.name = 'theme-color';
+  meta.content = isDark ? '#13161C' : '#F0F4F9';
+  document.head.appendChild(meta);
+  const appleMeta = $('#metaAppleStatus');
+  if (appleMeta) appleMeta.setAttribute('content', isDark ? 'black-translucent' : 'default');
 }
-function updateBatchBar(){
-  const n = state.selected.size;
-  $('#batchBar').classList.toggle('show', n > 0);
-  $('#batchN').textContent = n;
-  $$('.row').forEach(r => {
-    const on = state.selected.has(r.dataset.id);
-    r.classList.toggle('selected', on);
-    const c = r.querySelector('.check'); if (c) c.checked = on;
+
+/* ==========================================================================
+   Telemetry, Banners, Counts & Header
+   ========================================================================== */
+function renderSparkline() {
+  const hist = state.speedHistory;
+  const maxVal = Math.max(1, ...hist) * 1.15;
+  const w = 220, h = 30;
+  const pts = hist.map((v, i) => {
+    const x = (i / (hist.length - 1)) * w;
+    const y = h - (v / maxVal) * (h - 4) - 2;
+    return [x.toFixed(1), y.toFixed(1)];
   });
-  // 全选勾状态
-  const tasks = currentTabTasks();
-  const allSel = tasks.length > 0 && tasks.every(t => state.selected.has(t.task_id));
-  const map = { active:'selAllActive', pending:'selAllPending', completed:null, failed:'selAllFailed' };
-  const selEl = map[state.tab] && $( '#' + map[state.tab] );
-  if (selEl) selEl.checked = allSel;
+  const lineD = pts.map((p, i) => `${i === 0 ? 'M' : 'L'}${p[0]},${p[1]}`).join(' ');
+  const areaD = `${lineD} L${w},${h} L0,${h} Z`;
+  $('#sparkLine').setAttribute('d', lineD);
+  $('#sparkArea').setAttribute('d', areaD);
 }
-function toggleSelect(id){
-  if (state.selected.has(id)) state.selected.delete(id); else state.selected.add(id);
-  updateBatchBar();
-}
-document.addEventListener('change', e => {
-  if (!e.target.classList.contains('check')) return;
-  const row = e.target.closest('.row');
-  if (row){
-    if (e.target.checked) state.selected.add(row.dataset.id); else state.selected.delete(row.dataset.id);
-    updateBatchBar();
-  }
-});
-[['selAllActive','active'],['selAllPending','pending'],['selAllFailed','failed']].forEach(([id])=>{
-  const el = document.getElementById(id);
-  if (!el) return;
-  el.addEventListener('change', () => {
-    const panel = el.closest('section');
-    panel.querySelectorAll('.row').forEach(r => {
-      if (el.checked) state.selected.add(r.dataset.id); else state.selected.delete(r.dataset.id);
-    });
-    updateBatchBar();
-  });
-});
-$('#batchClear').addEventListener('click', () => { state.selected.clear(); updateBatchBar(); });
-$('#batchDelete').addEventListener('click', batchDelete);
-$('#batchRetry').addEventListener('click', batchRetry);
 
-/* ================= 数据拉取 ================= */
-async function fetchVersion(){
-  try { state.version = (await (await api('/get_app_version')).text()).trim(); } catch(e){ state.version = ''; }
-  if (state.version){ const v = $('#versionChip'); v.textContent = 'v' + state.version; v.hidden = false; }
+function renderTelemetry() {
+  const activeWorkers = state.activeTasks.filter(t => t.status === 'active' && t.phase !== 'fetching').length;
+  const fetchingCount = state.activeTasks.filter(t => t.status === 'active' && t.phase === 'fetching').length;
+  const pausedCount = state.activeTasks.filter(t => t.status === 'paused').length;
+  const maxW = state.maxWorkers;
+  const maxWText = maxW ? String(maxW) : '–';
+
+  $('#totalSpeed').textContent = state.downloadSpeed;
+  $('#mobSpeed').textContent = state.downloadSpeed;
+  $('#tabSpeed').textContent = state.downloadSpeed;
+
+  $('#activeStat').innerHTML = `${activeWorkers}<span>/${maxWText}</span>`;
+  $('#mobWorkers').textContent = `${activeWorkers}/${maxWText}`;
+  $('#tabWorkers').textContent = `${activeWorkers}/${maxWText}`;
+  $('#mobConcVal').textContent = maxWText;
+
+  // Status dot & tag
+  const isFlood = state.floodWait.active && state.floodWait.remaining > 0;
+  const dotCls = isFlood ? 'flood' : (!state.isDownloading ? 'paused' : '');
+  ['#railStatusDot', '#mobStatusDot', '#tabStatusDot'].forEach(sel => {
+    const el = $(sel);
+    if (el) el.className = 'status-dot' + (dotCls ? ' ' + dotCls : '');
+  });
+  const tag = $('#railStateTag');
+  if (isFlood) {
+    tag.textContent = '限速等待';
+    tag.className = 'tele-state-tag flood';
+  } else if (!state.isDownloading) {
+    tag.textContent = '已全部暂停';
+    tag.className = 'tele-state-tag paused';
+  } else if (state.throttle.active) {
+    tag.textContent = '静默限速';
+    tag.className = 'tele-state-tag paused';
+  } else {
+    tag.textContent = activeWorkers > 0 ? '下载中' : '队列空闲';
+    tag.className = 'tele-state-tag';
+  }
+
+  // Worker slots (only update DOM when signature changes)
+  const slotsEl = $('#workerSlots');
+  const limit = maxW || 0;
+  const slotsSig = `${limit}|${activeWorkers}|${fetchingCount}|${pausedCount}|${state.isDownloading}|${isFlood}`;
+  if (slotsEl.dataset.sig !== slotsSig) {
+    slotsEl.dataset.sig = slotsSig;
+    let slotsHtml = '';
+    for (let i = 0; i < 6; i++) {
+      let cls = 'slot-bar';
+      if (limit > 0 && i >= limit) cls += ' off';
+      else if (i < activeWorkers && state.isDownloading && !isFlood) cls += ' active';
+      else if (i < activeWorkers + fetchingCount && state.isDownloading) cls += ' fetch';
+      else if (i < activeWorkers + fetchingCount + pausedCount) cls += ' paused';
+      slotsHtml += `<span class="${cls}"></span>`;
+    }
+    slotsEl.innerHTML = slotsHtml;
+  }
+
+  // Concurrency buttons pressed & disabled state
+  $$('.conc-btn').forEach(b => {
+    b.setAttribute('aria-pressed', String(maxW !== null && Number(b.dataset.n) === maxW));
+    b.disabled = state.savingWorkers;
+  });
+
+  renderSparkline();
+  renderGlobalPause();
 }
-async function fetchDownloadStatus(){
+
+function renderGlobalPause() {
+  const railBtn = $('#railGlobalPause');
+  const mobBtn = $('#mobGlobalPause');
+  const desired = state.isDownloading ? 'downloading' : 'paused';
+  if (railBtn.dataset.state === desired) return;
+  railBtn.dataset.state = desired;
+  if (state.isDownloading) {
+    railBtn.classList.remove('is-paused');
+    railBtn.innerHTML = `${ICO.pause}<span>全部暂停</span>`;
+    mobBtn.className = 'md-btn tonal';
+    mobBtn.innerHTML = `${ICO.pause}<span>全部暂停</span>`;
+  } else {
+    railBtn.classList.add('is-paused');
+    railBtn.innerHTML = `${ICO.play}<span>全部继续</span>`;
+    mobBtn.className = 'md-btn filled';
+    mobBtn.innerHTML = `${ICO.play}<span>全部继续</span>`;
+  }
+}
+
+function renderBanners() {
+  const th = $('#throttleBanner');
+  const fl = $('#floodBanner');
+  const stack = $('#bannersStack');
+
+  const showThrottle = !!state.throttle.active;
+  const showFlood = !!(state.floodWait.active && state.floodWait.remaining > 0);
+
+  th.hidden = !showThrottle;
+  if (showThrottle) {
+    $('#throttleElapsed').textContent = fmtThrottle(state.throttle.elapsed);
+  }
+
+  fl.hidden = !showFlood;
+  if (showFlood) {
+    $('#floodRemaining').textContent = fmtFlood(state.floodWait.remaining);
+    $('#floodReason').textContent = state.floodWait.reason || 'Telegram API 频率限制，正在等待恢复';
+    const denom = Math.max(1, state.floodWait.total || state.floodWait.remaining);
+    const pct = Math.max(0, Math.min(100, (state.floodWait.remaining / denom) * 100));
+    $('#floodProgressFill').style.width = pct.toFixed(1) + '%';
+  }
+
+  stack.hidden = !(showThrottle || showFlood);
+}
+
+function renderCountsAndHeader() {
+  const cActive = state.activeTasks.length;
+  const cPending = state.pendingTotal;
+  const cCompleted = state.completedTotal;
+  const cFailed = state.failedTasks.length;
+
+  const setBadge = (id, n) => {
+    const el = document.getElementById(id);
+    if (!el) return;
+    el.textContent = n > 0 ? String(n) : '';
+    el.hidden = n <= 0;
+  };
+  setBadge('cntActive', cActive);
+  setBadge('cntPending', cPending);
+  setBadge('cntCompleted', cCompleted);
+  setBadge('cntFailed', cFailed);
+
+  $('#bnActive').textContent = cActive > 0 ? String(cActive) : '';
+  $('#bnPending').textContent = cPending > 0 ? (cPending > 99 ? '99+' : String(cPending)) : '';
+  $('#bnCompleted').textContent = cCompleted > 0 ? (cCompleted > 99 ? '99+' : String(cCompleted)) : '';
+  $('#bnFailed').textContent = cFailed > 0 ? String(cFailed) : '';
+
+  const dl = state.activeTasks.filter(t => t.status === 'active' && t.phase !== 'fetching').length;
+  const paused = state.activeTasks.filter(t => t.status === 'paused').length;
+  const other = cActive - dl - paused;
+  const maxWStr = state.maxWorkers ? ` · 当前并发上限 ${state.maxWorkers}` : '';
+
+  const titles = {
+    active: ['下载中', cActive ? `${dl} 个下载中${paused ? ` · ${paused} 个已暂停` : ''}${other ? ` · ${other} 个准备中` : ''}${maxWStr}` : '暂无下载任务，队列空闲'],
+    pending: ['待下载', cPending ? `${cPending} 个待下载 · 队列按消息顺序处理` : '没有待下载任务'],
+    completed: ['已完成', `${cCompleted} 条完成记录 · 支持按文件名 / 频道 / task 搜索`],
+    failed: ['失败', cFailed ? `${cFailed} 个失败任务 · 可查看失败原因、源链接或重试` : '暂无失败任务']
+  };
+  const [title, sub] = titles[state.tab];
+  $('#wsTitle').textContent = title;
+  $('#wsSubtitle').textContent = sub;
+
+  // Toolbar counters
+  $('#pendingToolbarMeta').textContent = cPending > 0 ? `${cPending} 个待下载 · 队列按消息顺序处理` : '';
+  const shownCompTotal = state.completedSearch ? state.completedSearchTotal : state.completedTotal;
+  $('#completedToolbarMeta').textContent = state.completedSearch
+    ? `匹配 ${shownCompTotal} 条记录`
+    : `${state.completedTotal} 条完成记录`;
+  $('#failedToolbarMeta').textContent = cFailed > 0 ? `${cFailed} 个失败任务` : '';
+
+  // Clear Completed Button disabled when no completed records
+  const clearBtn = $('#clearCompletedBtn');
+  if (clearBtn) clearBtn.disabled = state.completedTotal <= 0 || state.clearingCompleted;
+
+  // Contextual Header Actions (Retry All on Failed Tab)
+  const headerAct = $('#wsHeaderActions');
+  const showRetryAll = state.tab === 'failed' && cFailed > 0;
+  const headerSig = showRetryAll ? 'retryAll' : 'none';
+  if (headerAct.dataset.sig !== headerSig) {
+    headerAct.dataset.sig = headerSig;
+    if (showRetryAll) {
+      headerAct.innerHTML = `<button class="md-btn tonal" id="retryAllFailedBtn">${ICO.retry}<span>全部重试</span></button>`;
+      $('#retryAllFailedBtn').addEventListener('click', () => batchRetryIds(state.failedTasks.map(t => t.task_id)));
+    } else {
+      headerAct.innerHTML = '';
+    }
+  }
+
+  $('#mobileQuickBar').hidden = state.tab !== 'active';
+}
+
+/* ==========================================================================
+   Data Fetching (Exact Production API Contract)
+   ========================================================================== */
+async function fetchVersion() {
+  try {
+    state.version = (await (await api('/get_app_version')).text()).trim();
+  } catch (e) {
+    state.version = '';
+  }
+  if (state.version) {
+    const vText = 'v' + state.version;
+    const v1 = $('#versionChip');
+    v1.textContent = vText;
+    v1.hidden = false;
+    const v2 = $('#sheetVersionChip');
+    if (v2) { v2.textContent = vText; v2.hidden = false; }
+  }
+}
+
+async function fetchDownloadStatus() {
+  if (inFlight.status) return;
+  inFlight.status = true;
   try {
     const d = await apiJson('/get_download_status');
-    if (d && d.download_speed){ state.downloadSpeed = d.download_speed; $('#totalSpeed').textContent = d.download_speed; }
-  } catch(e){}
+    if (d && d.download_speed) {
+      state.downloadSpeed = d.download_speed;
+      state.speedHistory.push(parseSpeedToMBs(d.download_speed));
+      if (state.speedHistory.length > 24) state.speedHistory.shift();
+      renderTelemetry();
+    }
+  } catch (e) {}
+  inFlight.status = false;
 }
-function fmtFlood(s){
-  const m = Math.floor(s/60), ss = s%60;
-  return m > 0 ? `${m}m ${String(ss).padStart(2,'0')}s` : `${ss}s`;
-}
-function fmtThrottle(s){
-  const h = Math.floor(s/3600), m = Math.floor(s%3600/60), ss = s%60;
-  return h > 0 ? `${h}h${String(m).padStart(2,'0')}m${String(ss).padStart(2,'0')}s` : `${m}m${String(ss).padStart(2,'0')}s`;
-}
-async function fetchFloodWait(){
+
+async function fetchFloodWait() {
+  if (inFlight.flood) return;
+  inFlight.flood = true;
   try {
     const d = await apiJson('/get_flood_wait');
-    // flood wait（服务端为唯一时钟源，本地不做递减，防双写者跳秒）
-    if (d.active){
-      if (!state.floodWait.active || d.remaining > state.floodWait.remaining) state.floodWait.remaining = d.remaining;
+    // Server is the sole clock source (no local decrement, prevents jump-seconds)
+    if (d.active) {
+      const rem = Math.max(0, Number(d.remaining) || 0);
+      if (!state.floodWait.active || rem > state.floodWait.total) {
+        state.floodWait.total = Math.max(1, rem);
+      }
+      state.floodWait.remaining = rem;
+    } else {
+      state.floodWait.remaining = 0;
+      state.floodWait.total = 0;
     }
     state.floodWait.active = !!d.active;
     state.floodWait.reason = d.reason || '';
-    if (!d.active) state.floodWait.remaining = 0;
-    if (d.throttle){
-      if (d.throttle.active){
-        if (!state.throttle.active || d.throttle.elapsed > state.throttle.elapsed) state.throttle.elapsed = d.throttle.elapsed;
-      }
+
+    if (d.throttle) {
       state.throttle.active = !!d.throttle.active;
-      if (!d.throttle.active) state.throttle.elapsed = 0;
+      state.throttle.elapsed = d.throttle.active ? Math.max(0, Number(d.throttle.elapsed) || 0) : 0;
     }
     renderBanners();
-  } catch(e){}
+    renderTelemetry();
+  } catch (e) {}
+  inFlight.flood = false;
 }
-function renderBanners(){
-  const th = $('#throttleAlert');
-  th.hidden = !state.throttle.active;
-  if (state.throttle.active) $('#throttleTime').textContent = fmtThrottle(state.throttle.elapsed);
-  const fl = $('#floodAlert');
-  const showFlood = state.floodWait.active && state.floodWait.remaining > 0;
-  fl.hidden = !showFlood;
-  if (showFlood){
-    $('#floodTime').textContent = fmtFlood(state.floodWait.remaining);
-    $('#floodReason').textContent = state.floodWait.reason || 'Telegram API 频率限制，正在等待恢复';
-  }
-}
-async function fetchMaxWorkers(){
+
+async function fetchMaxWorkers() {
   try {
     const d = await apiJson('/get_max_workers');
-    if (d && d.max_workers){ state.maxWorkers = d.max_workers; $('#workersSel').value = String(d.max_workers); }
-  } catch(e){}
-  updateActiveStat();
+    if (d && d.max_workers) {
+      state.maxWorkers = Number(d.max_workers);
+    }
+  } catch (e) {}
+  renderTelemetry();
+  renderCountsAndHeader();
 }
-function updateActiveStat(){
-  const dl = state.activeTasks.filter(t => t.status === 'active' && t.phase !== 'fetching').length;
-  $('#activeStat').innerHTML = state.maxWorkers ? `${dl}<span style="color:var(--dim)">/${state.maxWorkers}</span>` : String(dl);
-}
-async function fetchDownloadState(){
+
+async function fetchDownloadState() {
   try {
     const s = (await (await api('/get_download_state')).text()).trim();
     state.isDownloading = (s === 'downloading');
-    renderGlobalPause();
-  } catch(e){}
-}
-function renderGlobalPause(){
-  $('#globalPauseText').textContent = state.isDownloading ? '全部暂停' : '全部继续';
-  const b = $('#globalPause');
-  if (state.isDownloading){
-    b.innerHTML = '<svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor"><path d="M6 4h4v16H6zM14 4h4v16h-4z"/></svg><span id="globalPauseText">全部暂停</span>';
-  } else {
-    b.innerHTML = '<svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor"><path d="M8 5v14l11-7z"/></svg><span id="globalPauseText">全部继续</span>';
-  }
+    renderTelemetry();
+  } catch (e) {}
 }
 
-/* ================= Actives（1s 轮询，增量更新 DOM） ================= */
-async function fetchActive(){
+/* ==========================================================================
+   Active Tasks (1s polling, incremental DOM update without full rebuild)
+   ========================================================================== */
+async function fetchActive() {
+  if (inFlight.active) return;
+  inFlight.active = true;
   try {
     const list = await apiJson('/get_download_list?already_down=false');
     const rows = (Array.isArray(list) ? list : []).filter(t => t.download_progress_raw < 100);
     state.activeTasks = rows;
     renderActive();
-    updateActiveStat();
-  } catch(e){}
+    renderTelemetry();
+    renderCountsAndHeader();
+  } catch (e) {}
+  inFlight.active = false;
 }
-function statusInfo(t){
+
+function activeStatusInfo(t) {
   if (t.status === 'paused') return ['paused', '已暂停'];
   if (t.status === 'waiting') return ['waiting', '等待中'];
   if (t.phase === 'fetching') return ['fetch', '获取文件信息'];
   return ['download', '下载中'];
 }
-function rowActions(t){
-  let h = '';
-  if (t.status === 'active' && t.phase !== 'fetching') h += `<button class="icon-btn" data-act="pause" title="暂停">${ICO.pause}</button>`;
-  if (t.status === 'paused') h += `<button class="icon-btn" data-act="resume" title="继续">${ICO.play}</button>`;
-  h += `<button class="icon-btn danger" data-act="delete" title="删除">${ICO.trash}</button>`;
-  return h;
-}
-function activeRowHtml(t){
-  const [cls, label] = statusInfo(t);
-  const isFetch = t.phase === 'fetching' && t.status !== 'paused';
-  const isPaused = t.status === 'paused';
-  const pct = t.download_progress_raw || 0;
-  const progress = (isFetch || t.status === 'waiting')
-    ? `<div class="progress"><div class="track"><div class="fill indet"></div></div><span class="pct">—</span></div>`
-    : `<div class="progress">
-         <div class="track"><div class="fill ${isPaused?'paused':''}" style="width:${Math.min(100, pct)}%"></div></div>
-         <span class="pct">${Number(t.download_progress_raw ?? 0).toFixed(1)}%</span>
-       </div>`;
-  const spdCls = isPaused ? 'paused' : (isFetch || t.status==='waiting' ? 'off' : 'active');
-  const spd = (isFetch || t.status==='waiting') ? '—' : (isPaused ? '已暂停' : (t.download_speed || '0.00 B/s'));
+
+function computeActiveMetrics(t) {
+  const [cls, label] = activeStatusInfo(t);
+  const isIndet = cls === 'fetch' || cls === 'waiting';
+  const isPaused = cls === 'paused';
+  const pct = Math.max(0, Math.min(100, Number(t.download_progress_raw ?? 0)));
+  const spdLabel = isIndet ? '—' : (isPaused ? '已暂停' : (t.download_speed || '0.00 B/s'));
+  const spdCls = isPaused ? 'paused' : (isIndet ? 'off' : '');
   const sizeTxt = (t.total_size && t.total_size !== '未知') ? t.total_size : '';
-  const sub = (t.status === 'active' && t.phase !== 'fetching' && t.eta) ? '剩余 ' + t.eta : '';
+  const etaTxt = (cls === 'download' && t.eta) ? ('剩余 ' + t.eta) : '';
+  const totalBytes = Number(t.total_size_bytes || 0);
+  let footLeft = '';
+  if (cls === 'fetch') {
+    footLeft = '正在向 Telegram 获取文件大小与分片信息…';
+  } else if (cls === 'waiting') {
+    footLeft = '等待空闲 Worker 槽位…';
+  } else if (totalBytes > 0 && sizeTxt) {
+    footLeft = `${formatBytes(totalBytes * pct / 100)} / ${sizeTxt}`;
+  } else if (sizeTxt) {
+    footLeft = sizeTxt;
+  }
+  return { cls, label, isIndet, isPaused, pct, spdLabel, spdCls, sizeTxt, etaTxt, footLeft };
+}
+
+function activeRowHtml(t) {
+  const m = computeActiveMetrics(t);
+  const sel = state.selected.has(t.task_id);
+  let actionBtns = '';
+  if (m.cls === 'download') {
+    actionBtns += `<button class="icon-btn" data-act="pause" title="暂停" aria-label="暂停任务">${ICO.pause}</button>`;
+  } else if (m.cls === 'paused') {
+    actionBtns += `<button class="icon-btn primary-tint" data-act="resume" title="继续" aria-label="继续任务">${ICO.play}</button>`;
+  }
+  actionBtns += `<button class="icon-btn danger" data-act="delete" title="删除" aria-label="删除任务">${ICO.trash}</button>`;
+
+  const chatTxt = t.chat_title || t.chat || '';
+  const tidTxt = t.task_id_display || t.task_id;
+  const mobSpdCls = m.cls === 'download' ? 'spd-live' : (m.isPaused ? 'spd-paused' : '');
+
   return `
-    <div class="row" data-id="${esc(t.task_id)}" data-kind="active" data-st="${cls}">
-      <input type="checkbox" class="check" aria-label="选择">
-      <div class="row-main">
-        <div class="row-title" title="${esc(t.filename)}">${esc(t.filename)}</div>
-        <div class="row-meta">
-          <span class="badge ${cls}"><span class="bdot"></span>${label}</span>
-          <span>${esc(t.chat_title || t.chat || '')}</span><span class="sep">·</span>
-          <span class="tid-wrap"><span class="num" style="font-size:11px">task ${esc(t.task_id_display || t.task_id)}</span><span class="sep">·</span></span>
-          <span>创建 ${esc(t.created_at || '')}</span>${sizeTxt ? `<span class="sep">·</span><span class="num sz" style="font-size:11px">${esc(sizeTxt)}</span>` : ''}
+    <div class="task-row st-${m.cls}${sel ? ' selected' : ''}" data-id="${esc(t.task_id)}" data-kind="active" data-st="${m.cls}" data-fn="${esc(t.filename || '')}">
+      <label class="check-hit" aria-label="选择任务 ${esc(tidTxt)}">
+        <input type="checkbox" class="md-check" ${sel ? 'checked' : ''}>
+      </label>
+      <div class="task-main">
+        <div class="task-title-line">
+          <span class="file-kind-ico" aria-hidden="true">${fileKindIcon(t.filename)}</span>
+          <div class="task-title" title="${esc(t.filename)}">${esc(t.filename)}</div>
         </div>
-        ${progress}
+        <div class="task-meta">
+          <span class="st-badge ${m.cls}"><span class="bdot"></span>${m.label}</span>
+          ${chatTxt ? `<span class="meta-chip" title="${esc(chatTxt)}">${esc(chatTxt)}</span><span class="meta-sep">·</span>` : ''}
+          <span class="meta-tid">task ${esc(tidTxt)}</span>
+          ${t.created_at ? `<span class="meta-sep">·</span><span>创建 <span class="num">${esc(t.created_at)}</span></span>` : ''}
+          ${m.sizeTxt ? `<span class="meta-sep">·</span><span class="num js-sz">${esc(m.sizeTxt)}</span>` : ''}
+        </div>
+        <div class="prog-wrap">
+          <div class="prog-bar-row">
+            <div class="prog-track" role="progressbar" aria-valuenow="${m.isIndet ? 0 : m.pct.toFixed(1)}" aria-valuemin="0" aria-valuemax="100">
+              <div class="prog-fill ${m.isIndet ? 'indet' : (m.isPaused ? 'paused' : '')}" style="width:${m.isIndet ? 34 : m.pct.toFixed(1)}%"></div>
+            </div>
+            <span class="prog-pct">${m.isIndet ? '—' : m.pct.toFixed(1) + '%'}</span>
+          </div>
+          <div class="prog-foot">
+            <span class="num js-foot-left">${esc(m.footLeft)}</span>
+            <span class="prog-mobile-spd">
+              <span class="js-mob-spd ${mobSpdCls}">${esc(m.spdLabel)}</span>
+              <span class="js-mob-eta">${m.etaTxt ? '· ' + esc(t.eta) : ''}</span>
+            </span>
+          </div>
+        </div>
       </div>
-      <div class="row-nums">
-        <div class="spd ${spdCls}">${esc(spd)}</div>
-        <div class="eta">${esc(sub)}</div>
+      <div class="task-nums">
+        <div class="task-spd ${m.spdCls}">${esc(m.spdLabel)}</div>
+        <div class="task-eta">${esc(m.etaTxt)}</div>
       </div>
-      <div class="row-act">${rowActions(t)}</div>
+      <div class="task-actions">${actionBtns}</div>
     </div>`;
 }
-function renderActive(){
+
+function renderActive() {
   const list = $('#listActive');
   const tasks = state.activeTasks;
   $('#emptyActive').hidden = tasks.length > 0;
-  if (tasks.length === 0){ list.innerHTML = ''; $('#selAllActive').checked = false; $('#activeCount').textContent = ''; return; }
-  // 结构签名变化才整体重建；否则原位更新数值字段，避免每秒重建 DOM 造成悬停闪烁
-  const sig = tasks.map(t => t.task_id).join('|');
-  if (list.dataset.sig !== sig){
-    list.dataset.sig = sig;
-    list.innerHTML = tasks.map(activeRowHtml).join('');
-    updateBatchBar();
-  } else {
-    tasks.forEach(t => {
-      const row = list.querySelector(`[data-id="${CSS.escape(t.task_id)}"]`);
-      if (!row) return;
-      const [cls] = statusInfo(t);
-      // 状态类别变化（获取信息→下载、下载→暂停等）：整行重建，
-      // 保证进度条模式、文件大小等结构字段正确切换
-      if (row.dataset.st !== cls){ row.outerHTML = activeRowHtml(t); return; }
-      // 同状态：只更新数值字段
-      const isFetch = t.phase === 'fetching' && t.status !== 'paused';
-      const isPaused = t.status === 'paused';
-      const fill = row.querySelector('.fill');
-      if (fill && !isFetch && t.status !== 'waiting'){
-        fill.classList.toggle('paused', isPaused);
-        fill.style.width = Math.min(100, t.download_progress_raw || 0) + '%';
-      }
-      const pctEl = row.querySelector('.pct');
-      if (pctEl && !isFetch && t.status !== 'waiting') pctEl.textContent = Number(t.download_progress_raw ?? 0).toFixed(1) + '%';
-      const spdEl = row.querySelector('.spd');
-      if (spdEl){
-        spdEl.textContent = (isFetch || t.status==='waiting') ? '—' : (isPaused ? '已暂停' : (t.download_speed || '0.00 B/s'));
-        spdEl.className = 'spd ' + (isPaused ? 'paused' : (isFetch || t.status==='waiting' ? 'off' : 'active'));
-      }
-      const etaEl = row.querySelector('.eta');
-      if (etaEl){
-        etaEl.textContent = (t.status === 'active' && t.phase !== 'fetching' && t.eta) ? '剩余 ' + t.eta : '';
-      }
-      const szEl = row.querySelector('.sz');
-      if (szEl && t.total_size && t.total_size !== '未知') szEl.textContent = t.total_size;
-    });
-    updateBatchBar();
-  }
+
   const dl = tasks.filter(t => t.status === 'active' && t.phase !== 'fetching').length;
   const other = tasks.length - dl;
-  $('#activeCount').textContent = `${dl} 个下载${other ? ' · ' + other + ' 个队列' : ''}`;
+  $('#activeToolbarMeta').textContent = tasks.length ? `${dl} 个下载${other ? ' · ' + other + ' 个队列' : ''}` : '';
+
+  if (tasks.length === 0) {
+    if (list.dataset.idSig !== '') {
+      list.innerHTML = '';
+      list.dataset.idSig = '';
+    }
+    updateBatchBar();
+    return;
+  }
+
+  const idSig = tasks.map(t => t.task_id).join('|');
+  if (list.dataset.idSig !== idSig) {
+    list.dataset.idSig = idSig;
+    list.innerHTML = tasks.map(activeRowHtml).join('');
+    updateBatchBar();
+    return;
+  }
+
+  // Same ID sequence: update individual rows in place without rebuilding the table
+  tasks.forEach(t => {
+    const row = list.querySelector(`.task-row[data-id="${CSS.escape(t.task_id)}"]`);
+    if (!row) return;
+    const m = computeActiveMetrics(t);
+    if (row.dataset.st !== m.cls || row.dataset.fn !== (t.filename || '')) {
+      row.outerHTML = activeRowHtml(t);
+      return;
+    }
+    if (!m.isIndet) {
+      const fill = row.querySelector('.prog-fill');
+      if (fill) {
+        fill.classList.toggle('paused', m.isPaused);
+        fill.style.width = m.pct.toFixed(1) + '%';
+      }
+      const track = row.querySelector('.prog-track');
+      if (track) track.setAttribute('aria-valuenow', m.pct.toFixed(1));
+      const pctEl = row.querySelector('.prog-pct');
+      if (pctEl) pctEl.textContent = m.pct.toFixed(1) + '%';
+    }
+    const footLeft = row.querySelector('.js-foot-left');
+    if (footLeft && footLeft.textContent !== m.footLeft) footLeft.textContent = m.footLeft;
+    const spdEl = row.querySelector('.task-spd');
+    if (spdEl) {
+      if (spdEl.textContent !== m.spdLabel) spdEl.textContent = m.spdLabel;
+      spdEl.className = 'task-spd' + (m.spdCls ? ' ' + m.spdCls : '');
+    }
+    const etaEl = row.querySelector('.task-eta');
+    if (etaEl && etaEl.textContent !== m.etaTxt) etaEl.textContent = m.etaTxt;
+    const mobSpd = row.querySelector('.js-mob-spd');
+    if (mobSpd && mobSpd.textContent !== m.spdLabel) mobSpd.textContent = m.spdLabel;
+    const mobEta = row.querySelector('.js-mob-eta');
+    const mobEtaTxt = m.etaTxt ? '· ' + t.eta : '';
+    if (mobEta && mobEta.textContent !== mobEtaTxt) mobEta.textContent = mobEtaTxt;
+    const szEl = row.querySelector('.js-sz');
+    if (szEl && m.sizeTxt && szEl.textContent !== m.sizeTxt) szEl.textContent = m.sizeTxt;
+  });
+  updateBatchBar();
 }
 
-/* ================= Pending ================= */
-async function fetchPending(reset=false){
-  if (reset){
-    state.pendingTasks = []; state.pendingOffset = 0; state.pendingHasMore = true; state.pendingLoading = false;
+/* ==========================================================================
+   Pending Tasks (5s refresh + paginated infinite scroll, rebuild only on change)
+   ========================================================================== */
+async function fetchPending(reset = false) {
+  if (reset) {
+    state.pendingTasks = [];
+    state.pendingOffset = 0;
+    state.pendingHasMore = true;
+    state.pendingLoading = false;
     $('#listPending').dataset.sig = '';
   }
   if (state.pendingLoading || !state.pendingHasMore) return;
   state.pendingLoading = true;
-  $('#pendingLoading').hidden = false;
+  renderPendingFooter();
   try {
     const d = await apiJson(`/get_pending_list?offset=${state.pendingOffset}&limit=${state.pendingLimit}`);
     const tasks = d.tasks || d || [];
@@ -915,374 +2715,713 @@ async function fetchPending(reset=false){
     const fresh = tasks.filter(t => !existing.has(t.task_id));
     state.pendingTasks = [...state.pendingTasks, ...fresh];
     state.pendingOffset += tasks.length;
-    state.pendingTotal = (d.total ?? state.pendingTasks.length);
-    if (tasks.length < state.pendingLimit) state.pendingHasMore = false;
-    renderPending(); updateCounts();
-  } catch(e){}
+    state.pendingTotal = d.total ?? state.pendingTasks.length;
+    if (tasks.length < state.pendingLimit || state.pendingTasks.length >= state.pendingTotal) {
+      state.pendingHasMore = false;
+    }
+    renderPending();
+    renderCountsAndHeader();
+  } catch (e) {}
   state.pendingLoading = false;
-  $('#pendingLoading').hidden = true;
+  renderPendingFooter();
 }
-function pendingRowHtml(t){
-  return `
-    <div class="row" data-id="${esc(t.task_id)}" data-kind="pending">
-      <input type="checkbox" class="check" aria-label="选择">
-      <div class="row-main">
-        <div class="row-title" style="font-weight:500" title="${esc(t.filename)}">${esc(t.filename)}</div>
-        <div class="row-meta">
-          <span>${esc(t.chat_title || t.chat || '')}</span><span class="sep">·</span>
-          <span>${esc(t.queue_label || '等待中')} · ${esc(t.wait_time || '')}</span><span class="sep">·</span>
-          <span class="num" style="font-size:11px">${esc(t.total_size || '未知')}</span>
-        </div>
-      </div>
-      <div class="row-nums"></div>
-      <div class="row-act">
-        <button class="icon-btn danger" data-act="remove" title="移出队列">${ICO.close}</button>
-      </div>
-    </div>`;
-}
-function renderPending(){
-  const list = $('#listPending');
-  $('#emptyPending').hidden = state.pendingTasks.length > 0;
-  list.innerHTML = state.pendingTasks.map(pendingRowHtml).join('');
-  list.dataset.sig = state.pendingTasks.map(t => t.task_id).join('|');
-  const foot = $('#pendingFoot');
-  if (state.pendingTasks.length > 0){
-    foot.hidden = false;
-    foot.textContent = state.pendingHasMore
-      ? `已加载 ${state.pendingTasks.length} / ${state.pendingTotal} · 继续滚动加载更多`
-      : `已加载全部 ${state.pendingTotal} 条`;
-  } else foot.hidden = true;
-  updateBatchBar();
-}
-async function pollPendingRefresh(){
+
+async function pollPendingRefresh() {
   if (state.pendingLoading) return;
   try {
-    const d = await apiJson(`/get_pending_list?offset=0&limit=${Math.max(state.pendingOffset, state.pendingLimit)}`);
+    const fetchLimit = Math.max(state.pendingOffset, state.pendingLimit);
+    const d = await apiJson(`/get_pending_list?offset=0&limit=${fetchLimit}`);
     const tasks = d.tasks || d || [];
     const byId = {};
     tasks.forEach(t => { byId[t.task_id] = t; });
     const next = state.pendingTasks.filter(t => byId[t.task_id]).map(t => byId[t.task_id]);
     const loaded = new Set(next.map(t => t.task_id));
     const fresh = tasks.filter(t => !loaded.has(t.task_id));
-    if (fresh.length) state.pendingOffset += fresh.length;
     state.pendingTasks = [...next, ...fresh];
-    state.pendingTotal = (d.total ?? state.pendingTotal);
-    renderPending(); updateCounts();
-  } catch(e){}
-}
-async function removePending(taskId){
-  try {
-    const d = await apiJson('/remove_pending?task_id=' + encodeURIComponent(taskId), { method:'POST' });
-    if (d.code === '1'){
-      toast('已移除待下载任务');
-      state.selected.delete(taskId); updateBatchBar();
-      fetchPending(true);
-    } else toast(d.message || '移除失败', 'error');
-  } catch(e){ toast('网络错误: ' + (e && e.message || '未知错误'), 'error'); }
+    state.pendingOffset = state.pendingTasks.length;
+    state.pendingTotal = d.total ?? state.pendingTotal;
+    state.pendingHasMore = state.pendingTasks.length < state.pendingTotal;
+    renderPending();
+    renderCountsAndHeader();
+  } catch (e) {}
 }
 
-/* ================= Completed ================= */
-function completedRowHtml(t){
+function pendingRowHtml(t, idx) {
+  const sel = state.selected.has(t.task_id);
+  const chatTxt = t.chat_title || t.chat || '';
+  const tidTxt = t.task_id_display || t.task_id;
+  const waitTxt = [t.queue_label || '等待中', t.wait_time].filter(Boolean).join(' · ');
   return `
-    <div class="row" data-id="${esc(t.task_id)}" data-kind="completed">
-      <input type="checkbox" class="check" aria-label="选择">
-      <div class="row-main">
-        <div class="row-title" style="font-weight:500" title="${esc(t.filename)}">${esc(t.filename)}</div>
-        <div class="row-meta">
-          <span class="badge done"><span class="bdot"></span>已完成</span>
-          <span>${esc(t.chat_title || t.chat || '')}</span><span class="sep">·</span>
-          <span>${esc(t.completed_time || '')}</span><span class="sep">·</span>
-          <span class="num" style="font-size:11px">${esc(t.total_size || '')}</span>
+    <div class="task-row${sel ? ' selected' : ''}" data-id="${esc(t.task_id)}" data-kind="pending">
+      <label class="check-hit" aria-label="选择待下载任务 ${esc(tidTxt)}">
+        <input type="checkbox" class="md-check" ${sel ? 'checked' : ''}>
+      </label>
+      <div class="task-main">
+        <div class="task-title-line">
+          <span class="q-idx">#${String(idx + 1).padStart(2, '0')}</span>
+          <div class="task-title" title="${esc(t.filename)}">${esc(t.filename)}</div>
         </div>
-        ${t.save_path ? `<div class="srcline">${ICO.folder}<span title="${esc(t.save_path)}">${esc(t.save_path)}</span></div>` : ''}
+        <div class="task-meta">
+          <span class="st-badge waiting"><span class="bdot"></span>${esc(waitTxt)}</span>
+          ${chatTxt ? `<span class="meta-chip" title="${esc(chatTxt)}">${esc(chatTxt)}</span><span class="meta-sep">·</span>` : ''}
+          <span class="meta-tid">task ${esc(tidTxt)}</span>
+          <span class="meta-sep">·</span>
+          <span class="num">${esc(t.total_size || '未知')}</span>
+        </div>
       </div>
-      <div class="row-nums"></div>
-      <div class="row-act">
-        <button class="icon-btn danger" data-act="delete" title="删除">${ICO.trash}</button>
+      <div class="task-nums"></div>
+      <div class="task-actions">
+        <button class="icon-btn danger" data-act="remove" title="移出队列" aria-label="移出队列">${ICO.remove}</button>
       </div>
     </div>`;
 }
-function renderCompleted(){
-  const list = $('#listCompleted');
-  $('#emptyCompleted').hidden = state.completedTasks.length > 0;
-  list.innerHTML = state.completedTasks.map(completedRowHtml).join('');
-  list.dataset.sig = '';
-  const foot = $('#completedFoot');
-  if (state.completedTasks.length > 0){
-    foot.hidden = false;
-    foot.textContent = state.completedHasMore
-      ? `已加载 ${state.completedTasks.length} / ${state.completedTotal} · 继续滚动加载更多`
-      : `已加载全部 ${state.completedTotal} 条`;
-  } else foot.hidden = true;
+
+function renderPendingFooter() {
+  const foot = $('#pendingFooter');
+  const count = state.pendingTasks.length;
+  const total = state.pendingTotal;
+  const footSig = `${count}|${total}|${state.pendingHasMore}|${state.pendingLoading}`;
+  if (foot.dataset.sig === footSig) return;
+  foot.dataset.sig = footSig;
+
+  if (count === 0 && !state.pendingLoading) {
+    foot.hidden = true;
+    foot.innerHTML = '';
+    return;
+  }
+  foot.hidden = false;
+  if (state.pendingLoading) {
+    foot.innerHTML = '<div class="spin-row"><span class="spinner"></span>加载中…</div>';
+  } else if (state.pendingHasMore) {
+    foot.innerHTML = `
+      <span class="num">已加载 ${count} / ${total} · 继续滚动加载更多</span>
+      <button class="md-btn outlined" id="loadMorePendingBtn">加载更多</button>`;
+    $('#loadMorePendingBtn').addEventListener('click', () => fetchPending(false));
+  } else {
+    foot.innerHTML = `<span class="num">已加载全部 ${total} 条</span>`;
+  }
+}
+
+function renderPending() {
+  const list = $('#listPending');
+  const tasks = state.pendingTasks;
+  $('#emptyPending').hidden = tasks.length > 0 || state.pendingLoading;
+
+  const sig = tasks.map(t => `${t.task_id}:${t.wait_time || ''}:${t.total_size || ''}:${t.filename || ''}`).join('|');
+  if (list.dataset.sig !== sig) {
+    list.dataset.sig = sig;
+    list.innerHTML = tasks.map(pendingRowHtml).join('');
+  }
+  renderPendingFooter();
   updateBatchBar();
 }
-async function loadMoreCompleted(){
+
+async function removePending(taskId) {
+  try {
+    const d = await apiJson('/remove_pending?task_id=' + encodeURIComponent(taskId), { method: 'POST' });
+    if (d.code === '1') {
+      showToast('已移除待下载任务');
+      state.selected.delete(taskId);
+      updateBatchBar();
+      fetchPending(true);
+    } else {
+      showToast(d.message || '移除失败', 'error');
+    }
+  } catch (e) {
+    showToast('网络错误: ' + (e && e.message || '未知错误'), 'error');
+  }
+}
+
+/* ==========================================================================
+   Completed Tasks (On-demand pagination, 300ms server search, 10s count poll)
+   ========================================================================== */
+function completedRowHtml(t) {
+  const sel = state.selected.has(t.task_id);
+  const chatTxt = t.chat_title || t.chat || '';
+  const tidTxt = t.task_id_display || t.task_id;
+  return `
+    <div class="task-row st-done${sel ? ' selected' : ''}" data-id="${esc(t.task_id)}" data-kind="completed">
+      <label class="check-hit" aria-label="选择已完成任务 ${esc(tidTxt)}">
+        <input type="checkbox" class="md-check" ${sel ? 'checked' : ''}>
+      </label>
+      <div class="task-main">
+        <div class="task-title-line">
+          <span class="file-kind-ico" aria-hidden="true">${fileKindIcon(t.filename)}</span>
+          <div class="task-title" title="${esc(t.filename)}">${esc(t.filename)}</div>
+        </div>
+        <div class="task-meta">
+          <span class="st-badge done"><span class="bdot"></span>已完成</span>
+          ${chatTxt ? `<span class="meta-chip" title="${esc(chatTxt)}">${esc(chatTxt)}</span><span class="meta-sep">·</span>` : ''}
+          <span class="meta-tid">task ${esc(tidTxt)}</span>
+          ${t.completed_time ? `<span class="meta-sep">·</span><span>${esc(t.completed_time)}</span>` : ''}
+          ${t.total_size ? `<span class="meta-sep">·</span><span class="num">${esc(t.total_size)}</span>` : ''}
+        </div>
+        ${t.save_path ? `
+          <div class="path-strip" title="${esc(t.save_path)}">
+            ${ICO.folder}
+            <code>${esc(t.save_path)}</code>
+            <button class="mini-copy-btn" data-act="copy-path" data-val="${esc(t.save_path)}" title="复制保存路径">${ICO.copy}<span>复制</span></button>
+          </div>` : ''}
+      </div>
+      <div class="task-nums"></div>
+      <div class="task-actions">
+        <button class="icon-btn danger" data-act="delete" title="删除" aria-label="删除任务">${ICO.trash}</button>
+      </div>
+    </div>`;
+}
+
+function renderCompletedFooter() {
+  const foot = $('#completedFooter');
+  const count = state.completedTasks.length;
+  const total = state.completedSearch ? state.completedSearchTotal : state.completedTotal;
+  const footSig = `${count}|${total}|${state.completedHasMore}|${state.completedLoading}`;
+  if (foot.dataset.sig === footSig) return;
+  foot.dataset.sig = footSig;
+
+  if (count === 0 && !state.completedLoading) {
+    foot.hidden = true;
+    foot.innerHTML = '';
+    return;
+  }
+  foot.hidden = false;
+  if (state.completedLoading) {
+    foot.innerHTML = '<div class="spin-row"><span class="spinner"></span>加载中…</div>';
+  } else if (state.completedHasMore) {
+    foot.innerHTML = `
+      <span class="num">已加载 ${count} / ${total} · 继续滚动加载更多</span>
+      <button class="md-btn outlined" id="loadMoreCompletedBtn">加载更多</button>`;
+    $('#loadMoreCompletedBtn').addEventListener('click', loadMoreCompleted);
+  } else {
+    foot.innerHTML = `<span class="num">已加载全部 ${total} 条</span>`;
+  }
+}
+
+function renderCompleted() {
+  const list = $('#listCompleted');
+  const tasks = state.completedTasks;
+  const isEmpty = tasks.length === 0 && !state.completedLoading;
+  $('#emptyCompleted').hidden = !isEmpty;
+  if (isEmpty) {
+    $('#emptyCompletedTitle').textContent = state.completedSearch ? '没有匹配的已完成任务' : '暂无已完成任务';
+    $('#emptyCompletedDesc').textContent = state.completedSearch
+      ? `未找到包含 “${state.completedSearch}” 的文件名、频道或 task 编号`
+      : '完成的下载会在这里显示';
+  }
+
+  const sig = tasks.map(t => t.task_id).join('|');
+  if (list.dataset.sig !== sig) {
+    list.dataset.sig = sig;
+    list.innerHTML = tasks.map(completedRowHtml).join('');
+  }
+  renderCompletedFooter();
+  updateBatchBar();
+}
+
+async function loadMoreCompleted() {
   if (state.completedLoading || !state.completedHasMore) return;
   state.completedLoading = true;
-  $('#completedLoading').hidden = false;
+  renderCompletedFooter();
   try {
-    const searchParam = state.completedSearch ? `&search=${encodeURIComponent(state.completedSearch)}` : '';
+    const reqSearch = state.completedSearch;
+    const searchParam = reqSearch ? `&search=${encodeURIComponent(reqSearch)}` : '';
     const d = await apiJson(`/get_download_list?already_down=true&offset=${state.completedOffset}&limit=${state.completedLimit}${searchParam}`);
+    // Discard stale response if user changed search while request was in flight
+    if (reqSearch !== state.completedSearch) {
+      state.completedLoading = false;
+      renderCompletedFooter();
+      return;
+    }
     const tasks = d.tasks || d || [];
     const newTasks = tasks.filter(t => t.download_progress_raw >= 100);
     const existing = new Set(state.completedTasks.map(t => t.task_id));
     const fresh = newTasks.filter(t => !existing.has(t.task_id));
     state.completedTasks = [...state.completedTasks, ...fresh];
     state.completedOffset += tasks.length;
-    state.completedTotal = d.total || state.completedTasks.length;
-    state.completedLastTotal = state.completedTotal;
-    if (tasks.length < state.completedLimit) state.completedHasMore = false;
-    renderCompleted(); updateCounts();
-  } catch(e){}
+    state.completedLoadedOnce = true;
+
+    const respTotal = d.total ?? state.completedTasks.length;
+    if (reqSearch) {
+      state.completedSearchTotal = respTotal;
+    } else {
+      state.completedTotal = respTotal;
+      state.completedLastTotal = respTotal;
+    }
+    if (tasks.length < state.completedLimit || state.completedTasks.length >= respTotal) {
+      state.completedHasMore = false;
+    }
+    renderCompleted();
+    renderCountsAndHeader();
+  } catch (e) {}
   state.completedLoading = false;
-  $('#completedLoading').hidden = true;
+  renderCompletedFooter();
+  renderCompleted();
 }
-function resetCompletedList(){
-  state.completedTasks = []; state.completedOffset = 0; state.completedHasMore = true; state.completedLoading = false;
+
+function resetCompletedList() {
+  state.completedTasks = [];
+  state.completedOffset = 0;
+  state.completedHasMore = true;
+  state.completedLoading = false;
+  $('#listCompleted').dataset.sig = '';
+  $('#completedFooter').dataset.sig = '';
   loadMoreCompleted();
 }
-async function pollCompletedCount(){
+
+async function pollCompletedCount() {
   if (state.completedSearch) return;
   try {
     const d = await apiJson('/get_completed_count');
-    const newTotal = d.total;
-    if (newTotal > state.completedLastTotal){
+    const newTotal = Number(d.total ?? 0);
+    if (newTotal > state.completedLastTotal) {
       const diff = newTotal - state.completedLastTotal;
       state.completedLastTotal = newTotal;
       state.completedTotal = newTotal;
-      const d2 = await apiJson(`/get_download_list?already_down=true&offset=0&limit=${diff}`);
-      const tasks = (d2.tasks || d2 || []).filter(t => t.download_progress_raw >= 100);
-      const existing = new Set(state.completedTasks.map(t => t.task_id));
-      const fresh = tasks.filter(t => !existing.has(t.task_id));
-      if (fresh.length){ state.completedTasks = [...fresh, ...state.completedTasks]; renderCompleted(); }
-      updateCounts();
+      if (state.completedLoadedOnce) {
+        const d2 = await apiJson(`/get_download_list?already_down=true&offset=0&limit=${diff}`);
+        const tasks = (d2.tasks || d2 || []).filter(t => t.download_progress_raw >= 100);
+        const existing = new Set(state.completedTasks.map(t => t.task_id));
+        const fresh = tasks.filter(t => !existing.has(t.task_id));
+        if (fresh.length) {
+          state.completedTasks = [...fresh, ...state.completedTasks];
+          state.completedOffset += fresh.length;
+          renderCompleted();
+        }
+      }
+      renderCountsAndHeader();
+    } else if (newTotal < state.completedLastTotal) {
+      state.completedLastTotal = newTotal;
+      state.completedTotal = newTotal;
+      if (newTotal === 0) {
+        state.completedTasks = [];
+        state.completedOffset = 0;
+        state.completedHasMore = false;
+        $('#listCompleted').dataset.sig = '';
+        renderCompleted();
+      }
+      renderCountsAndHeader();
     }
-  } catch(e){}
-}
-$('#completedSearch').addEventListener('input', e => {
-  clearTimeout(state.completedSearchTimer);
-  state.completedSearchTimer = setTimeout(() => {
-    state.completedSearch = e.target.value.trim();
-    resetCompletedList();
-  }, 300);
-});
-async function refreshCompletedCount(){
-  try {
-    const d = await apiJson('/get_completed_count');
-    state.completedTotal = d.total; state.completedLastTotal = d.total;
-    updateCounts();
-  } catch(e){}
+  } catch (e) {}
 }
 
-/* ================= Failed ================= */
-async function fetchFailed(){
+async function refreshCompletedCount() {
+  try {
+    const d = await apiJson('/get_completed_count');
+    const total = Number(d.total ?? 0);
+    state.completedTotal = total;
+    state.completedLastTotal = total;
+    renderCountsAndHeader();
+  } catch (e) {}
+}
+
+/* ==========================================================================
+   Failed Tasks (5s polling, rebuild only on change)
+   ========================================================================== */
+async function fetchFailed() {
+  if (inFlight.failed) return;
+  inFlight.failed = true;
   try {
     const d = await apiJson('/get_failed_downloads');
     state.failedTasks = Array.isArray(d) ? d : [];
-    renderFailed(); updateCounts();
-  } catch(e){}
+    renderFailed();
+    renderCountsAndHeader();
+  } catch (e) {}
+  inFlight.failed = false;
 }
-function failedRowHtml(t){
+
+function failedRowHtml(t) {
+  const sel = state.selected.has(t.task_id);
+  const chatTxt = t.chat_title || t.chat || '';
+  const tidTxt = t.task_id_display || t.task_id;
+  const hasSize = t.total_size && t.total_size !== '0.00 B' && t.total_size !== '未知';
   return `
-    <div class="row" data-id="${esc(t.task_id)}" data-kind="failed">
-      <input type="checkbox" class="check" aria-label="选择">
-      <div class="row-main">
-        <div class="row-title" style="font-weight:500" title="${esc(t.filename)}">${esc(t.filename)}</div>
-        <div class="row-meta">
-          <span class="badge err"><span class="bdot"></span>失败</span>
-          <span>${esc(t.chat_title || t.chat || '')}</span><span class="sep">·</span>
-          <span class="tid-wrap"><span class="num" style="font-size:11px">task ${esc(t.task_id_display || t.task_id)}</span><span class="sep">·</span></span>
-          <span>${esc(t.failed_time || '')}</span>
+    <div class="task-row st-err${sel ? ' selected' : ''}" data-id="${esc(t.task_id)}" data-kind="failed">
+      <label class="check-hit" aria-label="选择失败任务 ${esc(tidTxt)}">
+        <input type="checkbox" class="md-check" ${sel ? 'checked' : ''}>
+      </label>
+      <div class="task-main">
+        <div class="task-title-line">
+          <span class="file-kind-ico" aria-hidden="true">${fileKindIcon(t.filename)}</span>
+          <div class="task-title" title="${esc(t.filename)}">${esc(t.filename || '(未命名文件)')}</div>
         </div>
-        <div class="errline">${ICO.warn}<span>${esc(t.error_message || '')}</span></div>
-        ${t.source_link ? `<div class="srcline"><a href="${esc(t.source_link)}" target="_blank" rel="noopener">${esc(t.source_link)}</a></div>` : ''}
+        <div class="task-meta">
+          <span class="st-badge err"><span class="bdot"></span>失败</span>
+          ${chatTxt ? `<span class="meta-chip" title="${esc(chatTxt)}">${esc(chatTxt)}</span><span class="meta-sep">·</span>` : ''}
+          <span class="meta-tid">task ${esc(tidTxt)}</span>
+          ${t.failed_time ? `<span class="meta-sep">·</span><span>${esc(t.failed_time)}</span>` : ''}
+          ${hasSize ? `<span class="meta-sep">·</span><span class="num">${esc(t.total_size)}</span>` : ''}
+        </div>
+        <div class="fail-reason">
+          ${ICO.warn}
+          <span>${esc(t.error_message || '未知错误')}</span>
+        </div>
+        ${t.source_link ? `
+          <div class="source-link-row">
+            ${ICO.link}
+            <a href="${esc(t.source_link)}" target="_blank" rel="noopener">${esc(t.source_link)}</a>
+            <button class="mini-copy-btn" data-act="copy-link" data-val="${esc(t.source_link)}" title="复制源链接">${ICO.copy}<span>复制</span></button>
+          </div>` : ''}
       </div>
-      <div class="row-nums"></div>
-      <div class="row-act">
-        <button class="icon-btn" data-act="retry" title="重试">${ICO.retry}</button>
-        <button class="icon-btn danger" data-act="delete" title="删除">${ICO.trash}</button>
+      <div class="task-nums"></div>
+      <div class="task-actions">
+        <button class="icon-btn primary-tint" data-act="retry" title="重试" aria-label="重试任务">${ICO.retry}</button>
+        <button class="icon-btn danger" data-act="delete" title="删除" aria-label="删除失败记录">${ICO.trash}</button>
       </div>
     </div>`;
 }
-function renderFailed(){
+
+function renderFailed() {
   const list = $('#listFailed');
-  $('#emptyFailed').hidden = state.failedTasks.length > 0;
-  list.innerHTML = state.failedTasks.map(failedRowHtml).join('');
-  list.dataset.sig = state.failedTasks.map(t => t.task_id).join('|');
+  const tasks = state.failedTasks;
+  $('#emptyFailed').hidden = tasks.length > 0;
+
+  const sig = tasks.map(t => `${t.task_id}:${t.failed_time || ''}:${t.error_message || ''}`).join('|');
+  if (list.dataset.sig !== sig) {
+    list.dataset.sig = sig;
+    list.innerHTML = tasks.map(failedRowHtml).join('');
+  }
   updateBatchBar();
 }
 
-/* ================= 计数徽章 ================= */
-function updateCounts(){
-  const setCnt = (id, n) => { const el = document.getElementById(id); if (!el) return; el.textContent = n > 0 ? n : ''; el.hidden = !(n > 0); };
-  setCnt('cntActive', state.activeTasks.length);
-  setCnt('cntPending', state.pendingTotal);
-  setCnt('cntCompleted', state.completedTotal);
-  setCnt('cntFailed', state.failedTasks.length);
-  $('#bnActive').textContent = state.activeTasks.length > 0 ? state.activeTasks.length : '';
-  $('#bnPending').textContent = state.pendingTotal > 0 ? state.pendingTotal : '';
-  $('#bnCompleted').textContent = state.completedTotal > 0 ? state.completedTotal : '';
-  $('#bnFailed').textContent = state.failedTasks.length > 0 ? state.failedTasks.length : '';
-  $('#pendingCountLabel').textContent = state.pendingTotal > 0 ? `${state.pendingTotal} 个待下载 · 队列按消息顺序处理` : '';
-  $('#completedCountLabel').textContent = `${state.completedTotal} 条完成记录`;
-  $('#failedCountLabel').textContent = state.failedTasks.length > 0 ? `${state.failedTasks.length} 个失败任务` : '';
+/* ==========================================================================
+   Tab Switching & Selection / Batch Bar
+   ========================================================================== */
+function switchTab(tab) {
+  state.tab = tab;
+  state.selected.clear();
+  $$('[data-tab]').forEach(el => {
+    const on = el.dataset.tab === tab;
+    el.classList.toggle('active', on);
+    el.setAttribute('aria-selected', String(on));
+  });
+  $$('section[data-panel]').forEach(sec => {
+    sec.hidden = sec.dataset.panel !== tab;
+  });
+  if (tab === 'completed' && !state.completedLoadedOnce) resetCompletedList();
+  if (tab === 'pending' && state.pendingTasks.length === 0) fetchPending(true);
+  renderCountsAndHeader();
+  updateBatchBar();
+  window.scrollTo({ top: 0 });
 }
 
-/* ================= 行内操作 ================= */
-document.addEventListener('click', async e => {
-  const btn = e.target.closest('[data-act]');
-  if (!btn) return;
-  const row = btn.closest('.row'); if (!row) return;
-  const id = row.dataset.id, kind = row.dataset.kind, act = btn.dataset.act;
-  if (act === 'pause'){
-    const d = await apiJson('/pause_task?task_id=' + encodeURIComponent(id), { method:'POST' });
-    if (d.code === '1'){ toast('任务已暂停', 'info'); fetchActive(); }
-    else toast(d.message || '暂停失败', 'error');
-  }
-  if (act === 'resume'){
-    const d = await apiJson('/resume_task?task_id=' + encodeURIComponent(id), { method:'POST' });
-    if (d.code === '1'){ toast('任务已继续'); fetchActive(); }
-    else toast(d.message || '继续失败', 'error');
-  }
-  if (act === 'retry'){
-    const d = await apiJson('/retry_task?task_id=' + encodeURIComponent(id), { method:'POST' });
-    if (d.code === '1'){ toast('已加入重试队列'); fetchActive().catch(()=>{}); fetchFailed(); fetchPending(true).catch(()=>{}); }
-    else toast(d.message || '重试失败', 'error');
-  }
-  if (act === 'remove'){ removePending(id); }
-  if (act === 'delete'){
-    if (kind === 'completed') openDeleteModal([id], false);
-    else {
-      const d = await apiJson('/delete_task?task_id=' + encodeURIComponent(id), { method:'POST' });
-      if (d.code === '1'){
-        toast('任务已删除');
-        state.selected.delete(id); updateBatchBar();
-        fetchActive(); fetchPending(true); fetchFailed(); refreshCompletedCount();
-      } else toast(d.message || '删除失败', 'error');
-    }
-  }
-});
+function currentVisibleIds() {
+  if (state.tab === 'active') return state.activeTasks.map(t => t.task_id);
+  if (state.tab === 'pending') return state.pendingTasks.map(t => t.task_id);
+  if (state.tab === 'completed') return state.completedTasks.map(t => t.task_id);
+  if (state.tab === 'failed') return state.failedTasks.map(t => t.task_id);
+  return [];
+}
 
-/* ================= 全局暂停 ================= */
-$('#globalPause').addEventListener('click', async () => {
+function updateBatchBar() {
+  const n = state.selected.size;
+  const bar = $('#batchBar');
+  bar.classList.toggle('show', n > 0);
+  $('#batchCount').textContent = String(n);
+
+  $('#batchPauseBtn').hidden = state.tab !== 'active';
+  $('#batchResumeBtn').hidden = state.tab !== 'active';
+  $('#batchRetryBtn').hidden = state.tab !== 'failed';
+  $('#batchDeleteBtn').textContent = state.tab === 'pending' ? '移出队列' : '删除选中';
+
+  const map = { active: '#selAllActive', pending: '#selAllPending', completed: '#selAllCompleted', failed: '#selAllFailed' };
+  const selAll = $(map[state.tab]);
+  if (selAll) {
+    const ids = currentVisibleIds();
+    const selCount = ids.filter(id => state.selected.has(id)).length;
+    selAll.checked = ids.length > 0 && selCount === ids.length;
+    selAll.indeterminate = selCount > 0 && selCount < ids.length;
+  }
+
+  $$(`section[data-panel="${state.tab}"] .task-row`).forEach(row => {
+    const on = state.selected.has(row.dataset.id);
+    row.classList.toggle('selected', on);
+    const cb = row.querySelector('.md-check');
+    if (cb) cb.checked = on;
+  });
+}
+
+/* ==========================================================================
+   Task & Global Actions (Wired to Real Backend APIs)
+   ========================================================================== */
+async function setConcurrency(n) {
+  const target = Math.max(1, Math.min(6, parseInt(n, 10)));
+  if (isNaN(target) || state.savingWorkers || target === state.maxWorkers) return;
+  state.savingWorkers = true;
+  renderTelemetry();
+  try {
+    const d = await apiJson('/set_max_workers?n=' + target, { method: 'POST' });
+    if (d && d.max_workers) {
+      state.maxWorkers = Number(d.max_workers);
+      showToast('并发任务数已设为 ' + d.max_workers);
+    } else {
+      showToast('设置失败', 'error');
+    }
+  } catch (e) {
+    showToast('设置失败', 'error');
+  }
+  state.savingWorkers = false;
+  renderTelemetry();
+  renderCountsAndHeader();
+}
+
+async function toggleGlobalPause() {
   try {
     const wasDownloading = state.isDownloading;
-    const res = await api('/set_download_state?state=' + (wasDownloading ? 'pause' : 'continue'), { method:'POST' });
+    const res = await api('/set_download_state?state=' + (wasDownloading ? 'pause' : 'continue'), { method: 'POST' });
     const s = (await res.text()).trim();
+    // Backend returns 'pause' when current state is Downloading, 'continue' when stopped
     state.isDownloading = (s === 'pause');
-    renderGlobalPause();
-    toast(wasDownloading ? '已全部暂停' : '已全部继续', 'info');
+    renderTelemetry();
+    showToast(wasDownloading ? '已全部暂停' : '已全部继续', 'info');
     fetchActive();
-  } catch(e){ toast('操作失败', 'error'); }
-});
+  } catch (e) {
+    showToast('操作失败', 'error');
+  }
+}
 
-/* ================= 批量 ================= */
-async function batchDelete(){
-  const ids = [...state.selected];
+async function batchRetryIds(ids) {
   if (!ids.length) return;
-  if (state.tab === 'completed'){ openDeleteModal(ids, true); return; }
   try {
-    const d = await apiJson('/batch_delete', { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({ task_ids: ids }) });
-    if (d.code === '1'){
-      toast('已删除 ' + d.deleted + ' 个任务');
-      state.selected.clear(); updateBatchBar();
-      fetchActive().catch(()=>{}); fetchPending(true).catch(()=>{}); fetchFailed().catch(()=>{});
+    const d = await apiJson('/batch_retry', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ task_ids: ids })
+    });
+    if (d.code === '1') {
+      showToast(d.message || '已加入重试队列');
+      state.selected.clear();
+      updateBatchBar();
+      fetchActive().catch(() => {});
+      fetchFailed().catch(() => {});
+      fetchPending(true).catch(() => {});
       refreshCompletedCount();
-    } else toast(d.message || '删除失败', 'error');
-  } catch(e){ toast('网络错误: ' + (e && e.message || '未知错误'), 'error'); }
-}
-async function batchRetry(){
-  const ids = [...state.selected];
-  if (!ids.length) return;
-  try {
-    const d = await apiJson('/batch_retry', { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({ task_ids: ids }) });
-    if (d.code === '1'){
-      toast(d.message || '已加入重试队列');
-      state.selected.clear(); updateBatchBar();
-      fetchActive().catch(()=>{}); fetchFailed().catch(()=>{});
-      fetchPending(true).catch(()=>{}); refreshCompletedCount();
-    } else toast(d.message || '批量重试失败', 'error');
-  } catch(e){ toast('网络错误: ' + (e && e.message || '未知错误'), 'error'); }
+    } else {
+      showToast(d.message || '批量重试失败', 'error');
+    }
+  } catch (e) {
+    showToast('网络错误: ' + (e && e.message || '未知错误'), 'error');
+  }
 }
 
-/* ================= 删除 Modal ================= */
-async function openDeleteModal(ids, isBatch){
-  const dm = state.deleteModal;
-  dm.show = true; dm.isBatch = isBatch; dm.taskIds = ids; dm.deleteFile = false;
-  dm.fileExists = false; dm.checkFailed = false; dm.filename = ''; dm.filePath = ''; dm.loading = !isBatch;
-  $('#modalTitle').textContent = '删除任务';
-  $('#modalSub').textContent = isBatch ? `确定要删除选中的 ${ids.length} 个任务吗？删除后无法恢复` : '确定要删除此任务吗？删除后无法恢复';
-  $('#overlay').classList.add('open');
-  renderModalBody();
-  if (!isBatch){
+async function batchDelete() {
+  const ids = [...state.selected];
+  if (!ids.length) return;
+  if (state.tab === 'completed') {
+    openDeleteModal(ids, true);
+    return;
+  }
+  if (state.tab === 'pending') {
     try {
-      const d = await apiJson('/check_file_exists?task_id=' + encodeURIComponent(ids[0]), { method:'POST' });
-      if (d.code === '1'){
+      const results = await Promise.allSettled(
+        ids.map(id => apiJson('/remove_pending?task_id=' + encodeURIComponent(id), { method: 'POST' }))
+      );
+      const ok = results.filter(r => r.status === 'fulfilled' && r.value && r.value.code === '1').length;
+      if (ok > 0) {
+        showToast(`已移出 ${ok} 个待下载任务`);
+        state.selected.clear();
+        updateBatchBar();
+        fetchPending(true);
+      } else {
+        showToast('移出队列失败', 'error');
+      }
+    } catch (e) {
+      showToast('网络错误: ' + (e && e.message || '未知错误'), 'error');
+    }
+    return;
+  }
+  try {
+    const d = await apiJson('/batch_delete', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ task_ids: ids })
+    });
+    if (d.code === '1') {
+      showToast('已删除 ' + d.deleted + ' 个任务');
+      state.selected.clear();
+      updateBatchBar();
+      fetchActive().catch(() => {});
+      fetchPending(true).catch(() => {});
+      fetchFailed().catch(() => {});
+      refreshCompletedCount();
+    } else {
+      showToast(d.message || '删除失败', 'error');
+    }
+  } catch (e) {
+    showToast('网络错误: ' + (e && e.message || '未知错误'), 'error');
+  }
+}
+
+async function batchPauseActive() {
+  const ids = [...state.selected].filter(id => {
+    const t = state.activeTasks.find(x => x.task_id === id);
+    return t && t.status === 'active' && t.phase !== 'fetching';
+  });
+  if (!ids.length) {
+    showToast('选中的任务无需暂停', 'info');
+    return;
+  }
+  const results = await Promise.allSettled(
+    ids.map(id => apiJson('/pause_task?task_id=' + encodeURIComponent(id), { method: 'POST' }))
+  );
+  const ok = results.filter(r => r.status === 'fulfilled' && r.value && r.value.code === '1').length;
+  state.selected.clear();
+  updateBatchBar();
+  showToast(ok ? `已暂停 ${ok} 个任务` : '暂停失败', ok ? 'info' : 'error');
+  fetchActive();
+}
+
+async function batchResumeActive() {
+  const ids = [...state.selected].filter(id => {
+    const t = state.activeTasks.find(x => x.task_id === id);
+    return t && t.status === 'paused';
+  });
+  if (!ids.length) {
+    showToast('选中的任务无需继续', 'info');
+    return;
+  }
+  const results = await Promise.allSettled(
+    ids.map(id => apiJson('/resume_task?task_id=' + encodeURIComponent(id), { method: 'POST' }))
+  );
+  const ok = results.filter(r => r.status === 'fulfilled' && r.value && r.value.code === '1').length;
+  state.selected.clear();
+  updateBatchBar();
+  showToast(ok ? `已继续 ${ok} 个任务` : '继续失败', ok ? 'success' : 'error');
+  fetchActive();
+}
+
+/* ==========================================================================
+   Delete Modal (Completed Single & Batch with /check_file_exists Pre-Check)
+   ========================================================================== */
+async function openDeleteModal(ids, isBatch) {
+  const dm = state.deleteModal;
+  dm.open = true;
+  dm.isBatch = isBatch;
+  dm.taskIds = [...ids];
+  dm.deleteFile = false;
+  dm.fileExists = false;
+  dm.checkFailed = false;
+  dm.filename = '';
+  dm.filePath = '';
+  dm.loading = !isBatch;
+
+  $('#delModalTitle').textContent = isBatch ? `批量删除 ${ids.length} 条记录` : '删除任务';
+  $('#delModalSub').textContent = isBatch
+    ? `确定要删除选中的 ${ids.length} 个任务吗？删除后无法恢复`
+    : '确定要删除此任务吗？删除后无法恢复';
+  $('#deleteModalScrim').classList.add('open');
+  renderDeleteModalBody();
+
+  if (!isBatch) {
+    try {
+      const d = await apiJson('/check_file_exists?task_id=' + encodeURIComponent(ids[0]), { method: 'POST' });
+      if (d && d.code === '1') {
         dm.fileExists = !!d.exists;
         dm.filename = d.filename || '';
         dm.filePath = d.path || '';
         dm.deleteFile = !!d.exists;
       }
-    } catch(e){ dm.checkFailed = true; }
-    dm.loading = false;
-    renderModalBody();
-  }
-}
-function renderModalBody(){
-  const dm = state.deleteModal;
-  let h = '';
-  if (dm.loading){
-    h = '<div class="spin-line"><span class="spinner"></span>正在检查文件…</div>';
-  } else if (dm.isBatch){
-    h = `<label class="check-row m-opt"><input type="checkbox" class="check" id="delLocal">同时删除本地文件</label>`;
-  } else {
-    if (dm.fileExists){
-      h = `<div class="m-file">${esc(dm.filename)}${dm.filePath ? `<div class="m-path">${esc(dm.filePath)}</div>` : ''}</div>
-           <div class="m-warn">${ICO.warn}<span>本地文件仍存在于下载目录</span></div>
-           <label class="check-row m-opt"><input type="checkbox" class="check" id="delLocal" ${dm.deleteFile ? 'checked' : ''}>同时删除本地文件</label>`;
-    } else {
-      h = `<div class="m-ok">${dm.checkFailed ? '文件状态检查失败（网络波动），可重试打开' : '本地文件已不存在'}</div>`;
+    } catch (e) {
+      dm.checkFailed = true;
     }
+    dm.loading = false;
+    if (dm.open) renderDeleteModalBody();
   }
-  $('#modalBody').innerHTML = h;
-  const cb = document.getElementById('delLocal');
-  if (cb) cb.addEventListener('change', () => { state.deleteModal.deleteFile = cb.checked; });
 }
-$('#modalCancel').addEventListener('click', () => $('#overlay').classList.remove('open'));
-$('#overlay').addEventListener('click', e => { if (e.target === $('#overlay')) $('#overlay').classList.remove('open'); });
-document.addEventListener('keydown', e => {
-  if (e.key === 'Escape'){ $('#overlay').classList.remove('open'); $('#settingsPop').classList.remove('open'); }
-});
-$('#modalConfirm').addEventListener('click', executeDelete);
 
-async function executeDelete(){
+function renderDeleteModalBody() {
+  const dm = state.deleteModal;
+  const body = $('#delModalBody');
+  const confirmBtn = $('#delModalConfirm');
+  confirmBtn.disabled = dm.loading;
+
+  if (dm.loading) {
+    body.innerHTML = '<div style="padding:20px 0;text-align:center"><span class="spin-row"><span class="spinner"></span>正在检查文件…</span></div>';
+    return;
+  }
+
+  if (dm.isBatch) {
+    body.innerHTML = `
+      <div class="dialog-callout warn">
+        ${ICO.warn}
+        <span>选中记录中可能包含仍保存在本地下载目录的文件。</span>
+      </div>
+      <label class="dialog-check-opt">
+        <input type="checkbox" class="md-check" id="delLocalCb" ${dm.deleteFile ? 'checked' : ''}>
+        <span>同时删除本地文件</span>
+      </label>`;
+  } else if (dm.fileExists) {
+    body.innerHTML = `
+      <div class="dialog-file-box">
+        <div class="dialog-file-name">${esc(dm.filename)}</div>
+        ${dm.filePath ? `<div class="dialog-file-path">${esc(dm.filePath)}</div>` : ''}
+      </div>
+      <div class="dialog-callout warn">
+        ${ICO.warn}
+        <span>本地文件仍存在于下载目录</span>
+      </div>
+      <label class="dialog-check-opt">
+        <input type="checkbox" class="md-check" id="delLocalCb" ${dm.deleteFile ? 'checked' : ''}>
+        <span>同时删除本地文件</span>
+      </label>`;
+  } else {
+    body.innerHTML = `
+      <div class="dialog-callout info">
+        <span>${dm.checkFailed ? '文件状态检查失败（网络波动），可重试打开' : '本地文件已不存在'}</span>
+      </div>`;
+  }
+
+  const cb = $('#delLocalCb');
+  if (cb) {
+    cb.addEventListener('change', () => { state.deleteModal.deleteFile = cb.checked; });
+  }
+}
+
+function closeDeleteModal() {
+  state.deleteModal.open = false;
+  $('#deleteModalScrim').classList.remove('open');
+}
+
+async function executeDelete() {
   const dm = state.deleteModal;
   if (dm.loading) return;
-  $('#overlay').classList.remove('open');
-  if (dm.isBatch){
+  closeDeleteModal();
+
+  if (dm.isBatch) {
     try {
       const body = { task_ids: dm.taskIds };
       if (dm.deleteFile) body.delete_file = true;
-      const d = await apiJson('/batch_delete', { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify(body) });
-      if (d.code === '1'){
+      const d = await apiJson('/batch_delete', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body)
+      });
+      if (d.code === '1') {
         let msg = '已删除 ' + d.deleted + ' 个任务';
         if (dm.deleteFile) msg += `（文件: 成功 ${d.files_deleted ?? 0}，不存在 ${d.files_not_found ?? 0}）`;
-        toast(msg);
-      } else toast(d.message || '删除失败', 'error');
-    } catch(e){ toast('网络错误: ' + (e && e.message || '未知错误'), 'error'); }
+        showToast(msg);
+      } else {
+        showToast(d.message || '删除失败', 'error');
+      }
+    } catch (e) {
+      showToast('网络错误: ' + (e && e.message || '未知错误'), 'error');
+    }
   } else {
     try {
       let url = '/delete_task?task_id=' + encodeURIComponent(dm.taskIds[0]);
       if (dm.deleteFile) url += '&delete_file=true';
-      const d = await apiJson(url, { method:'POST' });
-      if (d.code === '1'){
+      const d = await apiJson(url, { method: 'POST' });
+      if (d.code === '1') {
         let msg = '任务已删除';
         if (dm.deleteFile && d.file_deleted) msg = '任务和本地文件已删除';
         else if (dm.deleteFile && d.file_error) msg = '任务已删除（文件: ' + d.file_error + '）';
-        toast(msg);
-      } else toast(d.message || '删除失败', 'error');
-    } catch(e){ toast('网络错误: ' + (e && e.message || '未知错误'), 'error'); }
+        showToast(msg);
+      } else {
+        showToast(d.message || '删除失败', 'error');
+      }
+    } catch (e) {
+      showToast('网络错误: ' + (e && e.message || '未知错误'), 'error');
+    }
   }
+
   const delIds = new Set(dm.taskIds);
   dm.taskIds.forEach(id => state.selected.delete(id));
   state.activeTasks = state.activeTasks.filter(t => !delIds.has(t.task_id));
@@ -1290,112 +3429,312 @@ async function executeDelete(){
   state.completedTasks = state.completedTasks.filter(t => !delIds.has(t.task_id));
   state.failedTasks = state.failedTasks.filter(t => !delIds.has(t.task_id));
   updateBatchBar();
-  if (state.tab === 'active'){ renderActive(); }
-  if (state.tab === 'pending'){ renderPending(); }
-  if (state.tab === 'completed'){
+
+  if (state.tab === 'active') renderActive();
+  if (state.tab === 'pending') renderPending();
+  if (state.tab === 'completed') {
+    $('#listCompleted').dataset.sig = '';
     renderCompleted();
-    // 补 1 条空缺
-    if (state.completedHasMore && delIds.size > 0){
+    if (state.completedHasMore && delIds.size > 0) {
       const searchParam = state.completedSearch ? `&search=${encodeURIComponent(state.completedSearch)}` : '';
       apiJson(`/get_download_list?already_down=true&offset=${state.completedTasks.length}&limit=${Math.min(delIds.size, state.completedLimit)}${searchParam}`)
         .then(d2 => {
           const tasks = (d2.tasks || d2 || []).filter(t => t.download_progress_raw >= 100);
           const existing = new Set(state.completedTasks.map(t => t.task_id));
           const fresh = tasks.filter(t => !existing.has(t.task_id));
-          if (fresh.length){ state.completedTasks = [...state.completedTasks, ...fresh]; renderCompleted(); }
+          if (fresh.length) {
+            state.completedTasks = [...state.completedTasks, ...fresh];
+            renderCompleted();
+          }
           state.completedOffset = state.completedTasks.length;
-          state.completedTotal = d2.total || state.completedTotal;
-          state.completedLastTotal = state.completedTotal;
-          updateCounts();
-        }).catch(()=>{});
+          if (state.completedSearch) {
+            state.completedSearchTotal = d2.total ?? state.completedSearchTotal;
+          } else {
+            state.completedTotal = d2.total ?? state.completedTotal;
+            state.completedLastTotal = state.completedTotal;
+          }
+          renderCountsAndHeader();
+        }).catch(() => {});
     }
   }
-  if (state.tab === 'failed'){ renderFailed(); }
-  fetchFailed().catch(()=>{});
+  if (state.tab === 'failed') renderFailed();
+  fetchFailed().catch(() => {});
   refreshCompletedCount();
 }
 
-/* ================= 设置 popover ================= */
-$('#gearBtn').addEventListener('click', e => { e.stopPropagation(); $('#settingsPop').classList.toggle('open'); });
-document.addEventListener('click', e => {
-  if (!e.target.closest('#settingsPop') && !e.target.closest('#gearBtn')) $('#settingsPop').classList.remove('open');
-});
-$('#workersSel').addEventListener('change', async e => {
-  const n = parseInt(e.target.value, 10);
-  const sel = e.target;
-  sel.disabled = true;
-  try {
-    const d = await apiJson('/set_max_workers?n=' + n, { method:'POST' });
-    if (d.max_workers){ state.maxWorkers = d.max_workers; toast('并发任务数已设为 ' + d.max_workers); updateActiveStat(); }
-    else toast('设置失败', 'error');
-  } catch(err){ toast('设置失败', 'error'); }
-  sel.disabled = false;
-});
-
-/* ================= 主题 / 外观 ================= */
-const tw = {
-  theme: localStorage.getItem('tw-theme') || 'light',
-  density: localStorage.getItem('tw-density') || 'comfortable',
-  accent: localStorage.getItem('tw-accent') || 'teal',
-};
-function applyTw(){
-  document.documentElement.dataset.theme = tw.theme;
-  document.documentElement.dataset.density = tw.density;
-  document.documentElement.dataset.accent = tw.accent;
-  $$('.seg').forEach(g => {
-    const v = tw[g.dataset.tweak];
-    g.querySelectorAll('button').forEach(b => b.classList.toggle('on', b.dataset.val === v));
-  });
-  $('#themeIconPath').setAttribute('d', tw.theme === 'dark'
-    ? 'M21 12.8A9 9 0 1111.2 3 7 7 0 0021 12.8z'
-    : 'M12 3v1m0 16v1m9-9h-1M4 12H3m15.36 6.36l-.7-.7M6.34 6.34l-.7-.7m12.02 0l-.7.7M6.34 17.66l-.7.7M12 8a4 4 0 100 8 4 4 0 000-8z');
-  // 同步浏览器/PWA 顶栏颜色
-  let meta = document.querySelector('meta[name="theme-color"]');
-  document.querySelectorAll('meta[name="theme-color"]').forEach(m => m.remove());
-  meta = document.createElement('meta');
-  meta.name = 'theme-color';
-  meta.content = tw.theme === 'dark' ? '#0E1116' : '#F4F5F7';
-  document.head.appendChild(meta);
+/* ==========================================================================
+   Clear All Completed Records Modal (POST /clear_completed)
+   ========================================================================== */
+function openClearCompletedModal() {
+  if (state.completedTotal <= 0 || state.clearingCompleted) return;
+  $('#clearModalInfoText').textContent = `当前共有 ${state.completedTotal} 条已完成下载记录。确认后记录将被清空且无法恢复，本地磁盘文件不受影响。`;
+  $('#clearModalConfirm').disabled = false;
+  $('#clearCompletedModalScrim').classList.add('open');
 }
-applyTw();
-$('#themeBtn').addEventListener('click', () => {
-  tw.theme = tw.theme === 'dark' ? 'light' : 'dark';
-  localStorage.setItem('tw-theme', tw.theme);
-  applyTw();
+
+function closeClearCompletedModal() {
+  $('#clearCompletedModalScrim').classList.remove('open');
+}
+
+async function executeClearCompleted() {
+  if (state.clearingCompleted) return;
+  state.clearingCompleted = true;
+  $('#clearModalConfirm').disabled = true;
+  renderCountsAndHeader();
+  try {
+    const d = await apiJson('/clear_completed', { method: 'POST' });
+    if (d && d.code === '1') {
+      closeClearCompletedModal();
+      const cleared = Number(d.cleared ?? 0);
+      showToast(`已清空 ${cleared} 条已完成下载记录`);
+      state.completedTasks = [];
+      state.completedTotal = 0;
+      state.completedLastTotal = 0;
+      state.completedSearchTotal = 0;
+      state.completedOffset = 0;
+      state.completedHasMore = false;
+      state.completedLoadedOnce = true;
+      if (state.tab === 'completed') state.selected.clear();
+      $('#listCompleted').dataset.sig = '';
+      $('#completedFooter').dataset.sig = '';
+      renderCompleted();
+      renderCountsAndHeader();
+      updateBatchBar();
+    } else {
+      showToast((d && d.message) || '清空下载记录失败', 'error');
+    }
+  } catch (e) {
+    showToast('网络错误: ' + (e && e.message || '未知错误'), 'error');
+  }
+  state.clearingCompleted = false;
+  $('#clearModalConfirm').disabled = false;
+  renderCountsAndHeader();
+}
+
+/* ==========================================================================
+   Event Wiring
+   ========================================================================== */
+// Tabs (Desktop rail + Mobile bottom nav)
+$$('[data-tab]').forEach(btn => {
+  btn.addEventListener('click', () => switchTab(btn.dataset.tab));
 });
-$$('.seg').forEach(g => {
-  g.addEventListener('click', e => {
-    const b = e.target.closest('button[data-val]'); if (!b) return;
-    tw[g.dataset.tweak] = b.dataset.val;
-    localStorage.setItem('tw-' + g.dataset.tweak, b.dataset.val);
-    applyTw();
+
+// Global Pause / Resume
+$('#railGlobalPause').addEventListener('click', toggleGlobalPause);
+$('#mobGlobalPause').addEventListener('click', toggleGlobalPause);
+
+// Concurrency 1~6 buttons (Rail & Mobile Sheet)
+$$('.conc-btn').forEach(btn => {
+  btn.addEventListener('click', () => setConcurrency(btn.dataset.n));
+});
+
+// Theme toggle
+function toggleTheme() {
+  state.theme = state.theme === 'dark' ? 'light' : 'dark';
+  applyTheme();
+}
+$('#themeBtn').addEventListener('click', toggleTheme);
+$('#mobThemeBtn').addEventListener('click', toggleTheme);
+$$('#sheetThemeSeg button').forEach(btn => {
+  btn.addEventListener('click', () => {
+    state.theme = btn.dataset.themeOpt === 'dark' ? 'dark' : 'light';
+    applyTheme();
   });
 });
 
-/* ================= 无限滚动 ================= */
+// Mobile / Tablet Settings Bottom Sheet
+function openSheet() { $('#settingsSheetScrim').classList.add('open'); }
+function closeSheet() { $('#settingsSheetScrim').classList.remove('open'); }
+$('#mobSheetBtn').addEventListener('click', openSheet);
+$('#mobConcQuick').addEventListener('click', openSheet);
+$('#mobileStatPill').addEventListener('click', openSheet);
+$('#tabConcBtn').addEventListener('click', openSheet);
+$('#sheetCloseBtn').addEventListener('click', closeSheet);
+$('#settingsSheetScrim').addEventListener('click', e => {
+  if (e.target === $('#settingsSheetScrim')) closeSheet();
+});
+
+// Select-All checkboxes
+['#selAllActive', '#selAllPending', '#selAllCompleted', '#selAllFailed'].forEach(sel => {
+  const el = $(sel);
+  if (!el) return;
+  el.addEventListener('change', e => {
+    const ids = currentVisibleIds();
+    if (e.target.checked) ids.forEach(id => state.selected.add(id));
+    else ids.forEach(id => state.selected.delete(id));
+    updateBatchBar();
+  });
+});
+
+// Per-row checkbox delegation
+document.addEventListener('change', e => {
+  if (!e.target.classList.contains('md-check')) return;
+  const row = e.target.closest('.task-row');
+  if (!row) return;
+  const id = row.dataset.id;
+  if (e.target.checked) state.selected.add(id);
+  else state.selected.delete(id);
+  updateBatchBar();
+});
+
+// Row action buttons delegation
+document.addEventListener('click', async e => {
+  const btn = e.target.closest('[data-act]');
+  if (!btn) return;
+  const act = btn.dataset.act;
+
+  if (act === 'copy-path' || act === 'copy-link') {
+    copyText(btn.dataset.val || '');
+    showToast(act === 'copy-path' ? '已复制本地保存路径' : '已复制源链接');
+    return;
+  }
+
+  const row = btn.closest('.task-row');
+  if (!row) return;
+  const id = row.dataset.id;
+  const kind = row.dataset.kind;
+
+  if (act === 'pause') {
+    try {
+      const d = await apiJson('/pause_task?task_id=' + encodeURIComponent(id), { method: 'POST' });
+      if (d.code === '1') { showToast('任务已暂停', 'info'); fetchActive(); }
+      else showToast(d.message || '暂停失败', 'error');
+    } catch (err) { showToast('网络错误: ' + (err && err.message || '未知错误'), 'error'); }
+  } else if (act === 'resume') {
+    try {
+      const d = await apiJson('/resume_task?task_id=' + encodeURIComponent(id), { method: 'POST' });
+      if (d.code === '1') { showToast('任务已继续'); fetchActive(); }
+      else showToast(d.message || '继续失败', 'error');
+    } catch (err) { showToast('网络错误: ' + (err && err.message || '未知错误'), 'error'); }
+  } else if (act === 'retry') {
+    try {
+      const d = await apiJson('/retry_task?task_id=' + encodeURIComponent(id), { method: 'POST' });
+      if (d.code === '1') {
+        showToast('已加入重试队列');
+        fetchActive().catch(() => {});
+        fetchFailed();
+        fetchPending(true).catch(() => {});
+      } else {
+        showToast(d.message || '重试失败', 'error');
+      }
+    } catch (err) { showToast('网络错误: ' + (err && err.message || '未知错误'), 'error'); }
+  } else if (act === 'remove') {
+    removePending(id);
+  } else if (act === 'delete') {
+    if (kind === 'completed') {
+      openDeleteModal([id], false);
+    } else {
+      try {
+        const d = await apiJson('/delete_task?task_id=' + encodeURIComponent(id), { method: 'POST' });
+        if (d.code === '1') {
+          showToast('任务已删除');
+          state.selected.delete(id);
+          updateBatchBar();
+          fetchActive();
+          fetchPending(true);
+          fetchFailed();
+          refreshCompletedCount();
+        } else {
+          showToast(d.message || '删除失败', 'error');
+        }
+      } catch (err) { showToast('网络错误: ' + (err && err.message || '未知错误'), 'error'); }
+    }
+  }
+});
+
+// Batch bar buttons
+$('#batchClearBtn').addEventListener('click', () => {
+  state.selected.clear();
+  updateBatchBar();
+});
+$('#batchPauseBtn').addEventListener('click', batchPauseActive);
+$('#batchResumeBtn').addEventListener('click', batchResumeActive);
+$('#batchRetryBtn').addEventListener('click', () => batchRetryIds([...state.selected]));
+$('#batchDeleteBtn').addEventListener('click', batchDelete);
+
+// Delete Modal controls
+$('#delModalCancel').addEventListener('click', closeDeleteModal);
+$('#delModalConfirm').addEventListener('click', executeDelete);
+$('#deleteModalScrim').addEventListener('click', e => {
+  if (e.target === $('#deleteModalScrim')) closeDeleteModal();
+});
+
+// Clear Completed Modal controls
+$('#clearCompletedBtn').addEventListener('click', openClearCompletedModal);
+$('#clearModalCancel').addEventListener('click', closeClearCompletedModal);
+$('#clearModalConfirm').addEventListener('click', executeClearCompleted);
+$('#clearCompletedModalScrim').addEventListener('click', e => {
+  if (e.target === $('#clearCompletedModalScrim')) closeClearCompletedModal();
+});
+
+// Completed Server-Side Search (300ms debounce)
+$('#completedSearch').addEventListener('input', e => {
+  const val = e.target.value;
+  $('#completedSearchClear').hidden = !val;
+  clearTimeout(state.completedSearchTimer);
+  state.completedSearchTimer = setTimeout(() => {
+    state.completedSearch = val.trim();
+    state.selected.clear();
+    updateBatchBar();
+    resetCompletedList();
+  }, 300);
+});
+$('#completedSearchClear').addEventListener('click', () => {
+  $('#completedSearch').value = '';
+  $('#completedSearchClear').hidden = true;
+  clearTimeout(state.completedSearchTimer);
+  state.completedSearch = '';
+  state.selected.clear();
+  updateBatchBar();
+  resetCompletedList();
+  $('#completedSearch').focus();
+});
+
+// Infinite Scroll Listener
 window.addEventListener('scroll', () => {
-  const scrollTop = document.documentElement.scrollTop;
+  const scrollTop = document.documentElement.scrollTop || window.scrollY;
   const scrollHeight = document.documentElement.scrollHeight;
   const clientHeight = document.documentElement.clientHeight;
   if (scrollTop + clientHeight < scrollHeight - 300) return;
   if (state.tab === 'completed') loadMoreCompleted();
-  else if (state.tab === 'pending') fetchPending();
+  else if (state.tab === 'pending') fetchPending(false);
+}, { passive: true });
+
+// Escape key closes overlays
+document.addEventListener('keydown', e => {
+  if (e.key === 'Escape') {
+    closeDeleteModal();
+    closeClearCompletedModal();
+    closeSheet();
+  }
 });
 
-/* ================= 启动 ================= */
-async function init(){
+/* ==========================================================================
+   Bootstrap & Polling Intervals
+   ========================================================================== */
+async function init() {
+  applyTheme();
+  renderCountsAndHeader();
   await fetchVersion();
   await fetchDownloadState();
+  await fetchMaxWorkers();
   await fetchActive();
   await fetchPending(true);
   await fetchFailed();
-  await fetchMaxWorkers();
   await fetchDownloadStatus();
   await fetchFloodWait();
-  // completed 首次进入 tab 时再拉（省首屏请求）
+  // Completed list loads lazily on first tab visit; fetch count upfront
   refreshCompletedCount();
-  setInterval(() => { fetchDownloadStatus(); fetchFloodWait(); fetchActive(); }, 1000);
-  setInterval(() => { pollPendingRefresh(); fetchFailed(); }, 5000);
+
+  setInterval(() => {
+    fetchDownloadStatus();
+    fetchFloodWait();
+    fetchActive();
+  }, 1000);
+  setInterval(() => {
+    pollPendingRefresh();
+    fetchFailed();
+  }, 5000);
   setInterval(pollCompletedCount, 10000);
 }
 init();
