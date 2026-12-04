@@ -2707,6 +2707,7 @@ async function fetchPending(reset = false) {
   }
   if (state.pendingLoading || !state.pendingHasMore) return;
   state.pendingLoading = true;
+  renderPending();          // 立即用 loading 态重渲染：隐藏"暂无待下载任务"空态，避免切换瞬间闪空态
   renderPendingFooter();
   try {
     const d = await apiJson(`/get_pending_list?offset=${state.pendingOffset}&limit=${state.pendingLimit}`);
@@ -2920,6 +2921,7 @@ function renderCompleted() {
 async function loadMoreCompleted() {
   if (state.completedLoading || !state.completedHasMore) return;
   state.completedLoading = true;
+  renderCompleted();        // 同上：loading 期间隐藏空态，避免闪"暂无已完成任务"
   renderCompletedFooter();
   try {
     const reqSearch = state.completedSearch;
@@ -3097,7 +3099,11 @@ function switchTab(tab) {
     sec.hidden = sec.dataset.panel !== tab;
   });
   if (tab === 'completed' && !state.completedLoadedOnce) resetCompletedList();
-  if (tab === 'pending' && state.pendingTasks.length === 0) fetchPending(true);
+  if (tab === 'pending') {
+    // 切页即拉最新：首次全量 reset；已有数据时静默增量刷新（服务端 2ms 级）
+    if (state.pendingTasks.length === 0) fetchPending(true);
+    else pollPendingRefresh();
+  }
   renderCountsAndHeader();
   updateBatchBar();
   window.scrollTo({ top: 0 });
