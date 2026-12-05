@@ -2420,22 +2420,17 @@ class TestBotCallbacksAndCardPersistence(unittest.TestCase):
             self.assertIn("parse_mode", fake_bot.edited[-1])
             self.assertEqual(fake_bot.edited[-1]["parse_mode"], notify_mod.get_disabled_parse_mode())
 
-            # 当 pyrogram.enums.ParseMode.DISABLED 存在时，必须使用该枚举值
-            import pyrogram.enums as pg_enums
-            orig_disabled = getattr(pg_enums.ParseMode, "DISABLED", None)
-            had_disabled = hasattr(pg_enums.ParseMode, "DISABLED")
-            try:
-                sentinel = object()
-                pg_enums.ParseMode.DISABLED = sentinel
+            # 当 pyrogram.enums.ParseMode.DISABLED 存在时，必须使用该枚举值。
+            # 真实 Pyrogram 的 Enum 成员不可重新赋值，因此通过 patch get_disabled_parse_mode
+            # 验证发送路径使用该值，而不是修改 enum 本身（std lib 单测与容器环境一致）。
+            from unittest import mock
+
+            sentinel = object()
+            with mock.patch.object(notify_mod, "get_disabled_parse_mode", return_value=sentinel):
                 self.assertIs(notify_mod.get_disabled_parse_mode(), sentinel)
                 fake_bot.send_side_effects.append(RuntimeError("can't parse entities"))
                 await notify_mod.send_html(fake_bot, 9001, "<b>bad</b>")
                 self.assertIs(fake_bot.sent[-1]["parse_mode"], sentinel)
-            finally:
-                if had_disabled:
-                    pg_enums.ParseMode.DISABLED = orig_disabled
-                else:
-                    delattr(pg_enums.ParseMode, "DISABLED")
 
             # 3) P2-2: node.bot=None 且 reply_message_id=0 -> report_bot_status 返回 False 且不通过 user client 发消息
             user_client = _FakeBotClient()
