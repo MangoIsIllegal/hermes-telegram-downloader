@@ -63,8 +63,10 @@ class FileStorageBackend:
         self._failed: List[Dict[str, Any]] = []
         self._chat_titles: Dict[str, str] = {}
         self._paused: Set[str] = set()
-        self._counter: Dict[str, Any] = {"date": "", "seq": 0}
+        self._counter: Dict[str, Any] = {"date": "", "seq": 0, "last_task_id": 0}
         self._next_task_id: int = 0
+        self._history_dirty: bool = False
+        self._paused_dirty: bool = False
 
     # ------------------------------------------------------------------
     # Lifecycle & Health
@@ -126,21 +128,32 @@ class FileStorageBackend:
             self._failed = failed_list
             self._chat_titles = chat_titles
             self._paused = {str(x) for x in paused if x is not None and str(x) != ""}
+            last_tid = safe_int(counter.get("last_task_id"), 0) or 0
             self._counter = {
                 "date": str(counter.get("date", "")),
                 "seq": int(counter.get("seq", 0) or 0),
+                "last_task_id": last_tid,
             }
-            max_id = self.get_max_task_id()
+            max_id = max(last_tid, self.get_max_task_id())
             if max_id > self._next_task_id:
                 self._next_task_id = max_id
+            if self._next_task_id > self._counter["last_task_id"]:
+                self._counter["last_task_id"] = self._next_task_id
+            self._history_dirty = False
+            self._paused_dirty = False
 
     def close(self) -> None:
         """Flush any in-memory state cleanly on shutdown."""
         if not self._initialized:
             return
         try:
-            self._flush_history()
-            self._flush_paused()
+            with self._lock:
+                flush_hist = self._history_dirty
+                flush_paused = self._paused_dirty
+            if flush_hist:
+                self._flush_history()
+            if flush_paused:
+                self._flush_paused()
         except Exception as e:
             logger.warning(f"FileStorageBackend close flush warning: {e}")
 
@@ -224,6 +237,7 @@ class FileStorageBackend:
                     completed_list = [dict(v) for v in self._completed.values()]
                     failed_list = [dict(f) for f in self._failed]
                     chat_titles = dict(self._chat_titles)
+                    self._history_dirty = False
                 payload = {
                     "completed": completed_list,
                     "failed": failed_list,
@@ -231,6 +245,8 @@ class FileStorageBackend:
                 }
                 self._atomic_write_json_unlocked(self.history_file, payload, indent=2)
         except Exception as e:
+            with self._lock:
+                self._history_dirty = True
             logger.warning(f"Failed to save download history: {e}")
 
     def _flush_paused(self) -> None:
@@ -238,8 +254,11 @@ class FileStorageBackend:
             with self._io_lock:
                 with self._lock:
                     snapshot = sorted(self._paused)
+                    self._paused_dirty = False
                 self._atomic_write_json_unlocked(self.paused_file, snapshot, indent=0)
         except Exception as e:
+            with self._lock:
+                self._paused_dirty = True
             logger.warning(f"Failed to save paused tasks: {e}")
 
     def _flush_counter(self) -> None:
@@ -393,26 +412,43 @@ class FileStorageBackend:
         with self._lock:
             if self._counter.get("date") == date_str and int(self._counter.get("seq", 0)) >= seq:
                 return
-            self._counter = {"date": date_str, "seq": int(seq)}
+            self._counter["date"] = date_str
+            self._counter["seq"] = int(seq)
             changed = True
         if changed:
             self._flush_counter()
 
     def get_max_task_id(self) -> int:
         with self._lock:
-            max_id = self._next_task_id
+            max_id = max(self._next_task_id, safe_int(self._counter.get("last_task_id"), 0) or 0)
             for t in self._bot_tasks:
-                tid = t.get("task_id")
-                if isinstance(tid, int) and not isinstance(tid, bool) and tid > max_id:
+                tid = safe_int(t.get("task_id"))
+                if tid is not None and tid > max_id:
+                    max_id = tid
+            for v in self._completed.values():
+                tid = safe_int(v.get("task_id"))
+                if tid is not None and tid > max_id:
+                    max_id = tid
+            for f in self._failed:
+                tid = safe_int(f.get("task_id"))
+                if tid is not None and tid > max_id:
                     max_id = tid
             return max_id
+
+    def _allocate_next_task_id_unlocked(self) -> int:
+        """Allocate next monotonic task_id (caller MUST hold self._lock; does not flush)."""
+        base = max(self._next_task_id, self.get_max_task_id())
+        self._next_task_id = base + 1
+        if self._next_task_id > (safe_int(self._counter.get("last_task_id"), 0) or 0):
+            self._counter["last_task_id"] = self._next_task_id
+        return self._next_task_id
 
     def next_task_id(self) -> int:
         """Allocate next monotonic internal task_id (single source of truth, S2)."""
         with self._lock:
-            base = max(self._next_task_id, self.get_max_task_id())
-            self._next_task_id = base + 1
-            return self._next_task_id
+            allocated = self._allocate_next_task_id_unlocked()
+        self._flush_counter()
+        return allocated
 
     # ------------------------------------------------------------------
     # Task Writes & State Machine
@@ -445,12 +481,17 @@ class FileStorageBackend:
             tid = t.get("task_id")
             return tid == replace_task_id or str(tid) == replace_tid_str
 
+        counter_changed = False
         with self._lock:
             task_id = task.effective_task_id
             if task_id is None:
-                task_id = self.next_task_id()
+                task_id = self._allocate_next_task_id_unlocked()
+                counter_changed = True
             elif isinstance(task_id, int) and not isinstance(task_id, bool) and task_id > self._next_task_id:
                 self._next_task_id = task_id
+                if task_id > (safe_int(self._counter.get("last_task_id"), 0) or 0):
+                    self._counter["last_task_id"] = task_id
+                    counter_changed = True
 
             # Guard 1: refuse to overwrite a different task holding the same task_id
             for t in self._bot_tasks:
@@ -506,6 +547,8 @@ class FileStorageBackend:
             rec = self._bot_dict_to_record(entry)
 
         self._flush_bot_tasks()
+        if counter_changed:
+            self._flush_counter()
         logger.info(f"Saved bot task {task_id} ({task.task_type}) to file storage")
         return rec
 
@@ -636,6 +679,7 @@ class FileStorageBackend:
     ) -> None:
         now = time.time()
         bot_changed = False
+        paused_changed = False
         cid_str = _norm_str(chat_id)
         mid_str = _norm_str(msg_id)
         fpath = save_path or file_name or ""
@@ -643,6 +687,7 @@ class FileStorageBackend:
         with self._lock:
             # Resolve missing chat_id/msg_id/display_id from matching bot_task if available
             matched_idx: Optional[int] = None
+            is_batch_task = False
             if task_id is not None and str(task_id) != "":
                 tid_str = str(task_id)
                 for idx, t in enumerate(self._bot_tasks):
@@ -658,8 +703,19 @@ class FileStorageBackend:
                             chat_title = str(extra.get("source_chat_title") or extra.get("chat_title") or "")
                         if not start_time:
                             start_time = float(t.get("created_at") or 0)
-                        if t.get("task_type") not in ("batch_download", "forward"):
+                        if t.get("task_type") in ("batch_download", "forward"):
+                            is_batch_task = True
+                        else:
                             matched_idx = idx
+                        break
+            if not is_batch_task and display_id:
+                disp_str = str(display_id)
+                for t in self._bot_tasks:
+                    if (
+                        t.get("task_type") in ("batch_download", "forward")
+                        and str((t.get("extra_data") or {}).get("task_id_display", "")) == disp_str
+                    ):
+                        is_batch_task = True
                         break
 
             if cid_str and mid_str:
@@ -675,14 +731,29 @@ class FileStorageBackend:
                     "end_time": float(end_time or now),
                     "task_id_display": display_id or "",
                 }
+                self._history_dirty = True
 
             if matched_idx is not None:
                 self._bot_tasks.pop(matched_idx)
                 bot_changed = True
 
+            before_p = len(self._paused)
+            if cid_str and mid_str:
+                self._paused.discard(f"{cid_str}_{mid_str}")
+            if not is_batch_task:
+                if task_id is not None and str(task_id) != "":
+                    self._paused.discard(str(task_id))
+                if display_id:
+                    self._paused.discard(str(display_id))
+            paused_changed = len(self._paused) < before_p
+            if paused_changed:
+                self._paused_dirty = True
+
         self._flush_history()
         if bot_changed:
             self._flush_bot_tasks()
+        if paused_changed:
+            self._flush_paused()
 
     def complete_bot_task(self, task_id: Any) -> None:
         removed = self.remove_bot_task(task_id)
@@ -705,6 +776,7 @@ class FileStorageBackend:
         ckey = f"{chat_id}_{msg_id}"
         label_id = str(display_id or (task_id if task_id is not None else ""))
         bot_changed = False
+        paused_changed = False
         with self._lock:
             self._failed = [
                 f for f in self._failed
@@ -721,9 +793,18 @@ class FileStorageBackend:
                 "from_user_id": str(from_user_id) if from_user_id not in (None, "", 0) else "",
                 "timestamp": time.time(),
             })
+            self._history_dirty = True
             # If a matching single-message bot task exists by task_id, remove it from bot_tasks
+            is_batch_task = False
             if task_id is not None and str(task_id) != "":
                 tid_str = str(task_id)
+                for t in self._bot_tasks:
+                    if (
+                        (t.get("task_id") == task_id or str(t.get("task_id", "")) == tid_str)
+                        and t.get("task_type") in ("batch_download", "forward")
+                    ):
+                        is_batch_task = True
+                        break
                 before = len(self._bot_tasks)
                 self._bot_tasks = [
                     t for t in self._bot_tasks
@@ -733,17 +814,40 @@ class FileStorageBackend:
                     )
                 ]
                 bot_changed = len(self._bot_tasks) < before
+            if not is_batch_task and label_id:
+                for t in self._bot_tasks:
+                    if (
+                        t.get("task_type") in ("batch_download", "forward")
+                        and str((t.get("extra_data") or {}).get("task_id_display", "")) == label_id
+                    ):
+                        is_batch_task = True
+                        break
+
+            before_p = len(self._paused)
+            self._paused.discard(ckey)
+            if not is_batch_task:
+                if label_id:
+                    self._paused.discard(label_id)
+                if task_id is not None and str(task_id) != "":
+                    self._paused.discard(str(task_id))
+            paused_changed = len(self._paused) < before_p
+            if paused_changed:
+                self._paused_dirty = True
 
         self._flush_history()
         if bot_changed:
             self._flush_bot_tasks()
+        if paused_changed:
+            self._flush_paused()
 
     def retry_failed(self, identifier: str) -> Optional[TaskRecord]:
         ident = str(identifier).strip()
         parsed_ckey = parse_composite_key(ident)
-        target: Optional[Dict[str, Any]] = None
+        rec: Optional[TaskRecord] = None
+        paused_changed = False
 
         with self._lock:
+            match_idx: Optional[int] = None
             for idx, item in enumerate(self._failed):
                 item_tid = str(item.get("task_id", ""))
                 item_ckey = f"{item.get('chat_id', '')}_{item.get('msg_id', '')}"
@@ -752,19 +856,92 @@ class FileStorageBackend:
                     if safe_int(item.get("chat_id")) == parsed_ckey[0] and safe_int(item.get("msg_id")) == parsed_ckey[1]:
                         matched = True
                 if matched:
-                    target = self._failed.pop(idx)
+                    match_idx = idx
                     break
 
-        if target is None:
-            return None
+            if match_idx is None:
+                return None
+
+            item = self._failed[match_idx]
+            cid = safe_int(item.get("chat_id"), 0) or 0
+            mid = safe_int(item.get("msg_id"))
+            if not cid or mid is None or mid <= 0:
+                return None
+
+            # Check active (chat_id, msg_id) conflict before mutating self._failed
+            for t in self._bot_tasks:
+                if (
+                    t.get("status", "running") == "running"
+                    and t.get("download_state") in ("pending", "fetching", "downloading")
+                    and safe_int(t.get("chat_id")) == cid
+                    and safe_int((t.get("extra_data") or {}).get("message_id")) == mid
+                ):
+                    logger.warning(
+                        f"retry_failed skipped for {identifier}: same ({cid}, {mid}) already active"
+                    )
+                    return None
+
+            target = self._failed.pop(match_idx)
+            self._history_dirty = True
+
+            new_tid = self._allocate_next_task_id_unlocked()
+            display_id = str(target.get("task_id") or "")
+            source_link = str(target.get("source_link") or "")
+            from_user_id = target.get("from_user_id", "")
+            file_name = str(target.get("file_name") or "")
+            total_size = int(target.get("total_size") or 0)
+            now = time.time()
+
+            extra: Dict[str, Any] = {
+                "message_id": mid,
+                "task_id_display": display_id or str(new_tid),
+            }
+            if file_name:
+                extra["filename"] = file_name
+            if total_size > 0:
+                extra["total_size"] = total_size
+            chat_title = self._chat_titles.get(str(cid), "")
+            if chat_title:
+                extra["chat_title"] = chat_title
+
+            ckey = f"{cid}_{mid}"
+            before_p = len(self._paused)
+            self._paused.discard(ckey)
+            self._paused.discard(str(new_tid))
+            if display_id:
+                self._paused.discard(display_id)
+            paused_changed = len(self._paused) < before_p
+            if paused_changed:
+                self._paused_dirty = True
+
+            entry: Dict[str, Any] = {
+                "task_id": new_tid,
+                "chat_id": cid,
+                "url": source_link,
+                "start_offset_id": 0,
+                "end_offset_id": 0,
+                "limit": 1,
+                "download_filter": None,
+                "from_user_id": from_user_id if from_user_id not in (None, "", 0) else "",
+                "task_type": "direct",
+                "extra_data": extra,
+                "status": "running",
+                "download_state": "pending",
+                "last_message_id": 0,
+                "created_at": now,
+                "updated_at": now,
+            }
+            self._bot_tasks.append(entry)
+            rec = self._bot_dict_to_record(entry)
+            rec.error_message = ""
+            rec.failed_at = None
+            rec.retry_count += 1
 
         self._flush_history()
-        rec = self._failed_dict_to_record(target)
-        rec.status = "pending"
-        rec.error_message = ""
-        rec.failed_at = None
-        rec.retry_count += 1
-        rec.created_at = time.time()
+        self._flush_bot_tasks()
+        self._flush_counter()
+        if paused_changed:
+            self._flush_paused()
         return rec
 
     def recover_interrupted_tasks(self) -> int:
@@ -829,11 +1006,18 @@ class FileStorageBackend:
     # ------------------------------------------------------------------
 
     def pause_task(self, identifier: str) -> bool:
+        """Record pause marker for identifier.
+
+        Note: Unlike PostgresStorageBackend (which only updates existing active rows),
+        FileStorageBackend accepts composite keys even without a bot_tasks entry to
+        support pausing in-memory batch/forward sub-messages and pre-task markers.
+        """
         ident = str(identifier).strip()
         if not ident:
             return False
         with self._lock:
             self._paused.add(ident)
+            self._paused_dirty = True
         self._flush_paused()
         return True
 
@@ -867,6 +1051,8 @@ class FileStorageBackend:
             before = len(self._paused)
             self._paused.difference_update(keys_to_discard)
             removed = len(self._paused) < before
+            if removed:
+                self._paused_dirty = True
         if removed:
             self._flush_paused()
         return removed
@@ -875,8 +1061,28 @@ class FileStorageBackend:
         ident = str(identifier).strip()
         if not ident:
             return False
+        parsed_ckey = parse_composite_key(ident)
         with self._lock:
-            return ident in self._paused
+            if ident in self._paused:
+                return True
+            for t in self._bot_tasks:
+                extra = t.get("extra_data") or {}
+                tid_str = str(t.get("task_id", ""))
+                disp = str(extra.get("task_id_display", ""))
+                mid = extra.get("message_id")
+                ckey = f"{t.get('chat_id')}_{mid}" if mid is not None else ""
+                matched = ident in (tid_str, disp, ckey)
+                if not matched and parsed_ckey is not None and mid is not None:
+                    if safe_int(t.get("chat_id")) == parsed_ckey[0] and safe_int(mid) == parsed_ckey[1]:
+                        matched = True
+                if matched:
+                    if (
+                        (tid_str and tid_str in self._paused)
+                        or (disp and disp in self._paused)
+                        or (ckey and ckey in self._paused)
+                    ):
+                        return True
+            return False
 
     def list_paused_identifiers(self) -> Set[str]:
         with self._lock:
@@ -887,6 +1093,7 @@ class FileStorageBackend:
     # ------------------------------------------------------------------
 
     def list_pending(self, offset: int = 0, limit: int = 100) -> Tuple[List[TaskRecord], int]:
+        offset = max(0, int(offset))
         with self._lock:
             rows = [
                 self._bot_dict_to_record(t)
@@ -924,6 +1131,7 @@ class FileStorageBackend:
         limit: int = 100,
         search: str = "",
     ) -> Tuple[List[TaskRecord], int]:
+        offset = max(0, int(offset))
         q = (search or "").strip().lower()
         with self._lock:
             records = [self._completed_dict_to_record(v) for v in self._completed.values()]
@@ -956,10 +1164,12 @@ class FileStorageBackend:
             if count == 0:
                 return 0
             self._completed.clear()
+            self._history_dirty = True
         self._flush_history()
         return count
 
     def list_failed(self, offset: int = 0, limit: int = 200) -> Tuple[List[TaskRecord], int]:
+        offset = max(0, int(offset))
         with self._lock:
             records = [self._failed_dict_to_record(item) for item in self._failed]
         records.sort(key=lambda r: (r.failed_at or 0.0), reverse=True)
@@ -1061,6 +1271,7 @@ class FileStorageBackend:
             if key in self._completed:
                 del self._completed[key]
                 removed = True
+                self._history_dirty = True
         if removed:
             self._flush_history()
         return removed
@@ -1082,6 +1293,8 @@ class FileStorageBackend:
                     kept.append(f)
             self._failed = kept
             removed = len(self._failed) < before
+            if removed:
+                self._history_dirty = True
         if removed:
             self._flush_history()
         return removed
@@ -1098,6 +1311,8 @@ class FileStorageBackend:
                 and f"{f.get('chat_id', '')}_{f.get('msg_id', '')}" not in id_set
             ]
             removed = before - len(self._failed)
+            if removed > 0:
+                self._history_dirty = True
         if removed > 0:
             self._flush_history()
         return removed
@@ -1201,6 +1416,10 @@ class FileStorageBackend:
                     if rec.display_id:
                         self._paused.discard(rec.display_id)
                 paused_changed = len(self._paused) < before_p
+            if history_changed:
+                self._history_dirty = True
+            if paused_changed:
+                self._paused_dirty = True
 
         if bot_changed:
             self._flush_bot_tasks()
@@ -1223,6 +1442,7 @@ class FileStorageBackend:
             if self._chat_titles.get(cid) != title:
                 self._chat_titles[cid] = title
                 changed = True
+                self._history_dirty = True
         if changed:
             self._flush_history()
 

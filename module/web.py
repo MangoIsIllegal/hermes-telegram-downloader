@@ -338,7 +338,7 @@ def get_download_list():
     already_down = request.args.get("already_down") == "true"
 
     # Pagination support for completed downloads
-    offset = request.args.get("offset", 0, type=int)
+    offset = max(0, request.args.get("offset", 0, type=int))
     limit = request.args.get("limit", 0, type=int)
     # Server-side search for completed downloads
     search = request.args.get("search", "").strip()
@@ -804,7 +804,8 @@ def web_batch_delete():
                 if allowed_statuses == ("pending", "interrupted"):
                     if storage.find_task(str(tid), allowed_statuses=("fetching", "downloading")) is not None:
                         continue
-                cleanup_pending_task_memory(tid)
+                if not runtime.call_soon_threadsafe(cleanup_pending_task_memory, tid):
+                    cleanup_pending_task_memory(tid)
         except Exception:
             pass
 
@@ -1028,25 +1029,35 @@ def web_batch_retry():
 def web_get_pending_list():
     """Get list of pending tasks (received but not started downloading)"""
     import time as _time
-    pending = get_pending_tasks()
+    offset = max(0, request.args.get("offset", 0, type=int))
+    limit = request.args.get("limit", 100, type=int)
     # Filter out tasks already in _download_result (consumer created placeholder).
     # These will show up in the active download list — no need to duplicate in pending.
     _dr = snapshot_download_result()
+    active_in_dr = set()
+    for dr_cid, msgs in _dr.items():
+        for dr_mid, dr_val in msgs.items():
+            ex_total = dr_val.get("total_size", 0)
+            ex_down = dr_val.get("down_byte", 0)
+            if not (ex_total > 0 and ex_down >= ex_total):
+                active_in_dr.add((_norm_id(dr_cid), _norm_id(dr_mid)))
+
+    # Push pagination down to StorageBackend (avoids full-table PG fetch on every 5s poll)
+    fetch_limit = (limit + len(active_in_dr)) if limit > 0 else 0
+    rows, raw_total = get_storage().list_pending(offset=offset, limit=fetch_limit)
+    pending = [r.to_legacy_bot_task_dict() for r in rows]
 
     result = []
+    excluded_cnt = 0
     for task in pending:
         # M-01: 仅当 _download_result 中存在同 (chat_id, msg_id) 的“未完成”条目时才从 Pending 排除，
         # 避免重启后重下历史已完成消息被误隐藏。
         _cid = task.get("chat_id")
         _mid = task.get("extra_data", {}).get("message_id")
         if _cid is not None and _mid is not None:
-            _existing = _dr.get(_norm_id(_cid), {}).get(_norm_id(_mid))
-            if _existing is not None:
-                _ex_total = _existing.get("total_size", 0)
-                _ex_down = _existing.get("down_byte", 0)
-                _ex_complete = _ex_total > 0 and _ex_down >= _ex_total
-                if not _ex_complete:
-                    continue
+            if (_norm_id(_cid), _norm_id(_mid)) in active_in_dr:
+                excluded_cnt += 1
+                continue
 
         task_id = task.get("task_id", "")
         created_at = task.get("created_at", 0)
@@ -1116,12 +1127,8 @@ def web_get_pending_list():
     # Sort by created_at ascending (earliest first)
     result.sort(key=lambda x: x.get("created_ts", 0))
 
-    # 9-23 分页（对齐已完成页）：默认 limit=100，避免 1600+ 条待下载
-    # 全量序列化拖慢响应。前端滚动到底部带 offset 加载下一页。
-    offset = request.args.get("offset", 0, type=int)
-    limit = request.args.get("limit", 100, type=int)
-    total = len(result)
-    page = result[offset : offset + limit] if limit > 0 else result[offset:]
+    total = max(0, raw_total - excluded_cnt)
+    page = result[:limit] if limit > 0 else result
     return jsonify({"tasks": page, "total": total})
 
 
@@ -1136,10 +1143,14 @@ def web_remove_pending():
         task_id_int = int(task_id)
     except (ValueError, TypeError):
         task_id_int = task_id
-    remove_task(task_id_int)
+    removed = delete_task(task_id_int, allowed_statuses=("pending", "interrupted"))
+    if not removed:
+        return jsonify({"code": "0", "message": "任务已开始下载或不存在"})
     try:
         from module.bot import cleanup_pending_task_memory
-        cleanup_pending_task_memory(task_id_int)
+        if get_storage().find_task(str(task_id_int), allowed_statuses=("fetching", "downloading")) is None:
+            if not runtime.call_soon_threadsafe(cleanup_pending_task_memory, task_id_int):
+                cleanup_pending_task_memory(task_id_int)
     except Exception:
         pass
     return jsonify({"code": "1", "message": "removed"})

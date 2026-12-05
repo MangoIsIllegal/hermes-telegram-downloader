@@ -174,8 +174,8 @@ def load_json_sources(log_dir: Path) -> MigrationPayload:
         }
     payload.completed = list(completed_by_key.values())
 
-    # 4. failed downloads
-    seen_failed: Set[str] = set()
+    # 4. failed downloads (last-wins on duplicate legacy_key, matching FileStorageBackend)
+    failed_by_key: Dict[str, Dict[str, Any]] = {}
     for item in history.get("failed", []) or []:
         if not isinstance(item, dict):
             continue
@@ -184,14 +184,11 @@ def load_json_sources(log_dir: Path) -> MigrationPayload:
         if cid is None:
             continue
         lkey = f"json:failed:{cid}:{mid if mid is not None else item.get('task_id', '')}"
-        if lkey in seen_failed:
-            continue
-        seen_failed.add(lkey)
         disp = str(item.get("task_id") or f"{cid}_{mid}")
         _track_display_seq(payload.max_imported_display_seq, disp)
         fname = str(item.get("file_name") or "")
         ts = float(item.get("timestamp") or 0)
-        payload.failed.append({
+        failed_by_key[lkey] = {
             "legacy_key": lkey,
             "display_id": disp,
             "task_type": "direct",
@@ -211,14 +208,26 @@ def load_json_sources(log_dir: Path) -> MigrationPayload:
             "completed_at": None,
             "failed_at": _ts_to_dt(ts),
             "extra_data": {},
-        })
+        }
+    payload.failed = list(failed_by_key.values())
 
     # 5. bot_tasks.json (normalize active single-message tasks to 'pending', batch/forward to 'interrupted')
     seen_active_chat_msg: Set[Tuple[int, int]] = set()
+    seen_task_keys: Set[str] = set()
     for t in bot_tasks:
         if not isinstance(t, dict):
             continue
+        if t.get("status", "running") != "running":
+            payload.skipped_bot_tasks += 1
+            continue
         tid = t.get("task_id")
+        if tid is None or str(tid).strip() == "":
+            payload.skipped_bot_tasks += 1
+            continue
+        lkey = f"json:task:{tid}"
+        if lkey in seen_task_keys:
+            payload.skipped_bot_tasks += 1
+            continue
         ttype = str(t.get("task_type") or "download")
         if ttype in ("config", "retry"):
             payload.skipped_bot_tasks += 1
@@ -240,6 +249,7 @@ def load_json_sources(log_dir: Path) -> MigrationPayload:
                 payload.skipped_bot_tasks += 1
                 continue
             seen_active_chat_msg.add((cid, mid))
+        seen_task_keys.add(lkey)
 
         target_status = "interrupted" if is_batch else "pending"
         ckey = f"{cid}_{mid}" if mid is not None else ""
@@ -252,7 +262,7 @@ def load_json_sources(log_dir: Path) -> MigrationPayload:
             extra["legacy_task_id"] = str(tid)
 
         mapped = {
-            "legacy_key": f"json:task:{tid}",
+            "legacy_key": lkey,
             "display_id": disp,
             "task_type": ttype if ttype in ("direct", "download", "forward", "batch_download") else "direct",
             "status": target_status,
@@ -474,14 +484,11 @@ def import_to_pg(conn: Any, Jsonb: Any, payload: MigrationPayload) -> Dict[str, 
                 stats["interrupted_inserted"] += 1
 
         # 4. Sync paused markers onto matching non-completed rows
+        # Never match against newly assigned BIGSERIAL `id` (would hit unrelated rows).
         for ident in sorted(payload.paused_identifiers):
             parsed_ckey = parse_composite_key(ident)
-            id_int = safe_int(ident)
             clauses = ["display_id = %s", "extra_data->>'legacy_task_id' = %s"]
             params: List[Any] = [ident, ident]
-            if id_int is not None:
-                clauses.append("id = %s")
-                params.append(id_int)
             if parsed_ckey is not None:
                 clauses.append("(chat_id = %s AND message_id = %s)")
                 params.extend([parsed_ckey[0], parsed_ckey[1]])
@@ -519,7 +526,7 @@ def import_to_pg(conn: Any, Jsonb: Any, payload: MigrationPayload) -> Dict[str, 
             SELECT setval(
                 pg_get_serial_sequence('tgdown_tasks', 'id'),
                 GREATEST((SELECT COALESCE(MAX(id), 1) FROM tgdown_tasks), 1),
-                TRUE
+                (SELECT EXISTS (SELECT 1 FROM tgdown_tasks))
             )
             """
         )

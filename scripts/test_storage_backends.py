@@ -455,7 +455,7 @@ class TestFileBackend(StorageContractMixin, unittest.TestCase):
 
         with open(os.path.join(self.data_dir, "task_counter.json"), "r", encoding="utf-8") as f:
             cnt = json.load(f)
-        self.assertEqual(cnt, {"date": "1204", "seq": 1})
+        self.assertEqual(cnt, {"date": "1204", "seq": 1, "last_task_id": 101})
 
     def test_file_concurrent_rw_and_batch_delete_stress(self):
         errors = []
@@ -505,10 +505,16 @@ class TestFactoryFacadesAndMigration(unittest.TestCase):
             self.assertEqual(get_storage_backend_name(), "file")
             self.assertEqual(_psycopg_mods() - before, set())
 
-            # Also verify omitted storage section defaults to file
-            b2 = init_storage({})
-            self.assertEqual(b2.backend_name, "file")
-            self.assertEqual(_psycopg_mods() - before, set())
+            # Also verify omitted storage section defaults to file (isolate cwd so ./log is never touched)
+            orig_cwd = os.getcwd()
+            try:
+                os.chdir(tmp)
+                b2 = init_storage({})
+                self.assertEqual(b2.backend_name, "file")
+                self.assertEqual(_psycopg_mods() - before, set())
+                shutdown_storage()
+            finally:
+                os.chdir(orig_cwd)
 
     def test_dsn_masking(self):
         sample_uri = "postgresql://tgdown:" + "SuperSecret123" + "@127.0.0.1:5432/tgdown"

@@ -2091,6 +2091,10 @@ const ICO = {
 const $ = s => document.querySelector(s);
 const $$ = s => document.querySelectorAll(s);
 const esc = s => String(s == null ? '' : s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const safeHttpUrl = u => {
+  const s = String(u == null ? '' : u).trim();
+  return /^https?:\/\//i.test(s) ? s : '';
+};
 
 async function api(url, opts) {
   const o = opts ? { ...opts } : {};
@@ -2192,16 +2196,19 @@ const state = {
   pendingLimit: 100,
   pendingHasMore: true,
   pendingLoading: false,
+  pendingSeq: 0,
   completedOffset: 0,
   completedLimit: 100,
   completedHasMore: true,
   completedLoading: false,
+  completedSeq: 0,
   completedSearch: '',
   completedSearchTimer: null,
   selected: new Set(),
   deleteModal: {
     open: false,
     loading: false,
+    seq: 0,
     isBatch: false,
     taskIds: [],
     fileExists: false,
@@ -2217,7 +2224,9 @@ const inFlight = {
   status: false,
   flood: false,
   active: false,
-  failed: false
+  failed: false,
+  pendingPoll: false,
+  completedPoll: false
 };
 
 /* ==========================================================================
@@ -2661,10 +2670,19 @@ function activeRowHtml(t) {
     </div>`;
 }
 
+function pruneSelectedForTab(tab, tasks) {
+  if (state.tab !== tab || state.selected.size === 0) return;
+  const valid = new Set(tasks.map(t => String(t.task_id)));
+  for (const id of [...state.selected]) {
+    if (!valid.has(String(id))) state.selected.delete(id);
+  }
+}
+
 function renderActive() {
   const list = $('#listActive');
   const tasks = state.activeTasks;
   $('#emptyActive').hidden = tasks.length > 0;
+  pruneSelectedForTab('active', tasks);
 
   const dl = tasks.filter(t => t.status === 'active' && t.phase !== 'fetching').length;
   const other = tasks.length - dl;
@@ -2732,6 +2750,7 @@ function renderActive() {
    ========================================================================== */
 async function fetchPending(reset = false) {
   if (reset) {
+    state.pendingSeq++;
     state.pendingTasks = [];
     state.pendingOffset = 0;
     state.pendingHasMore = true;
@@ -2739,11 +2758,13 @@ async function fetchPending(reset = false) {
     $('#listPending').dataset.sig = '';
   }
   if (state.pendingLoading || !state.pendingHasMore) return;
+  const reqSeq = state.pendingSeq;
   state.pendingLoading = true;
   renderPending();          // 立即用 loading 态重渲染：隐藏"暂无待下载任务"空态，避免切换瞬间闪空态
   renderPendingFooter();
   try {
     const d = await apiJson(`/get_pending_list?offset=${state.pendingOffset}&limit=${state.pendingLimit}`);
+    if (reqSeq !== state.pendingSeq) return;
     const tasks = d.tasks || d || [];
     const existing = new Set(state.pendingTasks.map(t => t.task_id));
     const fresh = tasks.filter(t => !existing.has(t.task_id));
@@ -2756,15 +2777,21 @@ async function fetchPending(reset = false) {
     renderPending();
     renderCountsAndHeader();
   } catch (e) {}
-  state.pendingLoading = false;
-  renderPendingFooter();
+  if (reqSeq === state.pendingSeq) {
+    state.pendingLoading = false;
+    renderPending();
+    renderPendingFooter();
+  }
 }
 
 async function pollPendingRefresh() {
-  if (state.pendingLoading) return;
+  if (state.pendingLoading || inFlight.pendingPoll) return;
+  inFlight.pendingPoll = true;
+  const reqSeq = state.pendingSeq;
   try {
     const fetchLimit = Math.max(state.pendingOffset, state.pendingLimit);
     const d = await apiJson(`/get_pending_list?offset=0&limit=${fetchLimit}`);
+    if (reqSeq !== state.pendingSeq || state.pendingLoading) return;
     const tasks = d.tasks || d || [];
     const byId = {};
     tasks.forEach(t => { byId[t.task_id] = t; });
@@ -2777,7 +2804,9 @@ async function pollPendingRefresh() {
     state.pendingHasMore = state.pendingTasks.length < state.pendingTotal;
     renderPending();
     renderCountsAndHeader();
-  } catch (e) {}
+  } catch (e) {} finally {
+    inFlight.pendingPoll = false;
+  }
 }
 
 function pendingRowHtml(t, idx) {
@@ -2846,6 +2875,7 @@ function renderPending() {
   const list = $('#listPending');
   const tasks = state.pendingTasks;
   $('#emptyPending').hidden = tasks.length > 0 || state.pendingLoading;
+  if (!state.pendingLoading) pruneSelectedForTab('pending', tasks);
 
   const sig = tasks.map(t => `${t.task_id}:${t.is_paused ? 1 : 0}:${t.wait_time || ''}:${t.total_size || ''}:${t.filename || ''}`).join('|');
   if (list.dataset.sig !== sig) {
@@ -2953,12 +2983,14 @@ function renderCompleted() {
     list.dataset.sig = sig;
     list.innerHTML = tasks.map(completedRowHtml).join('');
   }
+  if (!state.completedLoading) pruneSelectedForTab('completed', tasks);
   renderCompletedFooter();
   updateBatchBar();
 }
 
 async function loadMoreCompleted() {
   if (state.completedLoading || !state.completedHasMore) return;
+  const reqSeq = state.completedSeq;
   state.completedLoading = true;
   renderCompleted();        // 同上：loading 期间隐藏空态，避免闪"暂无已完成任务"
   renderCompletedFooter();
@@ -2966,10 +2998,8 @@ async function loadMoreCompleted() {
     const reqSearch = state.completedSearch;
     const searchParam = reqSearch ? `&search=${encodeURIComponent(reqSearch)}` : '';
     const d = await apiJson(`/get_download_list?already_down=true&offset=${state.completedOffset}&limit=${state.completedLimit}${searchParam}`);
-    // Discard stale response if user changed search while request was in flight
-    if (reqSearch !== state.completedSearch) {
-      state.completedLoading = false;
-      renderCompletedFooter();
+    // Discard stale response if list was reset/cleared or search changed while in flight
+    if (reqSeq !== state.completedSeq || reqSearch !== state.completedSearch) {
       return;
     }
     const tasks = d.tasks || d || [];
@@ -2993,12 +3023,15 @@ async function loadMoreCompleted() {
     renderCompleted();
     renderCountsAndHeader();
   } catch (e) {}
-  state.completedLoading = false;
-  renderCompletedFooter();
-  renderCompleted();
+  if (reqSeq === state.completedSeq) {
+    state.completedLoading = false;
+    renderCompletedFooter();
+    renderCompleted();
+  }
 }
 
 function resetCompletedList() {
+  state.completedSeq++;
   state.completedTasks = [];
   state.completedOffset = 0;
   state.completedHasMore = true;
@@ -3009,9 +3042,12 @@ function resetCompletedList() {
 }
 
 async function pollCompletedCount() {
-  if (state.completedSearch) return;
+  if (state.completedSearch || inFlight.completedPoll) return;
+  inFlight.completedPoll = true;
+  const reqSeq = state.completedSeq;
   try {
     const d = await apiJson('/get_completed_count');
+    if (reqSeq !== state.completedSeq || state.completedSearch) return;
     const newTotal = Number(d.total ?? 0);
     if (newTotal > state.completedLastTotal) {
       const diff = newTotal - state.completedLastTotal;
@@ -3019,6 +3055,7 @@ async function pollCompletedCount() {
       state.completedTotal = newTotal;
       if (state.completedLoadedOnce) {
         const d2 = await apiJson(`/get_download_list?already_down=true&offset=0&limit=${diff}`);
+        if (reqSeq !== state.completedSeq || state.completedSearch) return;
         const tasks = (d2.tasks || d2 || []).filter(t => t.download_progress_raw >= 100);
         const existing = new Set(state.completedTasks.map(t => t.task_id));
         const fresh = tasks.filter(t => !existing.has(t.task_id));
@@ -3041,7 +3078,9 @@ async function pollCompletedCount() {
       }
       renderCountsAndHeader();
     }
-  } catch (e) {}
+  } catch (e) {} finally {
+    inFlight.completedPoll = false;
+  }
 }
 
 async function refreshCompletedCount() {
@@ -3098,7 +3137,9 @@ function failedRowHtml(t) {
         ${t.source_link ? `
           <div class="source-link-row">
             ${ICO.link}
-            <a href="${esc(t.source_link)}" target="_blank" rel="noopener">${esc(t.source_link)}</a>
+            ${safeHttpUrl(t.source_link)
+              ? `<a href="${esc(safeHttpUrl(t.source_link))}" target="_blank" rel="noopener noreferrer">${esc(safeHttpUrl(t.source_link))}</a>`
+              : `<span>${esc(t.source_link)}</span>`}
             <button class="mini-copy-btn" data-act="copy-link" data-val="${esc(t.source_link)}" title="复制源链接">${ICO.copy}<span>复制</span></button>
           </div>` : ''}
       </div>
@@ -3114,6 +3155,7 @@ function renderFailed() {
   const list = $('#listFailed');
   const tasks = state.failedTasks;
   $('#emptyFailed').hidden = tasks.length > 0;
+  pruneSelectedForTab('failed', tasks);
 
   const sig = tasks.map(t => `${t.task_id}:${t.failed_time || ''}:${t.error_message || ''}`).join('|');
   if (list.dataset.sig !== sig) {
@@ -3213,6 +3255,11 @@ async function toggleGlobalPause() {
     const wasDownloading = state.isDownloading;
     const res = await api('/set_download_state?state=' + (wasDownloading ? 'pause' : 'continue'), { method: 'POST' });
     const s = (await res.text()).trim();
+    if (!res.ok || (s !== 'pause' && s !== 'continue')) {
+      showToast('操作失败', 'error');
+      fetchDownloadState();
+      return;
+    }
     // Backend returns 'pause' when current state is Downloading, 'continue' when stopped
     state.isDownloading = (s === 'pause');
     renderTelemetry();
@@ -3220,6 +3267,7 @@ async function toggleGlobalPause() {
     fetchActive();
   } catch (e) {
     showToast('操作失败', 'error');
+    fetchDownloadState();
   }
 }
 
@@ -3339,6 +3387,7 @@ async function batchResumeActive() {
    ========================================================================== */
 async function openDeleteModal(ids, isBatch) {
   const dm = state.deleteModal;
+  const reqSeq = ++dm.seq;
   dm.open = true;
   dm.isBatch = isBatch;
   dm.taskIds = [...ids];
@@ -3359,6 +3408,7 @@ async function openDeleteModal(ids, isBatch) {
   if (!isBatch) {
     try {
       const d = await apiJson('/check_file_exists?task_id=' + encodeURIComponent(ids[0]) + '&scope=completed', { method: 'POST' });
+      if (dm.seq !== reqSeq || !dm.open) return;
       if (d && d.code === '1') {
         dm.fileExists = !!d.exists;
         dm.filename = d.filename || '';
@@ -3366,10 +3416,12 @@ async function openDeleteModal(ids, isBatch) {
         dm.deleteFile = !!d.exists;
       }
     } catch (e) {
+      if (dm.seq !== reqSeq || !dm.open) return;
       dm.checkFailed = true;
     }
+    if (dm.seq !== reqSeq || !dm.open) return;
     dm.loading = false;
-    if (dm.open) renderDeleteModalBody();
+    renderDeleteModalBody();
   }
 }
 
@@ -3422,6 +3474,7 @@ function renderDeleteModalBody() {
 }
 
 function closeDeleteModal() {
+  state.deleteModal.seq++;
   state.deleteModal.open = false;
   $('#deleteModalScrim').classList.remove('open');
 }
@@ -3547,6 +3600,8 @@ async function executeClearCompleted() {
       closeClearCompletedModal();
       const cleared = Number(d.cleared ?? 0);
       showToast(`已清空 ${cleared} 条已完成下载记录`);
+      state.completedSeq++;
+      state.completedLoading = false;
       state.completedTasks = [];
       state.completedTotal = 0;
       state.completedLastTotal = 0;

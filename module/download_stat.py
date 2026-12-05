@@ -507,6 +507,16 @@ def delete_task(
     deleted_rec = get_storage().delete_task(task_id_str, allowed_statuses=allowed_statuses)
     if deleted_rec is not None and (allowed is None or bool(allowed & {"pending", "fetching", "downloading", "interrupted"})):
         with _sync_lock:
+            if deleted_rec.status in ("pending", "fetching", "downloading"):
+                now = time.time()
+                _prune_cancelled_tasks_locked(now)
+                _cancelled_tasks[task_id_str] = now
+                if deleted_rec.composite_key:
+                    _cancelled_tasks[deleted_rec.composite_key] = now
+                if deleted_rec.effective_task_id is not None:
+                    _cancelled_tasks[str(deleted_rec.effective_task_id)] = now
+                if deleted_rec.display_id:
+                    _cancelled_tasks[str(deleted_rec.display_id)] = now
             _paused_tasks.discard(task_id_str)
             if deleted_rec.composite_key:
                 _paused_tasks.discard(deleted_rec.composite_key)
@@ -661,7 +671,16 @@ def batch_delete_tasks(
     )
     if deleted_records and (allowed is None or bool(allowed & {"pending", "fetching", "downloading", "interrupted"})):
         with _sync_lock:
+            now_del = time.time()
+            _prune_cancelled_tasks_locked(now_del)
             for rec in deleted_records:
+                if rec.status in ("pending", "fetching", "downloading"):
+                    if rec.composite_key:
+                        _cancelled_tasks[rec.composite_key] = now_del
+                    if rec.effective_task_id is not None:
+                        _cancelled_tasks[str(rec.effective_task_id)] = now_del
+                    if rec.display_id:
+                        _cancelled_tasks[str(rec.display_id)] = now_del
                 if rec.composite_key:
                     _paused_tasks.discard(rec.composite_key)
                 if rec.effective_task_id is not None:

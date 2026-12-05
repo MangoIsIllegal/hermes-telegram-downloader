@@ -596,17 +596,35 @@ async def _reset_task_for_retry(node, message):
     # UI 三处全不可见（1012-198 个案：暂停的任务凭空消失）。
     # 保留条目：requeue 期间显示冻结进度（速度归 0），重挑后回调覆盖。
     # 最终失败路径 _move_task_to_failed 仍会删除条目。
-    # 重置 node 状态
-    node.total_task = 0
-    node.total_download_task = 0
-    node.success_download_task = 0
-    node.failed_download_task = 0
-    node.skip_download_task = 0
-    node.download_status = {}
+    # 重置 node 状态（区分单消息与多消息批量任务，避免清零整批进度）
+    if getattr(node, "limit", 0) == 1:
+        node.total_task = 0
+        node.total_download_task = 0
+        node.success_download_task = 0
+        node.failed_download_task = 0
+        node.skip_download_task = 0
+        node.download_status = {}
+    elif message is not None:
+        node.download_status[message.id] = DownloadStatus.Downloading
     node.last_reply_time = _time.time()
     node.last_edit_msg = ""
     node.last_progress_pct = -1
     node.initial_progress_reported = False
+
+
+async def _requeue_item(message: pyrogram.types.Message, node: TaskNode):
+    """Unified worker requeue helper: backfill _bot._in_queue for single-message tasks
+    so concurrency guard counts the requeued item before active_downloads decrements."""
+    is_single = getattr(node, "limit", 0) == 1
+    if is_single:
+        node.total_task = 1
+    if message is not None:
+        node.download_status[message.id] = DownloadStatus.Downloading
+    node.is_running = True
+    if is_single and node.task_id:
+        from module.bot import _bot
+        _bot._in_queue.add(node.task_id)
+    await queue.put((message, node))
 
 
 async def add_download_task(message: pyrogram.types.Message, node: TaskNode):
@@ -995,6 +1013,23 @@ async def download_media(
                 except pyrogram.StopTransmission:
                     logger.info(f"Message[{message_id}] {ui_file_name}: resume stopped/cancelled by user")
                     return DownloadStatus.SkipDownload, None, ""
+                except (
+                    pyrogram.errors.exceptions.flood_420.FloodWait,
+                    pyrogram.errors.FloodPremiumWait,
+                ) as fw_err:
+                    _raw_fw = max(1, int(getattr(fw_err, "value", 60) or 60))
+                    _fw = min(_raw_fw + 5, 3600)
+                    logger.warning(
+                        f"Message[{message_id}] {ui_file_name}: "
+                        f"resume FloodWait {_raw_fw}s (sleep {_fw}s) — no retry counted"
+                    )
+                    _unified_flood_wait["until"] = time.time() + _raw_fw + 5
+                    _unified_flood_wait["reason"] = (
+                        f"续传 FloodWait {_raw_fw}s (msg {message_id})"
+                    )
+                    await _heartbeat_sleep(_fw, composite_key, task_id=node.task_id)
+                    retry -= 1
+                    continue
                 except pyrogram.errors.exceptions.bad_request_400.BadRequest as br_err:
                     if not _is_recoverable_bad_request(br_err):
                         logger.error(
@@ -1027,19 +1062,19 @@ async def download_media(
                         node._resume_net_retries = _net_retry
                         import re as _re
                         _fw_m = _re.search(
-                            r"FLOOD_(?:PREMIUM_)?WAIT_(\d+).*?wait of (\d+) seconds?",
+                            r"FLOOD_(?:PREMIUM_)?WAIT_(?:(\d+)|X).*?wait of (\d+) seconds?",
                             _err_str, _re.IGNORECASE,
                         )
                         if _fw_m:
-                            _fw = int(_fw_m.group(1) or _fw_m.group(2))
-                            _fw = min(_fw + 5, 3600)
+                            _raw_fw = max(1, int(_fw_m.group(1) or _fw_m.group(2)))
+                            _fw = min(_raw_fw + 5, 3600)
                             logger.warning(
                                 f"Message[{message_id}] {ui_file_name}: "
-                                f"resume FloodWait {_fw}s — sleeping, no retry counted"
+                                f"resume FloodWait {_raw_fw}s (sleep {_fw}s) — no retry counted"
                             )
-                            _unified_flood_wait["until"] = time.time() + _fw + 5
+                            _unified_flood_wait["until"] = time.time() + _raw_fw + 5
                             _unified_flood_wait["reason"] = (
-                                f"续传 FloodWait (msg {message_id})"
+                                f"续传 FloodWait {_raw_fw}s (msg {message_id})"
                             )
                             await _heartbeat_sleep(_fw, composite_key, task_id=node.task_id)
                             retry -= 1
@@ -1170,6 +1205,23 @@ async def download_media(
                 except pyrogram.StopTransmission:
                     logger.info(f"Message[{message_id}] {ui_file_name}: resume stopped/cancelled by user")
                     return DownloadStatus.SkipDownload, None, ""
+                except (
+                    pyrogram.errors.exceptions.flood_420.FloodWait,
+                    pyrogram.errors.FloodPremiumWait,
+                ) as fw_err:
+                    _raw_fw = max(1, int(getattr(fw_err, "value", 60) or 60))
+                    _fw = min(_raw_fw + 5, 3600)
+                    logger.warning(
+                        f"Message[{message_id}] {ui_file_name}: "
+                        f"BadRequest-inline resume FloodWait {_raw_fw}s (sleep {_fw}s) — no retry counted"
+                    )
+                    _unified_flood_wait["until"] = time.time() + _raw_fw + 5
+                    _unified_flood_wait["reason"] = (
+                        f"续传 FloodWait {_raw_fw}s (msg {message_id})"
+                    )
+                    await _heartbeat_sleep(_fw, composite_key, task_id=node.task_id)
+                    retry -= 1
+                    continue
                 except pyrogram.errors.exceptions.bad_request_400.BadRequest:
                     # 续传后大小仍不符 → 下一轮 retry；temp 已保留
                     error_message = "文件引用过期（续传后大小仍不符）"
@@ -1180,6 +1232,22 @@ async def download_media(
                         f"{type(resume_err).__name__}: {str(resume_err)[:100]}, "
                         f"retry with fresh reference (temp preserved)"
                     )
+                    _err_str = str(resume_err)
+                    _is_network_err = (
+                        isinstance(resume_err, (ConnectionError, TimeoutError, OSError))
+                        or "timed out" in _err_str.lower()
+                        or "timeout" in _err_str.lower()
+                        or "connection" in _err_str.lower()
+                        or "flood" in _err_str.lower()
+                    )
+                    if _is_network_err:
+                        _net_retry = getattr(node, "_resume_net_retries", 0) + 1
+                        node._resume_net_retries = _net_retry
+                        _backoff = min(15 * (2 ** (_net_retry - 1)), 600)
+                        error_message = f"续传网络错误，退避{_backoff}秒"
+                        await _heartbeat_sleep(_backoff, composite_key, task_id=node.task_id)
+                        retry -= 1
+                        continue
                     error_message = f"续传失败: {str(resume_err)[:60]}"
                     await asyncio.sleep(RETRY_TIME_OUT)
             if _check_timeout(retry, message_id):
@@ -1519,9 +1587,7 @@ async def worker(client: pyrogram.client.Client):
                             )
                             await _reset_task_for_retry(node, message)
                             clear_task_heartbeat(composite_key)
-                            node.total_task = 1
-                            node.is_running = True
-                            await queue.put((message, node))
+                            await _requeue_item(message, node)
                             _requeued = True
                             continue
                         else:
@@ -1553,12 +1619,10 @@ async def worker(client: pyrogram.client.Client):
                         reconnect_ok = await _maybe_reconnect_client(force=True)
                         await _reset_task_for_retry(node, message)
                         clear_task_heartbeat(composite_key)
-                        node.total_task = 1
-                        node.is_running = True
                         if not reconnect_ok:
                             await asyncio.sleep(60)
                         if message:
-                            await queue.put((message, node))
+                            await _requeue_item(message, node)
                         _requeued = True
                         continue
                 finally:
@@ -1586,11 +1650,9 @@ async def worker(client: pyrogram.client.Client):
                     )
                     await _reset_task_for_retry(node, message)
                     clear_task_heartbeat(f"{node.chat_id}_{message.id}" if message else "")
-                    node.total_task = 1
-                    node.is_running = True
                     await asyncio.sleep(capped)
                     if message:
-                        await queue.put((message, node))
+                        await _requeue_item(message, node)
                     _requeued = True
                     continue
                 if _is_worker_network_error(e):
@@ -1604,10 +1666,8 @@ async def worker(client: pyrogram.client.Client):
                         )
                         await _reset_task_for_retry(node, message)
                         clear_task_heartbeat(f"{node.chat_id}_{message.id}" if message else "")
-                        node.total_task = 1
-                        node.is_running = True
                         if message:
-                            await queue.put((message, node))
+                            await _requeue_item(message, node)
                         _requeued = True
                         continue
                     logger.warning(
@@ -1616,11 +1676,9 @@ async def worker(client: pyrogram.client.Client):
                     )
                     await _reset_task_for_retry(node, message)
                     clear_task_heartbeat(f"{node.chat_id}_{message.id}" if message else "")
-                    node.total_task = 1
-                    node.is_running = True
                     await asyncio.sleep(60)
                     if message:
-                        await queue.put((message, node))
+                        await _requeue_item(message, node)
                     _requeued = True
                     continue
                 _move_task_to_failed(node, message, f"Worker异常: {error_str[:80]}")

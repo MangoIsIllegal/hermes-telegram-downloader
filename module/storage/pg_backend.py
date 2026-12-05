@@ -458,6 +458,7 @@ class PostgresStorageBackend:
         """Allocate next internal task_id directly from PG BIGSERIAL sequence (single source, S2)."""
         def _op(conn: Any) -> int:
             with conn.cursor() as cur:
+                cur.execute("SELECT pg_advisory_xact_lock(hashtext('tgdown_tasks_id_seq'))")
                 cur.execute(
                     "SELECT nextval(pg_get_serial_sequence('tgdown_tasks', 'id')) AS next_id"
                 )
@@ -500,6 +501,7 @@ class PostgresStorageBackend:
         def _op(conn: Any) -> Optional[TaskRecord]:
             try:
                 with conn.cursor() as cur:
+                    cur.execute("SELECT pg_advisory_xact_lock(hashtext('tgdown_tasks_id_seq'))")
                     if replace_task_id is not None:
                         rep_ids = self._resolve_matching_ids(
                             cur,
@@ -561,25 +563,30 @@ class PostgresStorageBackend:
                             ),
                         )
                         row = cur.fetchone()
-                        # Monotonic sequence advance ONLY: never rewind BIGSERIAL below
-                        # an already-allocated value from concurrent next_task_id() calls.
+                        # Monotonic sequence advance under advisory xact lock:
+                        # only invoke setval when explicit_id exceeds current last_value so
+                        # normal next_task_id()->create_task() calls never touch the sequence
+                        # or race with concurrent id-less INSERTs (mark_completed/mark_failed).
                         cur.execute(
                             """
                             SELECT setval(
                                 pg_get_serial_sequence('tgdown_tasks', 'id'),
-                                %s,
+                                GREATEST(%s, _s.seq_val),
                                 TRUE
                             )
-                            WHERE %s > COALESCE(
-                                (
-                                    SELECT s.last_value
-                                    FROM pg_sequences s
-                                    JOIN pg_class c ON c.relname = s.sequencename
-                                    JOIN pg_namespace n ON n.oid = c.relnamespace AND n.nspname = s.schemaname
-                                    WHERE c.oid = pg_get_serial_sequence('tgdown_tasks', 'id')::regclass
-                                ),
-                                0
-                            )
+                            FROM (
+                                SELECT COALESCE(
+                                    (
+                                        SELECT s.last_value
+                                        FROM pg_sequences s
+                                        JOIN pg_class c ON c.relname = s.sequencename
+                                        JOIN pg_namespace n ON n.oid = c.relnamespace AND n.nspname = s.schemaname
+                                        WHERE c.oid = pg_get_serial_sequence('tgdown_tasks', 'id')::regclass
+                                    ),
+                                    0
+                                ) AS seq_val
+                            ) _s
+                            WHERE %s > _s.seq_val
                             """,
                             (explicit_id, explicit_id),
                         )
@@ -941,6 +948,9 @@ class PostgresStorageBackend:
         def _op(conn: Any) -> None:
             with conn.cursor() as cur:
                 updated = False
+                failed_id: Optional[int] = None
+                resolved_cid = int(chat_id) if chat_id else 0
+                resolved_mid = msg_id
                 tid_int = safe_int(task_id)
                 if tid_int is not None:
                     cur.execute(
@@ -959,6 +969,7 @@ class PostgresStorageBackend:
                             updated_at = NOW()
                         WHERE id = %s
                           AND task_type NOT IN ('batch_download', 'forward')
+                        RETURNING id, chat_id, message_id
                         """,
                         (
                             display_id or "", display_id or "",
@@ -971,7 +982,14 @@ class PostgresStorageBackend:
                             tid_int,
                         ),
                     )
-                    updated = cur.rowcount > 0
+                    r1 = cur.fetchone()
+                    if r1:
+                        updated = True
+                        failed_id = int(r1["id"])
+                        if not resolved_cid and r1.get("chat_id"):
+                            resolved_cid = int(r1["chat_id"])
+                        if resolved_mid is None and r1.get("message_id") is not None:
+                            resolved_mid = r1["message_id"]
 
                 if not updated and msg_id is not None:
                     cur.execute(
@@ -990,6 +1008,7 @@ class PostgresStorageBackend:
                             updated_at = NOW()
                         WHERE chat_id = %s AND message_id = %s
                           AND status IN ('pending', 'fetching', 'downloading', 'failed')
+                        RETURNING id
                         """,
                         (
                             display_id or "", display_id or "",
@@ -1002,7 +1021,10 @@ class PostgresStorageBackend:
                             int(chat_id), int(msg_id),
                         ),
                     )
-                    updated = cur.rowcount > 0
+                    r2 = cur.fetchone()
+                    if r2:
+                        updated = True
+                        failed_id = int(r2["id"])
 
                 if not updated:
                     cur.execute(
@@ -1018,6 +1040,7 @@ class PostgresStorageBackend:
                             %s, %s, %s, %s,
                             NOW(), NOW()
                         )
+                        RETURNING id
                         """,
                         (
                             display_id or str(task_id or f"{chat_id}_{msg_id}"),
@@ -1030,6 +1053,22 @@ class PostgresStorageBackend:
                             int(total_size or 0),
                             error_message or "Unknown error",
                         ),
+                    )
+                    r3 = cur.fetchone()
+                    if r3:
+                        failed_id = int(r3["id"])
+
+                # 4. Deduplicate older failed rows for the same (chat_id, message_id)
+                # to match FileStorageBackend's overwrite-by-(chat_id, msg_id) semantics.
+                if failed_id is not None and resolved_cid and resolved_mid is not None:
+                    cur.execute(
+                        """
+                        DELETE FROM tgdown_tasks
+                        WHERE chat_id = %s AND message_id = %s
+                          AND status = 'failed'
+                          AND id <> %s
+                        """,
+                        (int(resolved_cid), int(resolved_mid), failed_id),
                     )
             conn.commit()
 
@@ -1049,6 +1088,7 @@ class PostgresStorageBackend:
                         WITH target AS (
                             SELECT id FROM tgdown_tasks
                             WHERE id = ANY(%s::bigint[]) AND status = 'failed'
+                              AND chat_id <> 0 AND message_id IS NOT NULL AND message_id > 0
                             ORDER BY failed_at DESC NULLS LAST, id DESC
                             LIMIT 1
                             FOR UPDATE
@@ -1299,10 +1339,16 @@ class PostgresStorageBackend:
             where = "status = 'completed'"
             params: List[Any] = []
             if q:
-                like = f"%{q}%"
+                q_esc = q.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+                like = f"%{q_esc}%"
                 where += (
-                    " AND (file_name ILIKE %s OR save_path ILIKE %s OR chat_title ILIKE %s "
-                    "OR display_id ILIKE %s OR (CAST(chat_id AS TEXT) || '_' || COALESCE(CAST(message_id AS TEXT), '')) ILIKE %s)"
+                    " AND ("
+                    "regexp_replace(COALESCE(file_name, ''), '^.*[/\\\\]', '') ILIKE %s ESCAPE '\\'"
+                    " OR regexp_replace(COALESCE(save_path, ''), '^.*[/\\\\]', '') ILIKE %s ESCAPE '\\'"
+                    " OR chat_title ILIKE %s ESCAPE '\\'"
+                    " OR display_id ILIKE %s ESCAPE '\\'"
+                    " OR (CAST(chat_id AS TEXT) || '_' || COALESCE(CAST(message_id AS TEXT), '')) ILIKE %s ESCAPE '\\'"
+                    ")"
                 )
                 params.extend([like, like, like, like, like])
 

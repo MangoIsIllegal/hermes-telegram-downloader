@@ -29,9 +29,11 @@ from module.download_stat import (
     add_failed_download,
     clear_cancelled_task,
     clear_task_id_heartbeat,
+    delete_download_result_entry,
     delete_task as _delete_download_progress,
     ensure_placeholder,
     get_task_heartbeat_age_for_task,
+    is_task_cancelled,
     set_chat_title,
     snapshot_download_result,
     snapshot_failed_downloads,
@@ -2188,6 +2190,30 @@ async def _consume_one_pending():
             _bot._consuming.discard(task_id)
             consuming_added = False
 
+        # Abort handoff if the task was cancelled or deleted while fetching
+        still_fetching = await asyncio.to_thread(
+            storage.find_task, str(task_id), allowed_statuses=("fetching",)
+        )
+        if (
+            still_fetching is None
+            or is_task_cancelled(f"{cid}_{msg_id}")
+            or is_task_cancelled(task_id)
+            or (display_id and is_task_cancelled(display_id))
+        ):
+            logger.info(
+                f"Pending consumer: task {task_id} (chat {cid} msg {msg_id}) was cancelled/deleted during fetching, aborting handoff"
+            )
+            terminal_failed = True
+            if still_fetching is not None:
+                try:
+                    await asyncio.to_thread(
+                        storage.delete_task, str(task_id), allowed_statuses=("fetching",)
+                    )
+                except Exception:
+                    pass
+            cleanup_pending_task_memory(task_id)
+            return
+
         node = _bot.task_node.get(int(task_id)) if str(task_id).isdigit() else _bot.task_node.get(task_id)
         if not node:
             from module.app import TaskNode
@@ -2204,22 +2230,10 @@ async def _consume_one_pending():
             node.source_message_id = claimed.source_message_id or extra.get("source_message_id", 0) or 0
             node.source_chat_title = claimed.chat_title or extra.get("source_chat_title", "") or ""
             _bot.add_task_node(node)
-        clear_cancelled_task(f"{cid}_{msg_id}", str(task_id))
 
         _bot._in_queue.add(task_id)
         in_queue_added = True
         node.is_running = True
-
-        if ensure_placeholder(
-            chat_id=cid,
-            msg_id=int(msg_id),
-            task_id=task_id,
-            task_id_display=getattr(node, "task_id_display", str(task_id)),
-            source_chat_title=getattr(msg.chat, "title", "") or claimed.chat_title or extra.get("source_chat_title", ""),
-            source_chat_id=cid,
-            source_message_id=int(msg_id),
-        ):
-            logger.info(f"Placeholder created in _download_result for task {task_id} (chat {cid} msg {msg_id})")
 
         if from_user_id and _bot and _bot.bot and not node.reply_message_id:
             try:
@@ -2237,13 +2251,84 @@ async def _consume_one_pending():
             except Exception as e:
                 logger.warning(f"Pending consumer notification failed: {e}")
 
+        if (
+            is_task_cancelled(f"{cid}_{msg_id}")
+            or is_task_cancelled(task_id)
+            or (display_id and is_task_cancelled(display_id))
+        ):
+            logger.info(
+                f"Pending consumer: task {task_id} (chat {cid} msg {msg_id}) cancelled before enqueue, aborting"
+            )
+            terminal_failed = True
+            _bot._in_queue.discard(task_id)
+            in_queue_added = False
+            try:
+                await asyncio.to_thread(
+                    storage.delete_task, str(task_id), allowed_statuses=("fetching",)
+                )
+            except Exception:
+                pass
+            cleanup_pending_task_memory(task_id)
+            return
+
         queued_ok = await add_download_task(msg, node)
         if not queued_ok:
-            # M11: Roll back _in_queue slot when enqueue fails (e.g. empty message or queue uninitialized)
+            # M11 / F-10: Roll back _in_queue slot (and ensure no leaked placeholder) when enqueue fails
             logger.warning(f"Pending consumer: add_download_task returned False for task {task_id} (msg {msg_id})")
             _bot._in_queue.discard(task_id)
             in_queue_added = False
+            delete_download_result_entry(cid, int(msg_id))
+            if getattr(msg, "empty", False):
+                terminal_failed = True
+                try:
+                    await asyncio.to_thread(
+                        add_failed_download,
+                        chat_id=cid,
+                        msg_id=msg_id,
+                        task_id=display_id,
+                        file_name="",
+                        error_message="消息不存在或已被删除",
+                        total_size=0,
+                        source_link=claimed.source_link or "",
+                        from_user_id=str(from_user_id) if from_user_id else "",
+                        internal_task_id=task_id,
+                    )
+                except Exception:
+                    pass
+                await asyncio.to_thread(remove_task, task_id)
+                cleanup_pending_task_memory(task_id)
             return
+
+        if (
+            is_task_cancelled(f"{cid}_{msg_id}")
+            or is_task_cancelled(task_id)
+            or (display_id and is_task_cancelled(display_id))
+        ):
+            logger.info(
+                f"Pending consumer: task {task_id} (chat {cid} msg {msg_id}) cancelled during enqueue, skipping placeholder"
+            )
+            terminal_failed = True
+            node.stop_transmission()
+            try:
+                await asyncio.to_thread(
+                    storage.delete_task, str(task_id), allowed_statuses=("fetching", "downloading")
+                )
+            except Exception:
+                pass
+            cleanup_pending_task_memory(task_id)
+            return
+
+        if ensure_placeholder(
+            chat_id=cid,
+            msg_id=int(msg_id),
+            task_id=task_id,
+            task_id_display=getattr(node, "task_id_display", str(task_id)),
+            source_chat_title=getattr(msg.chat, "title", "") or claimed.chat_title or extra.get("source_chat_title", ""),
+            source_chat_id=cid,
+            source_message_id=int(msg_id),
+        ):
+            logger.info(f"Placeholder created in _download_result for task {task_id} (chat {cid} msg {msg_id})")
+
         try:
             await asyncio.to_thread(storage.mark_downloading, task_id)
         except Exception as md_err:
