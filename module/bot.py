@@ -5,7 +5,7 @@ import os
 import time
 from collections import OrderedDict
 from datetime import datetime
-from typing import Callable, List, Optional, Union
+from typing import Any, Callable, List, Optional, Union
 
 import pyrogram
 from loguru import logger
