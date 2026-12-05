@@ -359,11 +359,20 @@ class FileStorageBackend:
         cid = safe_int(item.get("chat_id"), 0) or 0
         mid = safe_int(item.get("msg_id"))
         tid_raw = str(item.get("task_id") or "")
+        internal_tid = safe_int(item.get("internal_task_id"))
         fname = str(item.get("file_name") or "")
         ts = float(item.get("timestamp") or 0)
         chat_title = self._chat_titles.get(str(cid), str(cid))
+        extra_data: Dict[str, Any] = {}
+        reply_mid = safe_int(item.get("reply_message_id"))
+        if reply_mid and reply_mid > 0:
+            extra_data["reply_message_id"] = reply_mid
+        reply_cid = item.get("reply_chat_id")
+        if reply_cid not in (None, "", 0):
+            parsed_rcid = safe_int(reply_cid)
+            extra_data["reply_chat_id"] = parsed_rcid if parsed_rcid is not None else reply_cid
         return TaskRecord(
-            id=safe_int(tid_raw),
+            id=internal_tid if internal_tid is not None else safe_int(tid_raw),
             task_id=tid_raw,
             display_id=tid_raw,
             task_type="direct",
@@ -378,6 +387,7 @@ class FileStorageBackend:
             save_path=fname,
             total_size=int(item.get("total_size") or 0),
             error_message=str(item.get("error_message") or "Unknown error"),
+            extra_data=extra_data,
             created_at=ts,
             failed_at=ts or None,
             updated_at=ts,
@@ -663,6 +673,43 @@ class FileStorageBackend:
         if changed:
             self._flush_bot_tasks()
 
+    def update_extra_data(self, task_id: Any, updates: Dict[str, Any]) -> None:
+        if not updates:
+            return
+        changed = False
+        tid_str = str(task_id)
+        active_states = ("pending", "fetching", "downloading", "interrupted")
+        with self._lock:
+            target = None
+            for t in self._bot_tasks:
+                if str(t.get("download_state") or "pending") not in active_states:
+                    continue
+                if t.get("task_id") == task_id or str(t.get("task_id", "")) == tid_str:
+                    target = t
+                    break
+            if target is None:
+                for t in self._bot_tasks:
+                    if str(t.get("download_state") or "pending") not in active_states:
+                        continue
+                    ex = t.get("extra_data")
+                    if isinstance(ex, dict) and str(ex.get("task_id_display", "")) == tid_str:
+                        target = t
+                        break
+            if target is not None:
+                extra = target.get("extra_data")
+                if not isinstance(extra, dict):
+                    extra = {}
+                    target["extra_data"] = extra
+                    changed = True
+                for k, v in updates.items():
+                    if extra.get(k) != v:
+                        extra[k] = v
+                        changed = True
+                if changed:
+                    target["updated_at"] = time.time()
+        if changed:
+            self._flush_bot_tasks()
+
     def mark_completed(
         self,
         task_id: Optional[Any],
@@ -772,17 +819,83 @@ class FileStorageBackend:
         total_size: int = 0,
         source_link: str = "",
         from_user_id: Any = 0,
+        reply_message_id: int = 0,
+        reply_chat_id: Any = 0,
     ) -> None:
         ckey = f"{chat_id}_{msg_id}"
         label_id = str(display_id or (task_id if task_id is not None else ""))
         bot_changed = False
         paused_changed = False
         with self._lock:
+            prev_reply_mid = 0
+            prev_reply_cid: Any = 0
+            for prev_f in self._failed:
+                if f"{prev_f.get('chat_id', '')}_{prev_f.get('msg_id', '')}" == ckey:
+                    pm = safe_int(prev_f.get("reply_message_id"))
+                    if pm and pm > 0:
+                        prev_reply_mid = pm
+                    pc = prev_f.get("reply_chat_id")
+                    if pc not in (None, "", 0):
+                        prev_reply_cid = pc
+                    break
+
             self._failed = [
                 f for f in self._failed
                 if f"{f.get('chat_id', '')}_{f.get('msg_id', '')}" != ckey
             ]
-            self._failed.append({
+            # Extract reply_message_id / reply_chat_id from matching single-file bot_tasks BEFORE removal
+            reply_mid = 0
+            reply_cid: Any = 0
+            is_batch_task = False
+            if task_id is not None and str(task_id) != "":
+                tid_str = str(task_id)
+                for t in self._bot_tasks:
+                    if t.get("task_id") == task_id or str(t.get("task_id", "")) == tid_str:
+                        if t.get("task_type") in ("batch_download", "forward"):
+                            is_batch_task = True
+                            break
+                        ex = t.get("extra_data")
+                        if isinstance(ex, dict):
+                            rm = safe_int(ex.get("reply_message_id"))
+                            if rm and rm > 0:
+                                reply_mid = rm
+                            rc = ex.get("reply_chat_id")
+                            if rc not in (None, "", 0):
+                                reply_cid = rc
+            if not is_batch_task and not reply_mid:
+                for t in self._bot_tasks:
+                    if t.get("task_type") in ("batch_download", "forward"):
+                        continue
+                    ex = t.get("extra_data")
+                    if not isinstance(ex, dict):
+                        continue
+                    same_disp = bool(label_id) and str(ex.get("task_id_display", "")) == label_id
+                    same_cm = (
+                        msg_id is not None
+                        and safe_int(t.get("chat_id")) == chat_id
+                        and safe_int(ex.get("message_id")) == msg_id
+                    )
+                    if same_disp or same_cm:
+                        rm = safe_int(ex.get("reply_message_id"))
+                        if rm and rm > 0:
+                            reply_mid = rm
+                        rc = ex.get("reply_chat_id")
+                        if rc not in (None, "", 0):
+                            reply_cid = rc
+                        if reply_mid:
+                            break
+            if not reply_mid and prev_reply_mid:
+                reply_mid = prev_reply_mid
+            if reply_cid in (None, "", 0) and prev_reply_cid not in (None, "", 0):
+                reply_cid = prev_reply_cid
+            if not reply_mid and reply_message_id:
+                rm = safe_int(reply_message_id)
+                if rm and rm > 0:
+                    reply_mid = rm
+            if reply_cid in (None, "", 0) and reply_chat_id not in (None, "", 0):
+                reply_cid = reply_chat_id
+
+            failed_entry: Dict[str, Any] = {
                 "chat_id": chat_id,
                 "msg_id": msg_id if msg_id is not None else 0,
                 "task_id": label_id,
@@ -792,19 +905,19 @@ class FileStorageBackend:
                 "source_link": source_link or "",
                 "from_user_id": str(from_user_id) if from_user_id not in (None, "", 0) else "",
                 "timestamp": time.time(),
-            })
+            }
+            if task_id not in (None, ""):
+                failed_entry["internal_task_id"] = str(task_id)
+            if reply_mid and reply_mid > 0:
+                failed_entry["reply_message_id"] = int(reply_mid)
+            if reply_cid not in (None, "", 0):
+                parsed_rc = safe_int(reply_cid)
+                failed_entry["reply_chat_id"] = parsed_rc if parsed_rc is not None else reply_cid
+            self._failed.append(failed_entry)
             self._history_dirty = True
             # If a matching single-message bot task exists by task_id, remove it from bot_tasks
-            is_batch_task = False
             if task_id is not None and str(task_id) != "":
                 tid_str = str(task_id)
-                for t in self._bot_tasks:
-                    if (
-                        (t.get("task_id") == task_id or str(t.get("task_id", "")) == tid_str)
-                        and t.get("task_type") in ("batch_download", "forward")
-                    ):
-                        is_batch_task = True
-                        break
                 before = len(self._bot_tasks)
                 self._bot_tasks = [
                     t for t in self._bot_tasks
@@ -850,8 +963,13 @@ class FileStorageBackend:
             match_idx: Optional[int] = None
             for idx, item in enumerate(self._failed):
                 item_tid = str(item.get("task_id", ""))
+                item_internal_tid = str(item.get("internal_task_id", "") or "")
                 item_ckey = f"{item.get('chat_id', '')}_{item.get('msg_id', '')}"
-                matched = item_tid == ident or item_ckey == ident
+                matched = (
+                    item_tid == ident
+                    or (bool(item_internal_tid) and item_internal_tid == ident)
+                    or item_ckey == ident
+                )
                 if not matched and parsed_ckey is not None:
                     if safe_int(item.get("chat_id")) == parsed_ckey[0] and safe_int(item.get("msg_id")) == parsed_ckey[1]:
                         matched = True
@@ -900,6 +1018,13 @@ class FileStorageBackend:
                 extra["filename"] = file_name
             if total_size > 0:
                 extra["total_size"] = total_size
+            reply_mid = safe_int(target.get("reply_message_id"))
+            if reply_mid and reply_mid > 0:
+                extra["reply_message_id"] = reply_mid
+            reply_cid = target.get("reply_chat_id")
+            if reply_cid not in (None, "", 0):
+                parsed_rc = safe_int(reply_cid)
+                extra["reply_chat_id"] = parsed_rc if parsed_rc is not None else reply_cid
             chat_title = self._chat_titles.get(str(cid), "")
             if chat_title:
                 extra["chat_title"] = chat_title
@@ -1224,7 +1349,12 @@ class FileStorageBackend:
             if allowed is None or "failed" in allowed:
                 for f in self._failed:
                     f_ckey = f"{f.get('chat_id', '')}_{f.get('msg_id', '')}"
-                    if str(f.get("task_id", "")) == ident or f_ckey == ident:
+                    f_internal = str(f.get("internal_task_id", "") or "")
+                    if (
+                        str(f.get("task_id", "")) == ident
+                        or (bool(f_internal) and f_internal == ident)
+                        or f_ckey == ident
+                    ):
                         return self._failed_dict_to_record(f)
                     if parsed_ckey is not None:
                         if safe_int(f.get("chat_id")) == parsed_ckey[0] and safe_int(f.get("msg_id")) == parsed_ckey[1]:

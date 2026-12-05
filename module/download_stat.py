@@ -160,16 +160,28 @@ def has_active_download() -> bool:
     return False
 
 
+def _clear_throttle_notifier_timers():
+    """同步清零 ThrottleNotifier 静默低速/恢复计时器。"""
+    try:
+        from module.notify import throttle_notifier
+        throttle_notifier.clear_speed_timers()
+    except Exception:
+        pass
+
+
 def _maybe_reset_throttle_if_idle():
     """无活跃下载任务时清空静默限速状态机（10-25）。"""
+    cleared = False
     with _sync_lock:
-        if not _throttle_state["notified"] and _throttle_state["since"] == 0:
-            return
         if has_active_download():
             return
-        _throttle_state["notified"] = False
-        _throttle_state["since"] = 0.0
-        _throttle_state["recovery_since"] = 0.0
+        if _throttle_state["notified"] or _throttle_state["since"] != 0 or _throttle_state["recovery_since"] != 0:
+            _throttle_state["notified"] = False
+            _throttle_state["since"] = 0.0
+            _throttle_state["recovery_since"] = 0.0
+        cleared = True
+    if cleared:
+        _clear_throttle_notifier_timers()
 
 
 def get_throttle_snapshot() -> dict:
@@ -398,6 +410,7 @@ def pause_task(task_id) -> bool:
         _throttle_state["notified"] = False
         _throttle_state["since"] = 0.0
         _throttle_state["recovery_since"] = 0.0
+    _clear_throttle_notifier_timers()
     try:
         get_storage().pause_task(task_id_str)
     except Exception as e:
@@ -452,6 +465,13 @@ def resume_task(task_id) -> bool:
         removed_store = get_storage().resume_task(task_id_str)
     except Exception as e:
         logger.warning(f"Failed to persist resume_task({task_id_str}): {e}")
+    if removed_mem or removed_store:
+        if not removed_mem:
+            with _sync_lock:
+                _throttle_state["notified"] = False
+                _throttle_state["since"] = 0.0
+                _throttle_state["recovery_since"] = 0.0
+        _clear_throttle_notifier_timers()
     return removed_mem or removed_store
 
 
@@ -558,6 +578,8 @@ def add_failed_download(
     source_link="",
     from_user_id="",
     internal_task_id=None,
+    reply_message_id=0,
+    reply_chat_id="",
 ):
     """Record a failed download via active storage backend.
 
@@ -570,6 +592,11 @@ def add_failed_download(
         cid_int = 0
     mid_int = safe_int(msg_id)
     db_task_id = safe_int(internal_task_id) if internal_task_id is not None else safe_int(task_id)
+    kwargs = {}
+    if reply_message_id:
+        kwargs["reply_message_id"] = reply_message_id
+    if reply_chat_id not in (None, "", 0):
+        kwargs["reply_chat_id"] = reply_chat_id
     get_storage().mark_failed(
         task_id=db_task_id,
         chat_id=cid_int,
@@ -580,6 +607,7 @@ def add_failed_download(
         total_size=int(total_size or 0),
         source_link=source_link or "",
         from_user_id=from_user_id or "",
+        **kwargs,
     )
 
 
@@ -807,7 +835,8 @@ async def update_download_status(
     runtime.record_progress(cur_time)
 
     _placeholder_resolved = False
-    _throttle_action = None  # None / "notify" / "clear"
+    _global_speed = 0
+    _has_active = False
 
     with _sync_lock:
         if not _download_result.get(cid):
@@ -879,37 +908,14 @@ async def update_download_status(
             if down_byte >= total_size and total_size > 0:
                 _download_result[cid][mid]["download_speed"] = 0
 
-        # === 静默限速检测（锁内只设 flag，锁外发通知）===
+        # 记录真实文件名供单文件任务卡（含后续取消/完成态）展示
+        if file_name and file_name != "获取文件信息中...":
+            node.current_file_name = file_name
+
+        # 静默限速检测：基于全局总速判定（不再用单文件速度误报）
         _throttle_state["last_active_time"] = cur_time
-        dl_entry = _download_result.get(cid, {}).get(mid)
-        if dl_entry:
-            cur_speed = dl_entry.get("download_speed", 0)
-            dl_total = dl_entry.get("total_size", 0)
-            dl_down = dl_entry.get("down_byte", 0)
-            if dl_total > 0 and 0 < dl_down < dl_total:
-                if cur_speed < _SLOW_THRESHOLD_BPS:
-                    _throttle_state["recovery_since"] = 0.0
-                    if _throttle_state["since"] == 0:
-                        _throttle_state["since"] = cur_time
-                    elif (
-                        cur_time - _throttle_state["since"] >= _SLOW_SUSTAIN_SEC
-                        and not _throttle_state["notified"]
-                    ):
-                        _throttle_state["notified"] = True
-                        _throttle_action = "notify"
-                else:
-                    if _throttle_state["notified"]:
-                        if _throttle_state["recovery_since"] == 0:
-                            _throttle_state["recovery_since"] = cur_time
-                        elif cur_time - _throttle_state["recovery_since"] >= _SLOW_CLEAR_SUSTAIN_SEC:
-                            _throttle_action = "clear"
-                            _throttle_state["since"] = 0.0
-                            _throttle_state["notified"] = False
-                            _throttle_state["recovery_since"] = 0.0
-                    else:
-                        _throttle_state["since"] = 0.0
-                        _throttle_state["notified"] = False
-                        _throttle_state["recovery_since"] = 0.0
+        _has_active = has_active_download()
+        _global_speed = get_total_download_speed() if _has_active else 0
 
     # When placeholder resolves to real file metadata, update storage once (fetching -> downloading)
     if _placeholder_resolved and getattr(node, "task_id", None):
@@ -922,63 +928,47 @@ async def update_download_status(
         except Exception as e:
             logger.warning(f"Failed to mark_downloading for task {node.task_id}: {e}")
 
-    # === 静默限速通知（锁外发送，避免 await 阻塞锁）===
-    if _throttle_action == "notify" and node.bot and getattr(node, "from_user_id", ""):
+    # 统一限速通道（锁外执行，同步更新 WebUI 横幅状态 _throttle_state）
+    from module.notify import task_notifier, throttle_notifier
+
+    target_chat = getattr(node, "reply_chat_id", 0) or getattr(node, "from_user_id", 0)
+    throttle_res = await throttle_notifier.on_speed_sample(
+        node.bot,
+        target_chat,
+        _global_speed,
+        _has_active,
+    )
+    with _sync_lock:
+        is_slow_active = bool(
+            throttle_notifier.active and throttle_notifier.kind == "slow_speed"
+        )
+        _throttle_state["notified"] = is_slow_active
+        _throttle_state["since"] = (
+            throttle_notifier.slow_since
+            if (not throttle_notifier.active or throttle_notifier.kind == "slow_speed")
+            else 0.0
+        )
+        _throttle_state["recovery_since"] = (
+            throttle_notifier.recovery_since if is_slow_active else 0.0
+        )
+
+    if throttle_res == "notified":
         try:
             runtime.inc_conn_errors(3)
             asyncio.create_task(runtime.maybe_reconnect_client())
         except Exception:
             pass
-        try:
-            await node.bot.send_message(
-                int(node.from_user_id),
-                "🐌 TG 下载疑似被限速\n"
-                f"任务: {getattr(node, 'task_id_display', str(node.task_id))}\n"
-                f"文件: {os.path.basename(file_name)}\n"
-                f"速度持续低于 {format_byte(_SLOW_THRESHOLD_BPS)}/s 达 {_SLOW_SUSTAIN_SEC} 秒",
-            )
-        except Exception:
-            pass
-    elif _throttle_action == "clear" and node.bot and getattr(node, "from_user_id", ""):
-        try:
-            await node.bot.send_message(
-                int(node.from_user_id),
-                "✅ TG 限速已解除\n"
-                f"任务: {getattr(node, 'task_id_display', str(node.task_id))}\n"
-                "下载速度恢复正常",
-            )
-        except Exception:
-            pass
 
-    if _placeholder_resolved and node.bot:
-        node.last_progress_pct = -1
-        from module.pyrogram_extension import report_bot_status
-        await report_bot_status(node.bot, node, immediate_reply=True)
-
-    if node.bot and not node.initial_progress_reported and down_byte > 0:
-        node.initial_progress_reported = True
-        from module.pyrogram_extension import report_bot_status
-        await report_bot_status(node.bot, node)
-
-    elif node.bot and node.initial_progress_reported and down_byte > 0:
-        from module.pyrogram_extension import report_bot_status
-        total = 0
-        weighted = 0
-        with _sync_lock:
-            dl_result = _download_result.get(cid, {})
-            for _v in dl_result.values():
-                if str(_v.get("task_id")) == str(node.task_id):
-                    ts = _v.get("total_size", 0)
-                    if ts > 0:
-                        total += ts
-                        weighted += _v.get("down_byte", 0)
-        if total > 0:
-            pct = int(weighted / total * 100)
-            bucket = (pct // 20) * 20
-            prev = (node.last_progress_pct // 20) * 20 if node.last_progress_pct >= 0 else -1
-            if bucket != prev:
-                node.last_progress_pct = pct
-                await report_bot_status(node.bot, node)
+    # 进度更新统一交由 TaskNotifier 节流控制（禁止外部改写 last_progress_pct 或误传 immediate_reply=True）
+    if node.bot:
+        if _placeholder_resolved:
+            await task_notifier.on_progress(node, force=True)
+        elif down_byte > 0:
+            if not node.initial_progress_reported:
+                node.initial_progress_reported = True
+                await task_notifier.on_progress(node, force=True)
+            else:
+                await task_notifier.on_progress(node)
 
 
 def save_downloads():

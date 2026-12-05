@@ -34,17 +34,50 @@ from module.download_stat import (
     ensure_placeholder,
     get_task_heartbeat_age_for_task,
     is_task_cancelled,
+    mark_task_cancelled,
+    pause_task as _pause_download_task,
+    resume_task as _resume_download_task,
     set_chat_title,
     snapshot_download_result,
     snapshot_failed_downloads,
 )
 from module.filter import Filter
+from module.notify import (
+    TaskPhase,
+    build_source_link,
+    build_stop_panel,
+    edit_html,
+    get_bot_commands_spec,
+    humanize_error,
+    notify_text,
+    render_ad_result,
+    render_ad_usage,
+    render_duplicate_task,
+    render_error_chat_resolve,
+    render_error_download_usage,
+    render_error_filter_syntax,
+    render_error_forward_self,
+    render_error_forward_usage,
+    render_error_get_info_usage,
+    render_error_invalid_link,
+    render_error_msg_unavailable,
+    render_error_no_media,
+    render_error_range_invalid,
+    render_get_info,
+    render_help_menu,
+    render_language_updated,
+    render_language_usage,
+    render_storage_error,
+    send_html,
+    task_notifier,
+    throttle_notifier,
+)
 from module.runtime import runtime
 from module.storage import get_storage
 from module.storage.base import parse_seq_from_display
 from module.task_store import save_task, complete_task, get_running_tasks, update_task_progress, get_pending_tasks, update_download_state
 from module.get_chat_history_v2 import get_chat_history_v2
-from module.language import Language, _t
+from module.language import Language
 from module.pyrogram_extension import (
     check_user_permission,
     get_utf16_length,
@@ -253,48 +286,133 @@ class DownloadBot:
         clear_task_id_heartbeat(task_id)
         cleanup_pending_task_memory(task_id)
 
-    def stop_task(self, task_id: str):
-        """Stop task"""
-        if task_id == "all":
-            for value in self.task_node.values():
-                value.stop_transmission()
-        else:
-            try:
-                task = self.task_node.get(int(task_id))
-                if task:
-                    task.stop_transmission()
-            except Exception:
+    def stop_task(self, task_id: str, task_type: Optional[TaskType] = None):
+        """精准停止单个或全部任务（支持按类型过滤，且彻底停止 ListenForward）。"""
+        def _stop_single_node(node: TaskNode):
+            node.stop_transmission()
+            if node.task_type is TaskType.ListenForward:
+                node.is_running = False
+                if self.listen_forward_chat.get(node.chat_id) is node:
+                    self.listen_forward_chat.pop(node.chat_id, None)
+            else:
+                keys = [str(node.task_id)]
+                if getattr(node, "task_id_display", ""):
+                    keys.append(str(node.task_id_display))
+                if getattr(node, "chat_id", 0) and getattr(node, "source_message_id", 0):
+                    keys.append(f"{node.chat_id}_{node.source_message_id}")
+                mark_task_cancelled(*keys)
+
+        if str(task_id) == "all":
+            targets = list(self.task_node.values())
+            for value in targets:
+                if task_type is not None and value.task_type is not task_type:
+                    continue
+                _stop_single_node(value)
+            if task_type is None or task_type is TaskType.ListenForward:
+                for chat_key, lnode in list(self.listen_forward_chat.items()):
+                    _stop_single_node(lnode)
+                    self.listen_forward_chat.pop(chat_key, None)
+            return
+
+        node = None
+        try:
+            node = self.task_node.get(int(task_id))
+        except Exception:
+            node = self.task_node.get(task_id)
+        if node is None:
+            for lnode in list(self.listen_forward_chat.values()):
+                if str(lnode.task_id) == str(task_id):
+                    node = lnode
+                    break
+        if node is not None:
+            if task_type is not None and node.task_type is not task_type:
                 return
+            _stop_single_node(node)
+
+    def get_active_tasks(self) -> List[TaskNode]:
+        """收集当前所有运行中的任务节点（含监听转发，按 task_id 去重）。"""
+        seen = {}
+        for tid, node in list(self.task_node.items()):
+            if getattr(node, "is_stop_transmission", False):
+                continue
+            if node.task_type is TaskType.ListenForward:
+                if node.is_running and not getattr(node, "final_notified", False):
+                    seen[str(node.task_id)] = node
+            elif not node.is_finish() and not getattr(node, "final_notified", False):
+                seen[str(node.task_id)] = node
+        for lnode in list(self.listen_forward_chat.values()):
+            if lnode.is_running and not getattr(lnode, "is_stop_transmission", False):
+                seen[str(lnode.task_id)] = lnode
+        return list(seen.values())
+
+    def find_task_node(self, identifier) -> Optional[TaskNode]:
+        """按内部 task_id、task_id_display 或 chat_id_msg_id 查找活跃 TaskNode。"""
+        if identifier is None or str(identifier) == "":
+            return None
+        ident = str(identifier).strip()
+        if ident.isdigit():
+            hit = self.task_node.get(int(ident))
+            if hit is not None:
+                return hit
+        hit = self.task_node.get(ident)
+        if hit is not None:
+            return hit
+        for node in list(self.task_node.values()):
+            if str(getattr(node, "task_id", "")) == ident or str(getattr(node, "task_id_display", "")) == ident:
+                return node
+            cid = getattr(node, "chat_id", "")
+            smid = getattr(node, "source_message_id", 0)
+            if cid and smid and f"{cid}_{smid}" == ident:
+                return node
+            for mid in list(getattr(node, "download_status", {}).keys()):
+                if f"{cid}_{mid}" == ident:
+                    return node
+        for lnode in list(self.listen_forward_chat.values()):
+            if str(getattr(lnode, "task_id", "")) == ident or str(getattr(lnode, "task_id_display", "")) == ident:
+                return lnode
+        return None
 
     async def update_reply_message(self):
         """Update reply message"""
         while self.is_running:
             try:
                 for key, value in self.task_node.copy().items():
-                    if value.is_running:
+                    if value.is_running and not value.is_finish():
                         await report_bot_status(self.bot, value)
 
                 pending_ids_cache = None
 
                 for key, value in self.task_node.copy().items():
-                    if value.is_running and value.is_finish():
-                        # Send final status update before completing
-                        await report_bot_status(self.bot, value, immediate_reply=True)
-                        # If stopped by user, move download progress to failed list and clear data
-                        if value.is_stop_transmission:
+                    if value.is_stop_transmission:
+                        if value.task_type is TaskType.ListenForward:
+                            if self.listen_forward_chat.get(value.chat_id) is value:
+                                self.listen_forward_chat.pop(value.chat_id, None)
+                            value.is_running = False
+                        else:
                             _cleanup_stopped_task(value)
-                        # Record any failed download_status entries that weren't caught by
-                        # download_task (e.g. messages that were queued but never processed)
-                        if not value.is_stop_transmission and value.failed_download_task > 0:
-                            _record_pending_failures(value)
-                        # Safety net: if media_downloader's immediate complete_task failed,
-                        # ensure task is marked complete before removal
-                        from module.task_store import complete_task
+                        await task_notifier.refresh_task_card(
+                            value, force=True, force_phase=TaskPhase.CANCELLED, bot=self.bot
+                        )
                         complete_task(value.task_id)
                         self.remove_task_node(key)
                         if get_pending_tasks():
-                            _bot.app.loop.create_task(_consume_one_pending())
+                            _spawn_bg_task(_consume_one_pending(), loop=getattr(_bot.app, "loop", None))
+                    elif value.is_running and value.is_finish():
+                        # Record any failed download_status entries that weren't caught by
+                        # download_task (e.g. messages that were queued but never processed)
+                        if value.failed_download_task > 0:
+                            _record_pending_failures(value)
+                        # Send final status update before completing
+                        await report_bot_status(self.bot, value, immediate_reply=True)
+                        # Safety net: if media_downloader's immediate complete_task failed,
+                        # ensure task is marked complete before removal
+                        complete_task(value.task_id)
+                        self.remove_task_node(key)
+                        if get_pending_tasks():
+                            _spawn_bg_task(_consume_one_pending(), loop=getattr(_bot.app, "loop", None))
                     elif value.is_running and not value.is_finish() and not value.is_stop_transmission:
+                        if value.task_type is TaskType.ListenForward:
+                            continue
                         # S-11: Exempt queued/pending tasks (total_task == 0 and still waiting
                         # in pending / _in_queue / _consuming) from 1h zombie sweep.
                         if value.total_task == 0:
@@ -327,10 +445,14 @@ class DownloadBot:
                                 f"idle {int(idle_time)}s, total_task={value.total_task}, "
                                 f"total_download_task={value.total_download_task}, force completing"
                             )
+                            value.error_summary = "任务长时间无进展，已自动终止"
+                            await task_notifier.refresh_task_card(
+                                value, force=True, force_phase=TaskPhase.FAILED, bot=self.bot
+                            )
                             complete_task(value.task_id)
                             self.remove_task_node(key)
                             if get_pending_tasks():
-                                _bot.app.loop.create_task(_consume_one_pending())
+                                _spawn_bg_task(_consume_one_pending(), loop=getattr(_bot.app, "loop", None))
             except asyncio.CancelledError:
                 raise
             except Exception as e:
@@ -393,7 +515,7 @@ class DownloadBot:
         """
         try:
             if get_pending_tasks():
-                self.app.loop.create_task(_consume_one_pending())
+                _spawn_bg_task(_consume_one_pending(), loop=getattr(self.app, "loop", None))
         except Exception as e:
             logger.warning(f"Post-start recovery kick failed: {e}")
 
@@ -440,9 +562,8 @@ class DownloadBot:
                     return
                 try:
                     if not node.has_protected_content:
-                        await forward_normal_content(client, node, message)
-                        from module.pyrogram_extension import report_bot_status
-                        await report_bot_status(client, node, immediate_reply=True)
+                        await forward_normal_content(self.bot, node, message)
+                        await report_bot_status(self.bot, node)
                     else:
                         await self.add_download_task(message, node)
                 except Exception as e:
@@ -507,39 +628,9 @@ class DownloadBot:
             proxy=app.proxy,
         )
 
-        # Command list
+        # 精简核心快捷命令（7 个常用命令，广告与语言命令仍注册 handler 可正常输入）
         commands = [
-            types.BotCommand("help", _t("Help")),
-            types.BotCommand(
-                "get_info", _t("Get group and user info from message link")
-            ),
-            types.BotCommand(
-                "download",
-                _t(
-                    "To download the video, use the method to directly enter /download to view"
-                ),
-            ),
-            types.BotCommand(
-                "forward",
-                _t("Forward video, use the method to directly enter /forward to view"),
-            ),
-            types.BotCommand(
-                "forward_to_comments",
-                "Forward media to post comment section",
-            ),
-            types.BotCommand(
-                "listen_forward",
-                _t(
-                    "Listen forward, use the method to directly enter /listen_forward to view"
-                ),
-            ),
-            types.BotCommand("add_ad", "Add advertisement filter (keyword to skip on forward)"),
-            types.BotCommand("remove_ad", "Remove advertisement filter"),
-            types.BotCommand("add_replace_ad", "Add replace advertisement (message_link keyword)"),
-            types.BotCommand("remove_replace_ad", "Remove replace advertisement (message_link keyword)"),
-            types.BotCommand("set_ad", "Set group advertisement (message_link advertisement)"),
-            types.BotCommand("set_language", _t("Set language")),
-            types.BotCommand("stop", _t("Stop bot download or forward")),
+            types.BotCommand(cmd, desc) for cmd, desc in get_bot_commands_spec()
         ]
 
         self.app = app
@@ -574,10 +665,7 @@ class DownloadBot:
 
         self._register_bot_handlers()
 
-        try:
-            await send_help_str(self.bot, admin.id)
-        except Exception as e:
-            logger.warning(f"Failed to send help message: {e}")
+        # 启动不再自动推送帮助菜单，避免容器重启刷屏；需要时用户自行发送 /start 或 /help
 
         self.reply_task = _bot.app.loop.create_task(_bot.update_reply_message())
 
@@ -589,7 +677,7 @@ class DownloadBot:
             self._pending_loop_started = True
 
         # Trigger background post-start recovery hook if needed
-        _bot.app.loop.create_task(_bot.recover_tasks())
+        _spawn_bg_task(_bot.recover_tasks(), loop=getattr(_bot.app, "loop", None))
 
         # 自动注册频道监听 handler（支持 config.yaml 中的 chat）
         if self.app.chat_download_config:
@@ -612,17 +700,23 @@ class DownloadBot:
                 & pyrogram.filters.user(self.allowed_user_ids),
             )
         )
-        self.bot.add_handler(
-            MessageHandler(
-                download_forward_media,
-                filters=pyrogram.filters.media
-                & pyrogram.filters.user(self.allowed_user_ids),
-            )
-        )
+        # 先注册链接下载，再注册媒体转发，并排除 web_page，避免带网页预览的 t.me 链接被 filters.media 截胡
         self.bot.add_handler(
             MessageHandler(
                 download_from_link,
-                filters=pyrogram.filters.regex(r"^https://t.me.*")
+                filters=pyrogram.filters.text
+                & pyrogram.filters.regex(r"^https?://t\.me.*")
+                & pyrogram.filters.user(self.allowed_user_ids),
+            )
+        )
+        media_filter = pyrogram.filters.media
+        web_page_filter = getattr(pyrogram.filters, "web_page", None)
+        if web_page_filter is not None:
+            media_filter = media_filter & ~web_page_filter
+        self.bot.add_handler(
+            MessageHandler(
+                download_forward_media,
+                filters=media_filter
                 & pyrogram.filters.user(self.allowed_user_ids),
             )
         )
@@ -724,6 +818,19 @@ class DownloadBot:
 
 # pending consumer 连续超时计数 — 超过3次标失败，避免无限循环
 _pending_timeout_counts: dict = {}
+# 后台 fire-and-forget 协程强引用托管，防止 GC 回收未完成任务
+_bg_tasks: set = set()
+
+
+def _spawn_bg_task(coro, *, loop=None):
+    """创建并强引用托管后台 asyncio.Task，完成后自动清理。"""
+    if loop is not None:
+        task = loop.create_task(coro)
+    else:
+        task = asyncio.create_task(coro)
+    _bg_tasks.add(task)
+    task.add_done_callback(_bg_tasks.discard)
+    return task
 
 _bot = DownloadBot()
 
@@ -770,277 +877,160 @@ async def stop_download_bot():
     if _bot.reply_task:
         _bot.reply_task.cancel()
     _bot.stop_task("all")
+    try:
+        await task_notifier.flush_pending_finals(timeout=5.0)
+    except Exception:
+        pass
     if _bot.bot:
         await _bot.bot.stop()
 
 
 async def send_help_str(client: pyrogram.Client, chat_id):
-    """
-    Sends a help string to the specified chat ID using the provided client.
-
-    Parameters:
-        client (pyrogram.Client): The Pyrogram client used to send the message.
-        chat_id: The ID of the chat to which the message will be sent.
-
-    Returns:
-        str: The help string that was sent.
-
-    Note:
-        The help string includes information about the Telegram Media Downloader bot,
-        its version, and the available commands.
-    """
-
-    update_keyboard = InlineKeyboardMarkup(
-        [
-            [
-                InlineKeyboardButton(
-                    "Github",
-                    url="https://github.com/tangyoha/telegram_media_downloader/releases",
-                ),
-                InlineKeyboardButton(
-                    "Join us", url="https://t.me/TeegramMediaDownload"
-                ),
-            ]
-        ]
-    )
-    latest_release_str = ""
-    # try:
-    #     latest_release = get_latest_release(_bot.app.proxy)
-
-    #     latest_release_str = (
-    #         f"{_t('New Version')}: [{latest_release['name']}]({latest_release['html_url']})\an"
-    #         if latest_release
-    #         else ""
-    #     )
-    # except Exception:
-    #     latest_release_str = ""
-
-    msg = (
-            f"`\n🤖 {_t('Telegram Media Downloader')}\n"
-            f"🌐 {_t('Version')}: {utils.__version__}`\n"
-            f"{latest_release_str}\n"
-            f"{_t('Available commands:')}\n"
-            f"/help - {_t('显示帮助信息')}\n"
-            f"/start - {_t('显示帮助信息')}\n"
-            f"/get_info <link> - {_t('从消息链接获取群组/频道信息')}\n"
-            f"/download <link> <start_id> <end_id> [filter] - {_t('批量下载消息')}\n"
-            f"/forward <src_link> <dst_link> <start_id> <end_id> [filter] - {_t('转发消息到目标群组')}\n"
-            f"/forward_to_comments <src_link> <dst_link> <start_id> <end_id> - {_t('转发媒体到评论区')}\n"
-            f"/listen_forward <src_link> <dst_link> [filter] - {_t('实时监听并自动转发新消息')}\n"
-            f"/stop - {_t('停止下载/转发/监听转发（交互式按钮选择）')}\n"
-            f"/set_language en|ru|zh|ua - {_t('设置语言')}\n\n"
-            f"{_t('**快捷操作（无需命令）：**')}\n"
-            f"• {_t('发送 Telegram 消息链接')} - {_t('下载单条消息')}\n"
-            f"• {_t('转发一条媒体消息给机器人')} - {_t('下载或重新上传该媒体')}\n\n"
-            f"{_t('**说明**')}\n"
-            f"• `[option]` {_t('表示可选参数，非必填')}\n"
-            f"• {_t('start_id=1 表示从头开始，end_id=0 表示直到末尾')}\n"
-        )
-
-    await client.send_message(chat_id, msg, reply_markup=update_keyboard)
+    """发送精简后的中文 HTML 帮助菜单（无版本号、无上游外链按钮）。"""
+    await send_html(client, chat_id, render_help_menu())
 
 
 async def help_command(client: pyrogram.Client, message: pyrogram.types.Message):
-    """
-    Sends a message with the available commands and their usage.
-
-    Parameters:
-        client (pyrogram.Client): The client instance.
-        message (pyrogram.types.Message): The message object.
-
-    Returns:
-        None
-    """
-
+    """显示帮助菜单。"""
     await send_help_str(client, message.chat.id)
 
 
 async def set_language(client: pyrogram.Client, message: pyrogram.types.Message):
-    """
-    Set the language of the bot.
-
-    Parameters:
-        client (pyrogram.Client): The pyrogram client.
-        message (pyrogram.types.Message): The message containing the command.
-
-    Returns:
-        None
-    """
-
-    if len(message.text.split()) != 2:
-        await client.send_message(
-            message.from_user.id,
-            _t("Invalid command format. Please use /set_language en/ru/zh/ua"),
-        )
+    """设置界面与通知语言并持久化到 config.yaml。"""
+    args = (message.text or "").split()
+    if len(args) != 2:
+        await send_html(client, message.from_user.id, render_language_usage())
         return
 
-    language = message.text.split()[1]
+    raw_lang = args[1].strip().upper()
+    if raw_lang not in ("ZH", "EN"):
+        await send_html(client, message.from_user.id, render_language_usage())
+        return
 
+    language = Language[raw_lang]
+    _bot.app.set_language(language)
     try:
-        language = Language[language.upper()]
-        _bot.app.set_language(language)
-        await client.send_message(
-            message.from_user.id, f"{_t('Language set to')} {language.name}"
-        )
-    except KeyError:
-        await client.send_message(
-            message.from_user.id,
-            _t("Invalid command format. Please use /set_language en/ru/zh/ua"),
-        )
+        _bot.app.update_config(True)
+    except Exception as e:
+        logger.warning(f"Failed to persist language config: {e}")
+    try:
+        commands = [types.BotCommand(cmd, desc) for cmd, desc in get_bot_commands_spec(language)]
+        await client.set_bot_commands(commands)
+    except Exception:
+        pass
+    await send_html(client, message.from_user.id, render_language_updated(language))
 
 
 async def get_info(client: pyrogram.Client, message: pyrogram.types.Message):
-    """
-    Async function that retrieves information from a group message link.
-    """
-
-    msg = _t("Invalid command format. Please use /get_info group_message_link")
-
-    args = message.text.split()
+    """查看群组与消息信息（精简 HTML 模板，仅展示非空字段）。"""
+    args = (message.text or "").split()
     if len(args) != 2:
-        await client.send_message(
-            message.from_user.id,
-            msg,
-        )
+        await send_html(client, message.from_user.id, render_error_get_info_usage())
         return
 
-    chat_id, message_id, _ = await parse_link(_bot.client, args[1])
+    try:
+        chat_id, message_id, _ = await parse_link(_bot.client, args[1])
+        entity = await _bot.client.get_chat(chat_id) if chat_id else None
+    except Exception as e:
+        await send_html(client, message.from_user.id, render_error_chat_resolve(e))
+        return
 
-    entity = None
-    if chat_id:
-        entity = await _bot.client.get_chat(chat_id)
+    if not entity:
+        await send_html(client, message.from_user.id, render_error_invalid_link())
+        return
 
-    if entity:
-        if message_id:
-            _message = await retry(_bot.client.get_messages, args=(chat_id, message_id))
-            if _message:
-                meta_data = MetaData()
-                set_meta_data(meta_data, _message)
-                msg = (
-                    f"`\n"
-                    f"{_t('Group/Channel')}\n"
-                    f"├─ {_t('id')}: {entity.id}\n"
-                    f"├─ {_t('first name')}: {entity.first_name}\n"
-                    f"├─ {_t('last name')}: {entity.last_name}\n"
-                    f"└─ {_t('name')}: {entity.username}\n"
-                    f"{_t('Message')}\n"
-                )
+    meta_data = None
+    if message_id:
+        _message = await retry(_bot.client.get_messages, args=(chat_id, message_id))
+        if _message:
+            meta_data = MetaData()
+            set_meta_data(meta_data, _message)
 
-                for key, value in meta_data.data().items():
-                    if key == "send_name":
-                        msg += f"└─ {key}: {value or None}\n"
-                    else:
-                        msg += f"├─ {key}: {value or None}\n"
-
-                msg += "`"
-    await client.send_message(
-        message.from_user.id,
-        msg,
-    )
+    await send_html(client, message.from_user.id, render_get_info(entity, meta_data))
 
 
 async def add_filter_advertisement_filter(
     client: pyrogram.Client, message: pyrogram.types.Message
 ):
-    """
-    Set the download filter of the bot.
-
-    Parameters:
-        client (pyrogram.Client): The pyrogram client.
-        message (pyrogram.types.Message): The message containing the command.
-
-    Returns:
-        None
-    """
-
-    args = message.text.split(maxsplit=1)
+    """添加广告过滤关键词。"""
+    args = (message.text or "").split(maxsplit=1)
     if len(args) != 2:
-        await client.send_message(
-            message.from_user.id,
-            _t("Invalid command format. Please use /add_ad filter"),
-        )
+        await send_html(client, message.from_user.id, render_ad_usage("add_ad"))
         return
 
     filter_str = args[1]
-
     if filter_str in _bot.app.filter_advertisement_list:
-        await client.send_message(message.from_user.id, f"Filter already exists: {filter_str}")
+        await send_html(
+            client, message.from_user.id, render_ad_result("exists", filter_str, ok=False)
+        )
         return
 
     _bot.app.filter_advertisement_list.append(filter_str)
-    await client.send_message(message.from_user.id, f"Add filter: {filter_str}")
     _bot.app.update_config(True)
+    await send_html(client, message.from_user.id, render_ad_result("added", filter_str))
 
 
 async def remove_filter_advertisement_filter(
     client: pyrogram.Client, message: pyrogram.types.Message
 ):
-    """
-    Add or remove advertisement filter
-    """
-
-    args = message.text.split(maxsplit=1)
+    """移除广告过滤关键词。"""
+    args = (message.text or "").split(maxsplit=1)
     if len(args) != 2:
-        await client.send_message(
-            message.from_user.id,
-            _t("Invalid command format. Please use /remove_ad filter"),
-        )
+        await send_html(client, message.from_user.id, render_ad_usage("remove_ad"))
         return
 
     filter_str = args[1]
     if filter_str in _bot.app.filter_advertisement_list:
         _bot.app.filter_advertisement_list.remove(filter_str)
-        await client.send_message(
-            message.from_user.id, f"{_t('Remove filter')} : {args[1]}"
-        )
-
         _bot.app.update_config(True)
+        await send_html(client, message.from_user.id, render_ad_result("removed", filter_str))
     else:
-        await client.send_message(
-            message.from_user.id, f"{_t('Filter')} : {args[1]} {_t('not exist')}"
+        await send_html(
+            client, message.from_user.id, render_ad_result("not_found", filter_str, ok=False)
         )
 
 
 async def set_add_advertisement(
     client: pyrogram.Client, message: pyrogram.types.Message
 ):
-    """
-    Add or remove advertisement filter
-    """
-
-    args = message.text.split(maxsplit=2)
+    """设置或清除指定群组的转发追加广告文案。"""
+    args = (message.text or "").split(maxsplit=2)
     if len(args) < 2:
-        await client.send_message(
-            message.from_user.id,
-            _t("Invalid command format. Please use /set_ad mesage_link advertisement"),
-        )
+        await send_html(client, message.from_user.id, render_ad_usage("set_ad"))
         return
 
-    mesage_link = args[1]
+    message_link = args[1]
     advertisement_str = None if len(args) < 3 else args[2]
 
     try:
-        chat_id, _, _ = await parse_link(_bot.client, mesage_link)
+        chat_id, _, _ = await parse_link(_bot.client, message_link)
+        if not chat_id:
+            await send_html(client, message.from_user.id, render_error_invalid_link())
+            return
         if advertisement_str:
             _bot.app.group_add_advertisement[chat_id] = advertisement_str
             _bot.app.update_config(True)
-            await client.send_message(
-                message.from_user.id, f"Set advertisement : {advertisement_str}"
+            await send_html(
+                client, message.from_user.id, render_ad_result("set_group", advertisement_str)
             )
         else:
             if chat_id in _bot.app.group_add_advertisement:
                 del _bot.app.group_add_advertisement[chat_id]
                 _bot.app.update_config(True)
-                await client.send_message(
-                    message.from_user.id, f"Removed advertisement for chat {chat_id}"
+                await send_html(
+                    client, message.from_user.id, render_ad_result("cleared_group", str(chat_id))
                 )
             else:
-                await client.send_message(
-                    message.from_user.id, f"No advertisement set for chat {chat_id}"
+                await send_html(
+                    client,
+                    message.from_user.id,
+                    render_ad_result("no_group_ad", str(chat_id), ok=False),
                 )
     except Exception as e:
-        await client.send_message(
-            message.from_user.id, f"{_t('Parse link error')}: {e}"
+        await send_html(
+            client,
+            message.from_user.id,
+            render_ad_result("failed", humanize_error(e), ok=False),
         )
         return
 
@@ -1134,38 +1124,25 @@ async def proc_replace_advertisement(mesage_link: str, filter_str: str):
 async def add_replace_advertisement_filter(
     client: pyrogram.Client, message: pyrogram.types.Message
 ):
-    """
-    Set the download filter of the bot.
-
-    Parameters:
-        client (pyrogram.Client): The pyrogram client.
-        message (pyrogram.types.Message): The message containing the command.
-
-    Returns:
-        None
-    """
-
-    args = message.text.split(maxsplit=2)
+    """添加转发替换广告规则。"""
+    args = (message.text or "").split(maxsplit=2)
     if len(args) != 3:
-        await client.send_message(
-            message.from_user.id,
-            _t("Invalid command format. Please use /add_replace_ad your filter"),
-        )
+        await send_html(client, message.from_user.id, render_ad_usage("add_replace_ad"))
         return
 
-    mesage_link = args[1]
+    message_link = args[1]
     filter_str = args[2]
 
     try:
-        filter_str = await proc_replace_advertisement(mesage_link, filter_str)
+        filter_str = await proc_replace_advertisement(message_link, filter_str)
         _bot.app.replace_advertisement_list.append(filter_str)
         _bot.app.update_config(True)
-        await client.send_message(
-            message.from_user.id, f"{_t('Add filter')} : {filter_str}"
-        )
+        await send_html(client, message.from_user.id, render_ad_result("added", filter_str))
     except Exception as e:
-        await client.send_message(
-            message.from_user.id, f"{_t('Add filter')} : {filter_str}\n{e}"
+        await send_html(
+            client,
+            message.from_user.id,
+            render_ad_result("failed", humanize_error(e), ok=False),
         )
         return
 
@@ -1173,47 +1150,33 @@ async def add_replace_advertisement_filter(
 async def remove_replace_advertisement_filter(
     client: pyrogram.Client, message: pyrogram.types.Message
 ):
-    """
-    Set the download filter of the bot.
-
-    Parameters:
-        client (pyrogram.Client): The pyrogram client.
-        message (pyrogram.types.Message): The message containing the command.
-
-    Returns:
-        None
-    """
-
-    args = message.text.split(maxsplit=2)
+    """移除转发替换广告规则。"""
+    args = (message.text or "").split(maxsplit=2)
     if len(args) != 3:
-        await client.send_message(
-            message.from_user.id,
-            _t(
-                "Invalid command format. Please use /remove_replace_ad mesage_link advertisement_filter"
-            ),
-        )
+        await send_html(client, message.from_user.id, render_ad_usage("remove_replace_ad"))
         return
 
-    mesage_link = args[1]
+    message_link = args[1]
     filter_str = args[2]
 
     try:
-        filter_str = await proc_replace_advertisement(mesage_link, filter_str)
+        filter_str = await proc_replace_advertisement(message_link, filter_str)
 
         if filter_str in _bot.app.replace_advertisement_list:
             _bot.app.replace_advertisement_list.remove(filter_str)
-            await client.send_message(
-                message.from_user.id, f"{_t('Remove filter')} : {filter_str}"
-            )
+            _bot.app.update_config(True)
+            await send_html(client, message.from_user.id, render_ad_result("removed", filter_str))
         else:
-            await client.send_message(
+            await send_html(
+                client,
                 message.from_user.id,
-                f"{_t('Filter not found')}: {filter_str}",
+                render_ad_result("not_found", filter_str, ok=False),
             )
-        _bot.app.update_config(True)
     except Exception as e:
-        await client.send_message(
-            message.from_user.id, f"{_t('Add filter')} : {filter_str}\n{e}"
+        await send_html(
+            client,
+            message.from_user.id,
+            render_ad_result("failed", humanize_error(e), ok=False),
         )
         return
 
@@ -1228,50 +1191,53 @@ async def direct_download(
     source_message_id: int = 0,
     source_chat_title: str = "",
 ):
-    """Direct Download
-
-    Args:
-        source_chat_id: Original source channel ID (for forwarded messages recovery)
-        source_message_id: Original source message ID (for forwarded messages recovery)
-        source_chat_title: Source channel title (for web display)
-    """
-
-    replay_message = "Direct download..."
-    last_reply_message = await download_bot.bot.send_message(
-        message.from_user.id, replay_message, reply_to_message_id=message.id
-    )
+    """单文件直下入口：创建唯一 HTML 任务卡并持久化 reply_message_id/reply_chat_id。"""
+    resolved_title = source_chat_title
+    if not resolved_title and getattr(download_message, "chat", None):
+        resolved_title = (
+            getattr(download_message.chat, "title", None)
+            or getattr(download_message.chat, "first_name", None)
+            or ""
+        )
 
     node = TaskNode(
         chat_id=chat_id,
         from_user_id=message.from_user.id,
-        reply_message_id=last_reply_message.id,
-        replay_message=replay_message,
+        reply_message_id=0,
+        replay_message="",
         limit=1,
         bot=download_bot.bot,
         task_id=_bot.gen_task_id(),
         task_id_display=get_storage().next_display_id(),
     )
+    node.source_chat_title = resolved_title
+    node.source_chat_id = source_chat_id or (
+        getattr(download_message.chat, "id", 0) if getattr(download_message, "chat", None) else 0
+    )
+    node.source_message_id = source_message_id or getattr(download_message, "id", 0)
+    node.reply_chat_id = message.from_user.id
 
-    # node.client = client
-    # ↑ 注释掉以统一使用 HookClient（设置了 max_concurrent_transmissions=25 的 client），
-    #   让 worker 走 media_downloader.py:466 的 download_task(client, ...) 分支。
-    #   否则 bot handler 的 client 默认 max_concurrent_transmissions=1，导致单线程下载。
-    #   如需恢复旧行为，取消注释即可。
-    node.source_chat_title = source_chat_title
-    node.source_chat_id = source_chat_id
-    node.source_message_id = source_message_id
+    last_reply_message = await task_notifier.send_initial_card(
+        download_bot.bot,
+        message.from_user.id,
+        node,
+        TaskPhase.QUEUED,
+        reply_to_message_id=message.id,
+    )
 
     _bot.add_task_node(node)
 
     extra_data = {
         "message_id": download_message.id,
         "task_id_display": node.task_id_display,
+        "reply_message_id": node.reply_message_id,
+        "reply_chat_id": node.reply_chat_id,
     }
     if source_chat_id and source_message_id:
         extra_data["source_chat_id"] = source_chat_id
         extra_data["source_message_id"] = source_message_id
-    if source_chat_title:
-        extra_data["source_chat_title"] = source_chat_title
+    if resolved_title:
+        extra_data["source_chat_title"] = resolved_title
 
     # S2: Check save_task() return value & exceptions — never silently drop a task
     try:
@@ -1293,14 +1259,17 @@ async def direct_download(
             f"task={node.task_id}: {save_err}"
         )
         _bot.remove_task_node(node.task_id)
-        try:
-            await download_bot.bot.edit_message_text(
-                message.from_user.id,
-                last_reply_message.id,
-                f"❌ 创建下载任务失败（存储异常）：{save_err}",
-            )
-        except Exception:
-            pass
+        if last_reply_message:
+            try:
+                await edit_html(
+                    download_bot.bot,
+                    message.from_user.id,
+                    last_reply_message.id,
+                    render_storage_error(save_err),
+                    reply_markup=None,
+                )
+            except Exception:
+                pass
         return
 
     if not saved_ok:
@@ -1309,14 +1278,27 @@ async def direct_download(
             f"chat={chat_id} msg={download_message.id} task={node.task_id}"
         )
         _bot.remove_task_node(node.task_id)
+        existing_did = ""
         try:
-            await download_bot.bot.edit_message_text(
-                message.from_user.id,
-                last_reply_message.id,
-                "⚠️ 该消息已在下载或待下载队列中，已跳过重复创建",
+            existing_rec = get_storage().find_task(
+                f"{chat_id}_{download_message.id}",
+                allowed_statuses=("pending", "fetching", "downloading"),
             )
+            if existing_rec:
+                existing_did = existing_rec.display_id or ""
         except Exception:
             pass
+        if last_reply_message:
+            try:
+                await edit_html(
+                    download_bot.bot,
+                    message.from_user.id,
+                    last_reply_message.id,
+                    render_duplicate_task(existing_did),
+                    reply_markup=None,
+                )
+            except Exception:
+                pass
         return
 
     # Clear any stale cancelled flag before enqueuing (L-04(3))
@@ -1335,18 +1317,12 @@ async def direct_download(
 async def download_forward_media(
     client: pyrogram.Client, message: pyrogram.types.Message
 ):
-    """
-    Downloads the media from a forwarded message.
+    """处理转发给机器人的媒体消息（含带网页预览 t.me 链接的兜底分流）。"""
+    if message.text and message.text.strip().startswith(("https://t.me", "http://t.me")):
+        await download_from_link(client, message)
+        return
 
-    Parameters:
-        client (pyrogram.Client): The client instance.
-        message (pyrogram.types.Message): The message object.
-
-    Returns:
-        None
-    """
-
-    if message.media and getattr(message, message.media.value):
+    if message.media and getattr(message, message.media.value, None):
         # If forwarded from a channel/group, download from source
         if message.forward_from_chat:
             source_chat_id = message.forward_from_chat.id
@@ -1367,16 +1343,11 @@ async def download_forward_media(
                         source_chat_title=source_chat_title,
                     )
                     return
-                # Source message deleted or no media — try link-based fetch
-                # The forwarded message's file reference may be stale. Construct
-                # a link and use parse_link → get_messages to get a fresh copy.
                 logger.info(
                     f"Forward: source msg {source_message_id} has no media, "
                     f"trying link-based fetch"
                 )
                 try:
-                    from module.pyrogram_extension import parse_link
-                    # Build source link: private channels use /c/, public use /username/
                     fwd_chat = message.forward_from_chat
                     if fwd_chat.username:
                         link_str = f"https://t.me/{fwd_chat.username}/{source_message_id}"
@@ -1406,8 +1377,6 @@ async def download_forward_media(
                 except Exception as e:
                     logger.warning(f"Forward: link-based fetch failed: {e}")
 
-            # All fallbacks failed — fall through to direct download with the
-            # original forwarded message (last resort)
             await direct_download(_bot, message.from_user.id, message, message, client)
             return
 
@@ -1415,64 +1384,61 @@ async def download_forward_media(
         await direct_download(_bot, message.from_user.id, message, message, client)
         return
 
-    await client.send_message(
-        message.from_user.id,
-        f"1. {_t('Direct download, directly forward the message to your robot')}\n\n",
-        parse_mode=pyrogram.enums.ParseMode.HTML,
-    )
+    await send_html(client, message.from_user.id, render_error_no_media())
 
 
 async def download_from_link(client: pyrogram.Client, message: pyrogram.types.Message):
-    """
-    Downloads a single message from a Telegram link.
-
-    Parameters:
-        client (pyrogram.Client): The pyrogram client.
-        message (pyrogram.types.Message): The message containing the Telegram link.
-
-    Returns:
-        None
-    """
-
-    if not message.text or not message.text.startswith("https://t.me"):
+    """通过单条 Telegram 消息链接直接下载。"""
+    if not message.text or not message.text.strip().startswith(("https://t.me", "http://t.me")):
         return
-
-    msg = (
-        f"1. {_t('Directly download a single message')}\n"
-        "<i>https://t.me/12000000/1</i>\n\n"
-    )
 
     text = message.text.split()
     if len(text) != 1:
-        await client.send_message(
-            message.from_user.id, msg, parse_mode=pyrogram.enums.ParseMode.HTML
+        await send_html(client, message.from_user.id, render_error_invalid_link())
+        return
+
+    try:
+        chat_id, message_id, _ = await parse_link(_bot.client, text[0])
+        entity = await _bot.client.get_chat(chat_id) if chat_id else None
+    except Exception as e:
+        await send_html(
+            client,
+            message.from_user.id,
+            render_error_chat_resolve(e),
+            reply_to_message_id=message.id,
         )
         return
 
-    chat_id, message_id, _ = await parse_link(_bot.client, text[0])
-
-    entity = None
-    if chat_id:
-        entity = await _bot.client.get_chat(chat_id)
-    if entity:
+    if entity and message_id:
         title = entity.title or entity.first_name or str(entity.id)
         set_chat_title(entity.id, title)
-        if message_id:
-            download_message = await retry(
-                _bot.client.get_messages, args=(chat_id, message_id)
+        download_message = await retry(
+            _bot.client.get_messages, args=(chat_id, message_id)
+        )
+        if download_message and not getattr(download_message, "empty", False):
+            await direct_download(
+                _bot,
+                entity.id,
+                message,
+                download_message,
+                source_chat_id=entity.id,
+                source_message_id=message_id,
+                source_chat_title=title,
             )
-            if download_message:
-                await direct_download(_bot, entity.id, message, download_message)
-            else:
-                await client.send_message(
-                    message.from_user.id,
-                    f"{_t('From')} {entity.title} {_t('download')} {message_id} {_t('error')}!",
-                    reply_to_message_id=message.id,
-                )
+        else:
+            await send_html(
+                client,
+                message.from_user.id,
+                render_error_msg_unavailable(),
+                reply_to_message_id=message.id,
+            )
         return
 
-    await client.send_message(
-        message.from_user.id, msg, parse_mode=pyrogram.enums.ParseMode.HTML
+    await send_html(
+        client,
+        message.from_user.id,
+        render_error_invalid_link(),
+        reply_to_message_id=message.id,
     )
 
 
@@ -1480,23 +1446,10 @@ async def download_from_link(client: pyrogram.Client, message: pyrogram.types.Me
 
 
 async def download_from_bot(client: pyrogram.Client, message: pyrogram.types.Message):
-    """Download from bot"""
-
-    msg = (
-        f"{_t('Parameter error, please enter according to the reference format')}:\n\n"
-        f"1. {_t('Download all messages of common group')}\n"
-        "<i>/download https://t.me/fkdhlg 1 0</i>\n\n"
-        f"{_t('The private group (channel) link is a random group message link')}\n\n"
-        f"2. {_t('The download starts from the N message to the end of the M message')}. "
-        f"{_t('When M is 0, it means the last message. The filter is optional')}\n"
-        f"<i>/download https://t.me/12000000 N M [filter]</i>\n\n"
-    )
-
-    args = message.text.split(maxsplit=4)
+    """批量下载命令 /download。"""
+    args = (message.text or "").split(maxsplit=4)
     if not message.text or len(args) < 4:
-        await client.send_message(
-            message.from_user.id, msg, parse_mode=pyrogram.enums.ParseMode.HTML
-        )
+        await send_html(client, message.from_user.id, render_error_download_usage())
         return
 
     url = args[1]
@@ -1504,18 +1457,16 @@ async def download_from_bot(client: pyrogram.Client, message: pyrogram.types.Mes
         start_offset_id = int(args[2])
         end_offset_id = int(args[3])
     except Exception:
-        await client.send_message(
-            message.from_user.id, msg, parse_mode=pyrogram.enums.ParseMode.HTML
-        )
+        await send_html(client, message.from_user.id, render_error_download_usage())
         return
 
     limit = 0
     if end_offset_id:
         if end_offset_id < start_offset_id:
-            await client.send_message(
+            await send_html(
+                client,
                 message.from_user.id,
-                f"end_offset_id({end_offset_id}) < start_offset_id({start_offset_id}), "
-                f"end_offset_id {_t('must be greater than')} start_offset_id",
+                render_error_range_invalid(start_offset_id, end_offset_id),
                 reply_to_message_id=message.id,
             )
             return
@@ -1528,8 +1479,11 @@ async def download_from_bot(client: pyrogram.Client, message: pyrogram.types.Mes
         download_filter = replace_date_time(download_filter)
         res, err = _bot.filter.check_filter(download_filter)
         if not res:
-            await client.send_message(
-                message.from_user.id, err, reply_to_message_id=message.id
+            await send_html(
+                client,
+                message.from_user.id,
+                render_error_filter_syntax(err),
+                reply_to_message_id=message.id,
             )
             return None
     entity = None
@@ -1537,73 +1491,89 @@ async def download_from_bot(client: pyrogram.Client, message: pyrogram.types.Mes
         chat_id, _, _ = await parse_link(_bot.client, url)
         if chat_id:
             entity = await _bot.client.get_chat(chat_id)
-        if entity:
-            chat_title = entity.title or entity.first_name or str(entity.id)
-            set_chat_title(entity.id, chat_title)
-            reply_message = f"from {chat_title} "
-            chat_download_config = ChatDownloadConfig()
-            chat_download_config.last_read_message_id = start_offset_id
-            chat_download_config.download_filter = download_filter
-            reply_message += (
-                f"download message id = {start_offset_id} - {end_offset_id} !"
-            )
-            last_reply_message = await client.send_message(
-                message.from_user.id, reply_message, reply_to_message_id=message.id
-            )
-            node = TaskNode(
+        if not entity:
+            await send_html(client, message.from_user.id, render_error_invalid_link())
+            return
+
+        chat_title = entity.title or entity.first_name or str(entity.id)
+        set_chat_title(entity.id, chat_title)
+        chat_download_config = ChatDownloadConfig()
+        chat_download_config.last_read_message_id = start_offset_id
+        chat_download_config.download_filter = download_filter
+        node = TaskNode(
+            chat_id=entity.id,
+            from_user_id=message.from_user.id,
+            reply_message_id=0,
+            replay_message="",
+            limit=limit,
+            start_offset_id=start_offset_id,
+            end_offset_id=end_offset_id,
+            bot=_bot.bot,
+            task_id=_bot.gen_task_id(),
+            task_id_display=get_storage().next_display_id(),
+        )
+        node.source_chat_title = chat_title
+        node.reply_chat_id = message.from_user.id
+        last_reply_message = await task_notifier.send_initial_card(
+            _bot.bot,
+            message.from_user.id,
+            node,
+            TaskPhase.SCANNING,
+            reply_to_message_id=message.id,
+        )
+        _bot.add_task_node(node)
+        try:
+            saved_ok = save_task(
+                task_id=node.task_id,
                 chat_id=entity.id,
-                from_user_id=message.from_user.id,
-                reply_message_id=last_reply_message.id,
-                replay_message=reply_message,
-                limit=limit,
+                url=url,
                 start_offset_id=start_offset_id,
                 end_offset_id=end_offset_id,
-                bot=_bot.bot,
-                task_id=_bot.gen_task_id(),
-                task_id_display=get_storage().next_display_id(),
+                limit=limit,
+                download_filter=download_filter,
+                from_user_id=message.from_user.id,
+                task_type="batch_download",
+                extra_data={
+                    "task_id_display": node.task_id_display,
+                    "source_chat_title": chat_title,
+                    "reply_message_id": node.reply_message_id,
+                    "reply_chat_id": node.reply_chat_id,
+                },
+                download_state="downloading",
             )
-            _bot.add_task_node(node)
-            try:
-                saved_ok = save_task(
-                    task_id=node.task_id,
-                    chat_id=entity.id,
-                    url=url,
-                    start_offset_id=start_offset_id,
-                    end_offset_id=end_offset_id,
-                    limit=limit,
-                    download_filter=download_filter,
-                    from_user_id=message.from_user.id,
-                    task_type="batch_download",
-                    extra_data={"task_id_display": node.task_id_display},
-                    download_state="downloading",
-                )
-            except Exception as save_err:
-                logger.error(f"download_from_bot: save_task failed for task={node.task_id}: {save_err}")
-                _bot.remove_task_node(node.task_id)
-                await client.edit_message_text(
+        except Exception as save_err:
+            logger.error(f"download_from_bot: save_task failed for task={node.task_id}: {save_err}")
+            _bot.remove_task_node(node.task_id)
+            if last_reply_message:
+                await edit_html(
+                    _bot.bot,
                     message.from_user.id,
                     last_reply_message.id,
-                    f"❌ 批量下载任务持久化失败：{save_err}",
+                    render_storage_error(save_err),
+                    reply_markup=None,
                 )
-                return
-            if not saved_ok:
-                logger.warning(f"download_from_bot: save_task refused task={node.task_id}")
-                _bot.remove_task_node(node.task_id)
-                await client.edit_message_text(
+            return
+        if not saved_ok:
+            logger.warning(f"download_from_bot: save_task refused task={node.task_id}")
+            _bot.remove_task_node(node.task_id)
+            if last_reply_message:
+                await edit_html(
+                    _bot.bot,
                     message.from_user.id,
                     last_reply_message.id,
-                    "⚠️ 创建批量下载任务失败（任务冲突或重复），请稍后重试",
+                    render_duplicate_task(),
+                    reply_markup=None,
                 )
-                return
-            _bot.app.loop.create_task(
-                _bot.download_chat_task(_bot.client, chat_download_config, node)
-            )
+            return
+        _spawn_bg_task(
+            _bot.download_chat_task(_bot.client, chat_download_config, node),
+            loop=getattr(_bot.app, "loop", None),
+        )
     except Exception as e:
-        await client.send_message(
+        await send_html(
+            client,
             message.from_user.id,
-            f"{_t('chat input error, please enter the channel or group link')}\n\n"
-            f"{_t('Error type')}: {e.__class__}"
-            f"{_t('Exception message')}: {e}",
+            render_error_chat_resolve(e),
         )
         return
 
@@ -1619,28 +1589,39 @@ async def get_forward_task_node(
     download_filter: str = None,
     reply_comment: bool = False,
 ):
-    """Get task node"""
+    """创建转发 / 监听转发任务节点并发出初始 HTML 任务卡。"""
     limit: int = 0
 
     if end_offset_id:
         if end_offset_id < offset_id:
-            await client.send_message(
+            await send_html(
+                client,
                 message.from_user.id,
-                f" end_offset_id({end_offset_id}) < start_offset_id({offset_id}),"
-                f" end_offset_id{_t('must be greater than')} offset_id",
+                render_error_range_invalid(offset_id, end_offset_id),
+                reply_to_message_id=message.id,
             )
             return None
 
         limit = end_offset_id - offset_id + 1
 
-    src_chat_id, _, _ = await parse_link(_bot.client, src_chat_link)
-    dst_chat_id, target_msg_id, topic_id = await parse_link(_bot.client, dst_chat_link)
+    try:
+        src_chat_id, _, _ = await parse_link(_bot.client, src_chat_link)
+        dst_chat_id, target_msg_id, topic_id = await parse_link(_bot.client, dst_chat_link)
+    except Exception as e:
+        await send_html(
+            client,
+            message.from_user.id,
+            render_error_chat_resolve(e),
+            reply_to_message_id=message.id,
+        )
+        return None
 
     if not src_chat_id or not dst_chat_id:
         logger.info(f"{src_chat_id} {dst_chat_id}")
-        await client.send_message(
+        await send_html(
+            client,
             message.from_user.id,
-            _t("Invalid chat link") + f"{src_chat_id} {dst_chat_id}",
+            render_error_invalid_link(),
             reply_to_message_id=message.id,
         )
         return None
@@ -1649,9 +1630,10 @@ async def get_forward_task_node(
         src_chat = await _bot.client.get_chat(src_chat_id)
         dst_chat = await _bot.client.get_chat(dst_chat_id)
     except Exception as e:
-        await client.send_message(
+        await send_html(
+            client,
             message.from_user.id,
-            f"{_t('Invalid chat link')} {e}",
+            render_error_chat_resolve(e),
             reply_to_message_id=message.id,
         )
         logger.exception(f"get chat error: {e}")
@@ -1659,10 +1641,10 @@ async def get_forward_task_node(
 
     me = await client.get_me()
     if dst_chat.id == me.id:
-        # TODO: when bot receive message judge if download
-        await client.send_message(
+        await send_html(
+            client,
             message.from_user.id,
-            _t("Cannot be forwarded to this bot, will cause an infinite loop"),
+            render_error_forward_self(),
             reply_to_message_id=message.id,
         )
         return None
@@ -1671,23 +1653,25 @@ async def get_forward_task_node(
         download_filter = replace_date_time(download_filter)
         res, err = _bot.filter.check_filter(download_filter)
         if not res:
-            await client.send_message(
-                message.from_user.id, err, reply_to_message_id=message.id
+            await send_html(
+                client,
+                message.from_user.id,
+                render_error_filter_syntax(err),
+                reply_to_message_id=message.id,
             )
             return None
 
-    last_reply_message = await client.send_message(
-        message.from_user.id,
-        "Forwarding message, please wait...",
-        reply_to_message_id=message.id,
-    )
+    src_title = getattr(src_chat, "title", None) or getattr(src_chat, "first_name", None) or str(src_chat.id)
+    dst_title = getattr(dst_chat, "title", None) or getattr(dst_chat, "first_name", None) or str(dst_chat.id)
+    set_chat_title(src_chat.id, src_title)
+    set_chat_title(dst_chat.id, dst_title)
 
     node = TaskNode(
         chat_id=src_chat.id,
         from_user_id=message.from_user.id,
         upload_telegram_chat_id=dst_chat_id,
-        reply_message_id=last_reply_message.id,
-        replay_message=last_reply_message.text,
+        reply_message_id=0,
+        replay_message="",
         has_protected_content=src_chat.has_protected_content,
         download_filter=download_filter,
         limit=limit,
@@ -1699,13 +1683,15 @@ async def get_forward_task_node(
         topic_id=topic_id,
         task_id_display=get_storage().next_display_id(),
     )
+    node.source_chat_title = src_title
+    node.dst_chat_title = dst_title
+    node.is_reply_comment = bool(reply_comment)
+    node.reply_chat_id = message.from_user.id
 
     if target_msg_id and reply_comment:
         node.reply_to_message = await _bot.client.get_discussion_message(
             dst_chat_id, target_msg_id
         )
-
-    _bot.add_task_node(node)
 
     node.upload_user = _bot.client
     if not dst_chat.type is pyrogram.enums.ChatType.BOT:
@@ -1713,14 +1699,16 @@ async def get_forward_task_node(
         if has_permission:
             node.upload_user = _bot.bot
 
-    if node.upload_user is _bot.client:
-        await client.edit_message_text(
-            message.from_user.id,
-            last_reply_message.id,
-            "Note that the robot may not be in the target group,"
-            " use the user account to forward",
-        )
+    init_phase = TaskPhase.LISTENING if task_type is TaskType.ListenForward else TaskPhase.SCANNING
+    await task_notifier.send_initial_card(
+        _bot.bot,
+        message.from_user.id,
+        node,
+        init_phase,
+        reply_to_message_id=message.id,
+    )
 
+    _bot.add_task_node(node)
     return node
 
 
@@ -1728,24 +1716,12 @@ async def get_forward_task_node(
 async def forward_message_impl(
     client: pyrogram.Client, message: pyrogram.types.Message, reply_comment: bool
 ):
-    """
-    Forward message
-    """
+    """执行转发命令（/forward 与 /forward_to_comments）。"""
+    cmd_name = "forward_to_comments" if reply_comment else "forward"
 
-    async def report_error(client: pyrogram.Client, message: pyrogram.types.Message):
-        """Report error"""
-
-        await client.send_message(
-            message.from_user.id,
-            f"{_t('Invalid command format')}."
-            f"{_t('Please use')} "
-            "/forward https://t.me/c/src_chat https://t.me/c/dst_chat "
-            f"1 400 `[`{_t('Filter')}`]`\n",
-        )
-
-    args = message.text.split(maxsplit=5)
+    args = (message.text or "").split(maxsplit=5)
     if len(args) < 5:
-        await report_error(client, message)
+        await send_html(client, message.from_user.id, render_error_forward_usage(cmd_name))
         return
 
     src_chat_link = args[1]
@@ -1755,7 +1731,7 @@ async def forward_message_impl(
         offset_id = int(args[3])
         end_offset_id = int(args[4])
     except Exception:
-        await report_error(client, message)
+        await send_html(client, message.from_user.id, render_error_forward_usage(cmd_name))
         return
 
     download_filter = args[5] if len(args) > 5 else None
@@ -1787,29 +1763,44 @@ async def forward_message_impl(
             download_filter=download_filter,
             from_user_id=message.from_user.id,
             task_type="forward",
-            extra_data={"dst_chat_id": node.upload_telegram_chat_id, "dst_chat_link": dst_chat_link, "task_id_display": node.task_id_display},
+            extra_data={
+                "dst_chat_id": node.upload_telegram_chat_id,
+                "dst_chat_link": dst_chat_link,
+                "dst_chat_title": node.dst_chat_title,
+                "source_chat_title": node.source_chat_title,
+                "task_id_display": node.task_id_display,
+                "reply_message_id": node.reply_message_id,
+                "reply_chat_id": node.reply_chat_id,
+            },
             download_state="downloading",
         )
     except Exception as save_err:
         logger.error(f"forward_message_impl: save_task failed for task={node.task_id}: {save_err}")
         _bot.remove_task_node(node.task_id)
-        await client.edit_message_text(
-            message.from_user.id,
-            node.reply_message_id,
-            f"❌ 转发任务持久化失败：{save_err}",
-        )
+        if node.reply_message_id:
+            await edit_html(
+                _bot.bot,
+                message.from_user.id,
+                node.reply_message_id,
+                render_storage_error(save_err),
+                reply_markup=None,
+            )
         return
     if not saved_ok:
         logger.warning(f"forward_message_impl: save_task refused task={node.task_id}")
         _bot.remove_task_node(node.task_id)
-        await client.edit_message_text(
-            message.from_user.id,
-            node.reply_message_id,
-            "⚠️ 转发任务创建失败（任务冲突或重复）",
-        )
+        if node.reply_message_id:
+            await edit_html(
+                _bot.bot,
+                message.from_user.id,
+                node.reply_message_id,
+                render_duplicate_task(),
+                reply_markup=None,
+            )
         return
 
     if not node.has_protected_content:
+        node.is_running = True
         forward_failed = False
         try:
             async for item in get_chat_history_v2(  # type: ignore
@@ -1820,29 +1811,40 @@ async def forward_message_impl(
                 offset_id=offset_id,
                 reverse=True,
             ):
-                await forward_normal_content(client, node, item)
+                if node.is_stop_transmission:
+                    break
+                await forward_normal_content(_bot.bot, node, item)
                 # Update progress for crash recovery
                 update_task_progress(node.task_id, item.id)
                 if node.is_stop_transmission:
-                    await client.edit_message_text(
-                        message.from_user.id,
-                        node.reply_message_id,
-                        f"{_t('Stop Forward')}",
-                    )
                     break
         except Exception as e:
             forward_failed = True
-            await client.edit_message_text(
-                message.from_user.id,
-                node.reply_message_id,
-                f"{_t('Error forwarding message')} {e}",
-            )
+            node.error_summary = str(e)
+            logger.exception(f"forward_message_impl error for task {node.task_id_display}: {e}")
         finally:
-            await report_bot_status(client, node, immediate_reply=True)
-            # Only mark as stopped if forward threw an exception
+            # 按精确终态刷新一次，避免 finally 覆盖错误或停止文案
             if forward_failed:
+                await task_notifier.refresh_task_card(
+                    node, force=True, force_phase=TaskPhase.FAILED, bot=_bot.bot
+                )
                 node.stop_transmission()
+            elif node.is_stop_transmission:
+                await task_notifier.refresh_task_card(
+                    node, force=True, force_phase=TaskPhase.CANCELLED, bot=_bot.bot
+                )
+            else:
+                done_total = (
+                    node.success_forward_task
+                    + node.failed_forward_task
+                    + node.skip_forward_task
+                )
+                final_phase = TaskPhase.EMPTY if done_total == 0 else TaskPhase.COMPLETED
+                await task_notifier.refresh_task_card(
+                    node, force=True, force_phase=final_phase, bot=_bot.bot
+                )
             complete_task(node.task_id)
+            _bot.remove_task_node(node.task_id)
     else:
         await forward_msg(node, offset_id)
         complete_task(node.task_id)
@@ -1925,6 +1927,58 @@ def _get_consume_claim_lock() -> asyncio.Lock:
     return _consume_claim_lock
 
 
+async def _notify_pending_terminal(
+    *,
+    task_id,
+    display_id: str,
+    chat_id,
+    msg_id,
+    from_user_id,
+    extra: dict,
+    phase: TaskPhase,
+    error_message: str = "",
+    source_link: str = "",
+    file_name: str = "",
+):
+    """补齐 pending 消费黑洞路径的终态卡片（失败/取消），避免旧消息永久停留在排队中。"""
+    if not _bot or not _bot.bot:
+        return
+    try:
+        node = _bot.find_task_node(task_id) or _bot.find_task_node(display_id)
+        if node is None:
+            reply_msg_id = int((extra or {}).get("reply_message_id") or 0)
+            reply_chat_id = (extra or {}).get("reply_chat_id") or from_user_id
+            if not reply_msg_id and not reply_chat_id:
+                return
+            node = TaskNode(
+                chat_id=chat_id or 0,
+                from_user_id=from_user_id or reply_chat_id or 0,
+                reply_message_id=reply_msg_id,
+                limit=1,
+                bot=_bot.bot,
+                task_id=task_id,
+                task_id_display=display_id,
+            )
+            node.reply_chat_id = reply_chat_id or 0
+            node.source_chat_id = (extra or {}).get("source_chat_id", 0) or chat_id or 0
+            node.source_message_id = (extra or {}).get("source_message_id", 0) or msg_id or 0
+            node.source_chat_title = (extra or {}).get("source_chat_title", "") or (extra or {}).get("chat_title", "") or ""
+        if file_name and not node.current_file_name:
+            node.current_file_name = file_name
+        if error_message:
+            node.error_summary = error_message
+        if phase is TaskPhase.CANCELLED:
+            node.is_stop_transmission = True
+        elif phase is TaskPhase.FAILED:
+            node.failed_download_task = max(getattr(node, "failed_download_task", 0), 1)
+        await task_notifier.refresh_task_card(
+            node, force=True, force_phase=phase, bot=_bot.bot
+        )
+        _bot.remove_task_node(node.task_id)
+    except Exception as e:
+        logger.debug(f"_notify_pending_terminal failed for task {task_id}: {e}")
+
+
 async def _consume_one_pending():
     """Consume exactly one pending task via StorageBackend.claim_next_pending().
     Single-shot, no loop. Atomically claims pending -> fetching, releases back to
@@ -1994,7 +2048,6 @@ async def _consume_one_pending():
             )
             terminal_failed = True
             try:
-                from module.download_stat import add_failed_download
                 await asyncio.to_thread(
                     add_failed_download,
                     chat_id=chat_id or 0,
@@ -2013,6 +2066,18 @@ async def _consume_one_pending():
                 await asyncio.to_thread(remove_task, task_id)
             except Exception:
                 pass
+            await _notify_pending_terminal(
+                task_id=task_id,
+                display_id=display_id,
+                chat_id=chat_id,
+                msg_id=msg_id,
+                from_user_id=from_user_id,
+                extra=extra,
+                phase=TaskPhase.FAILED,
+                error_message="无效任务记录（缺少 chat_id 或 message_id）",
+                source_link=claimed.source_link or "",
+                file_name=claimed.file_name or "",
+            )
             cleanup_pending_task_memory(task_id)
             return
 
@@ -2088,13 +2153,13 @@ async def _consume_one_pending():
                     )
                     if from_user_id and _bot and _bot.bot:
                         try:
-                            notify_text = (
-                                f"⏸️ TG 限速暂停\n"
-                                f"需要等待 {wait_val} 秒\n"
-                                f"任务: {display_id} 保持待执行\n"
-                                f"原因: FloodWait (get_messages)"
+                            target_uid = extra.get("reply_chat_id") or int(from_user_id)
+                            await throttle_notifier.notify_flood_wait(
+                                _bot.bot,
+                                target_uid,
+                                wait_val,
+                                scope_hint=f"任务 #{display_id}（等待队列）",
                             )
-                            await _bot.bot.send_message(int(from_user_id), notify_text)
                         except Exception:
                             pass
                     return
@@ -2139,7 +2204,6 @@ async def _consume_one_pending():
                     logger.warning(f"Pending consumer: get_messages failed for chat {cid} msg {msg_id}: {e}, moving to failed")
                     terminal_failed = True
                     try:
-                        from module.download_stat import add_failed_download
                         await asyncio.to_thread(
                             add_failed_download,
                             chat_id=cid,
@@ -2155,19 +2219,29 @@ async def _consume_one_pending():
                     except Exception:
                         pass
                     await asyncio.to_thread(remove_task, task_id)
+                    await _notify_pending_terminal(
+                        task_id=task_id,
+                        display_id=display_id,
+                        chat_id=cid,
+                        msg_id=msg_id,
+                        from_user_id=from_user_id,
+                        extra=extra,
+                        phase=TaskPhase.FAILED,
+                        error_message=f"获取消息失败: {e}",
+                        source_link=claimed.source_link or "",
+                    )
                     cleanup_pending_task_memory(task_id)
                     return
             if not msg or msg.empty:
                 logger.warning(f"Pending consumer: msg {msg_id} not found in chat {cid}, moving to failed")
                 terminal_failed = True
+                source_link = claimed.source_link or ""
+                if not source_link and (claimed.source_chat_id or extra.get("source_chat_id")) and (claimed.source_message_id or extra.get("source_message_id")):
+                    sid = claimed.source_chat_id or extra["source_chat_id"]
+                    smid = claimed.source_message_id or extra["source_message_id"]
+                    link_id = str(sid)[4:] if str(sid).startswith("-100") else str(sid)
+                    source_link = f"https://t.me/c/{link_id}/{smid}"
                 try:
-                    from module.download_stat import add_failed_download
-                    source_link = claimed.source_link or ""
-                    if not source_link and (claimed.source_chat_id or extra.get("source_chat_id")) and (claimed.source_message_id or extra.get("source_message_id")):
-                        sid = claimed.source_chat_id or extra["source_chat_id"]
-                        smid = claimed.source_message_id or extra["source_message_id"]
-                        link_id = str(sid)[4:] if str(sid).startswith("-100") else str(sid)
-                        source_link = f"https://t.me/c/{link_id}/{smid}"
                     await asyncio.to_thread(
                         add_failed_download,
                         chat_id=cid,
@@ -2183,6 +2257,17 @@ async def _consume_one_pending():
                 except Exception:
                     pass
                 await asyncio.to_thread(remove_task, task_id)
+                await _notify_pending_terminal(
+                    task_id=task_id,
+                    display_id=display_id,
+                    chat_id=cid,
+                    msg_id=msg_id,
+                    from_user_id=from_user_id,
+                    extra=extra,
+                    phase=TaskPhase.FAILED,
+                    error_message="消息不存在或已被删除",
+                    source_link=source_link,
+                )
                 cleanup_pending_task_memory(task_id)
                 return
             _pending_timeout_counts.pop(task_id, None)
@@ -2211,45 +2296,93 @@ async def _consume_one_pending():
                     )
                 except Exception:
                     pass
+            await _notify_pending_terminal(
+                task_id=task_id,
+                display_id=display_id,
+                chat_id=cid,
+                msg_id=msg_id,
+                from_user_id=from_user_id,
+                extra=extra,
+                phase=TaskPhase.CANCELLED,
+            )
             cleanup_pending_task_memory(task_id)
             return
 
         node = _bot.task_node.get(int(task_id)) if str(task_id).isdigit() else _bot.task_node.get(task_id)
+        saved_reply_msg_id = int(extra.get("reply_message_id") or 0)
+        saved_reply_chat_id = extra.get("reply_chat_id") or from_user_id or cid
         if not node:
-            from module.app import TaskNode
             node = TaskNode(
                 chat_id=cid,
                 from_user_id=from_user_id or cid,
-                reply_message_id=0,
+                reply_message_id=saved_reply_msg_id,
                 limit=1,
                 bot=_bot.bot,
                 task_id=task_id,
                 task_id_display=display_id,
             )
-            node.source_chat_id = claimed.source_chat_id or extra.get("source_chat_id", 0) or 0
-            node.source_message_id = claimed.source_message_id or extra.get("source_message_id", 0) or 0
-            node.source_chat_title = claimed.chat_title or extra.get("source_chat_title", "") or ""
+            node.reply_chat_id = saved_reply_chat_id
+            node.source_chat_id = claimed.source_chat_id or extra.get("source_chat_id", 0) or cid
+            node.source_message_id = claimed.source_message_id or extra.get("source_message_id", 0) or int(msg_id)
+            node.source_chat_title = (
+                getattr(getattr(msg, "chat", None), "title", "")
+                or claimed.chat_title
+                or extra.get("source_chat_title", "")
+                or extra.get("chat_title", "")
+                or ""
+            )
             _bot.add_task_node(node)
+        else:
+            if not node.reply_message_id and saved_reply_msg_id:
+                node.reply_message_id = saved_reply_msg_id
+            if not node.reply_chat_id and saved_reply_chat_id:
+                node.reply_chat_id = saved_reply_chat_id
+            if not node.source_chat_title:
+                node.source_chat_title = (
+                    getattr(getattr(msg, "chat", None), "title", "")
+                    or claimed.chat_title
+                    or extra.get("source_chat_title", "")
+                    or ""
+                )
 
         _bot._in_queue.add(task_id)
         in_queue_added = True
         node.is_running = True
 
-        if from_user_id and _bot and _bot.bot and not node.reply_message_id:
-            try:
-                chat_name = getattr(msg.chat, "title", str(cid))
-                notify_text = (
-                    "📥 待下载任务开始下载\n"
-                    f"消息: {msg_id}\n"
-                    f"任务: {node.task_id_display}\n"
-                    f"群组: {chat_name}"
-                )
-                recovery_msg = await _bot.bot.send_message(int(from_user_id), notify_text)
-                node.reply_message_id = recovery_msg.id
-                node.last_edit_msg = ""
-                node.last_progress_pct = -1
-            except Exception as e:
-                logger.warning(f"Pending consumer notification failed: {e}")
+        # 重启恢复优先复用已持久化的原任务卡；仅旧任务缺少 reply_message_id 时降级发新卡并回写存储
+        if _bot and _bot.bot:
+            target_chat = node.reply_chat_id or from_user_id
+            if node.reply_message_id:
+                try:
+                    await task_notifier.refresh_task_card(
+                        node, force=True, force_phase=TaskPhase.RUNNING, bot=_bot.bot
+                    )
+                except Exception as e:
+                    logger.debug(f"Pending consumer reuse card refresh failed: {e}")
+            elif target_chat:
+                try:
+                    sent_card = await task_notifier.send_initial_card(
+                        _bot.bot,
+                        target_chat,
+                        node,
+                        TaskPhase.RUNNING,
+                    )
+                    if sent_card is not None and node.reply_message_id:
+                        upd_extra = getattr(storage, "update_extra_data", None)
+                        if callable(upd_extra):
+                            try:
+                                await asyncio.to_thread(
+                                    upd_extra,
+                                    task_id,
+                                    {
+                                        "reply_message_id": node.reply_message_id,
+                                        "reply_chat_id": node.reply_chat_id,
+                                    },
+                                )
+                            except Exception as ue:
+                                logger.debug(f"Failed to persist fallback reply_message_id: {ue}")
+                except Exception as e:
+                    logger.warning(f"Pending consumer notification failed: {e}")
 
         if (
             is_task_cancelled(f"{cid}_{msg_id}")
@@ -2268,6 +2401,15 @@ async def _consume_one_pending():
                 )
             except Exception:
                 pass
+            await _notify_pending_terminal(
+                task_id=task_id,
+                display_id=display_id,
+                chat_id=cid,
+                msg_id=msg_id,
+                from_user_id=from_user_id,
+                extra=extra,
+                phase=TaskPhase.CANCELLED,
+            )
             cleanup_pending_task_memory(task_id)
             return
 
@@ -2296,6 +2438,17 @@ async def _consume_one_pending():
                 except Exception:
                     pass
                 await asyncio.to_thread(remove_task, task_id)
+                await _notify_pending_terminal(
+                    task_id=task_id,
+                    display_id=display_id,
+                    chat_id=cid,
+                    msg_id=msg_id,
+                    from_user_id=from_user_id,
+                    extra=extra,
+                    phase=TaskPhase.FAILED,
+                    error_message="消息不存在或已被删除",
+                    source_link=claimed.source_link or "",
+                )
                 cleanup_pending_task_memory(task_id)
             return
 
@@ -2315,6 +2468,15 @@ async def _consume_one_pending():
                 )
             except Exception:
                 pass
+            await _notify_pending_terminal(
+                task_id=task_id,
+                display_id=display_id,
+                chat_id=cid,
+                msg_id=msg_id,
+                from_user_id=from_user_id,
+                extra=extra,
+                phase=TaskPhase.CANCELLED,
+            )
             cleanup_pending_task_memory(task_id)
             return
 
@@ -2376,16 +2538,14 @@ async def _pending_consumer_loop():
 async def set_listen_forward_msg(
     client: pyrogram.Client, message: pyrogram.types.Message
 ):
-    """
-    Set the chat to listen for forwarded messages.
-    """
-    args = message.text.split(maxsplit=3)
+    """开启实时监听转发。"""
+    args = (message.text or "").split(maxsplit=3)
 
     if len(args) < 3:
-        await client.send_message(
+        await send_html(
+            client,
             message.from_user.id,
-            f"{_t('Invalid command format')}. {_t('Please use')} /listen_forward "
-            f"https://t.me/c/src_chat https://t.me/c/dst_chat [{_t('Filter')}]\n",
+            render_error_forward_usage("listen_forward"),
         )
         return
 
@@ -2406,7 +2566,16 @@ async def set_listen_forward_msg(
         return
 
     if node.chat_id in _bot.listen_forward_chat:
-        _bot.remove_task_node(_bot.listen_forward_chat[node.chat_id].task_id)
+        old_node = _bot.listen_forward_chat[node.chat_id]
+        old_node.is_running = False
+        old_node.stop_transmission()
+        try:
+            await task_notifier.refresh_task_card(
+                old_node, force=True, force_phase=TaskPhase.CANCELLED, bot=_bot.bot or client
+            )
+        except Exception as e:
+            logger.debug(f"Failed to refresh replaced listen_forward card: {e}")
+        _bot.remove_task_node(old_node.task_id)
 
     node.is_running = True
     _bot.listen_forward_chat[node.chat_id] = node
@@ -2415,108 +2584,597 @@ async def set_listen_forward_msg(
     _bot._register_listen_handler()
 
 
-async def stop(client: pyrogram.Client, message: pyrogram.types.Message):
-    """Stops listening for forwarded messages."""
-
-    await client.send_message(
-        message.chat.id,
-        _t("Please select:"),
-        reply_markup=InlineKeyboardMarkup(
-            [
-                [
-                    InlineKeyboardButton(
-                        _t("Stop Download"), callback_data="stop_download"
-                    ),
-                    InlineKeyboardButton(
-                        _t("Stop Forward"), callback_data="stop_forward"
-                    ),
-                ],
-                [  # Second row
-                    InlineKeyboardButton(
-                        _t("Stop Listen Forward"), callback_data="stop_listen_forward"
-                    )
-                ],
-            ]
-        ),
+def _is_node_terminal(node: Optional[TaskNode]) -> bool:
+    """判断任务节点是否已进入终态（已发终态通知或非监听任务已完成）。"""
+    if node is None:
+        return True
+    return bool(
+        getattr(node, "final_notified", False)
+        or (node.task_type is not TaskType.ListenForward and node.is_finish())
     )
 
 
-async def stop_task(
-    client: pyrogram.Client,
-    query: pyrogram.types.CallbackQuery,
-    queryHandler: str,
-    task_type: TaskType,
-):
-    """Stop task"""
-    try:
-        await query.answer()
-    except Exception:
-        pass
-    if query.data == queryHandler:
-        buttons: List[InlineKeyboardButton] = []
-        temp_buttons: List[InlineKeyboardButton] = []
-        for key, value in _bot.task_node.copy().items():
-            if not value.is_finish() and value.task_type is task_type:
-                if len(temp_buttons) == 3:
-                    buttons.append(temp_buttons)
-                    temp_buttons = []
-                temp_buttons.append(
-                    InlineKeyboardButton(
-                        f"{key}", callback_data=f"{queryHandler} task {key}"
-                    )
-                )
-        if temp_buttons:
-            buttons.append(temp_buttons)
+def _build_light_node_from_record(
+    rec: Any,
+    *,
+    bot: Any = None,
+    fallback_reply_mid: int = 0,
+    fallback_reply_cid: Any = 0,
+) -> Optional[TaskNode]:
+    """从存储 TaskRecord 重建轻量 TaskNode，保留批量/转发类型、msg_limit=0 与目标群路由信息。"""
+    if rec is None:
+        return None
+    extra = dict(getattr(rec, "extra_data", None) or {})
+    reply_mid = int(extra.get("reply_message_id") or 0) or int(fallback_reply_mid or 0)
+    reply_cid = extra.get("reply_chat_id") or getattr(rec, "from_user_id", 0) or fallback_reply_cid
+    if not reply_mid or not reply_cid:
+        return None
 
-        if buttons:
-            buttons.insert(
-                0,
-                [
-                    InlineKeyboardButton(
-                        _t("all"), callback_data=f"{queryHandler} task all"
-                    )
-                ],
+    rec_task_type = str(getattr(rec, "task_type", "") or "")
+    rec_status = str(getattr(rec, "status", "") or "")
+    eff_tid = getattr(rec, "effective_task_id", None)
+    disp_id = getattr(rec, "display_id", "") or str(eff_tid if eff_tid is not None else "")
+
+    if rec_task_type in ("batch_download", "forward"):
+        node_limit = int(getattr(rec, "msg_limit", 0) or 0)
+    else:
+        node_limit = int(getattr(rec, "msg_limit", 0) or 1)
+
+    node_kwargs: Dict[str, Any] = {
+        "chat_id": getattr(rec, "chat_id", 0),
+        "from_user_id": getattr(rec, "from_user_id", 0) or reply_cid,
+        "reply_message_id": reply_mid,
+        "limit": node_limit,
+        "bot": bot,
+        "task_id": eff_tid,
+        "task_id_display": disp_id,
+    }
+    if rec_task_type == "forward":
+        node_kwargs["task_type"] = TaskType.Forward
+        dst_chat_id = extra.get("dst_chat_id")
+        if dst_chat_id not in (None, ""):
+            node_kwargs["upload_telegram_chat_id"] = dst_chat_id
+    elif rec_task_type == "listen_forward":
+        node_kwargs["task_type"] = TaskType.ListenForward
+        dst_chat_id = extra.get("dst_chat_id")
+        if dst_chat_id not in (None, ""):
+            node_kwargs["upload_telegram_chat_id"] = dst_chat_id
+
+    node = TaskNode(**node_kwargs)
+    node.reply_chat_id = reply_cid
+    node.source_chat_id = (
+        getattr(rec, "source_chat_id", None)
+        or extra.get("source_chat_id")
+        or getattr(rec, "chat_id", 0)
+    )
+    node.source_message_id = (
+        getattr(rec, "source_message_id", None)
+        or getattr(rec, "message_id", None)
+        or extra.get("source_message_id")
+        or extra.get("message_id")
+        or 0
+    )
+    node.source_chat_title = (
+        getattr(rec, "chat_title", "")
+        or extra.get("source_chat_title", "")
+        or extra.get("chat_title", "")
+        or ""
+    )
+    if rec_task_type in ("forward", "listen_forward"):
+        node.dst_chat_title = str(extra.get("dst_chat_title", "") or "")
+    node.current_file_name = getattr(rec, "file_name", "") or extra.get("filename", "") or ""
+    node.start_offset_id = int(getattr(rec, "start_offset_id", 0) or 0)
+    node.end_offset_id = int(getattr(rec, "end_offset_id", 0) or 0)
+    if rec_status in ("fetching", "downloading"):
+        node.phase = TaskPhase.RUNNING.value
+    else:
+        node.phase = TaskPhase.QUEUED.value
+    return node
+
+
+async def _cancel_or_stop_node_and_refresh(node: TaskNode) -> bool:
+    """统一停止单个活跃节点、清理待执行/监听状态并立即更新其 Telegram 任务卡。"""
+    if _is_node_terminal(node):
+        return False
+
+    tid = node.task_id
+    node.stop_transmission()
+    _bot.stop_task(str(tid))
+    if node.task_type is TaskType.ListenForward:
+        await task_notifier.refresh_task_card(
+            node, force=True, force_phase=TaskPhase.CANCELLED, bot=_bot.bot
+        )
+        _bot.remove_task_node(tid)
+        return True
+
+    if node.total_task > 0:
+        # 已有下载条目：先记录未完成项为“手动终止”并移除其活跃进度，绝不误删已完成历史
+        _cleanup_stopped_task(node)
+        try:
+            storage = get_storage()
+            await asyncio.to_thread(
+                storage.delete_task,
+                str(tid),
+                allowed_statuses=("pending", "fetching", "interrupted"),
             )
-            await client.edit_message_text(
-                query.message.chat.id,
-                query.message.id,
-                f"{_t('Stop')} {_t(task_type.name)}...",
-                reply_markup=InlineKeyboardMarkup(buttons),
-            )
-        else:
-            await client.edit_message_text(
-                query.message.chat.id,
-                query.message.id,
-                f"{_t('No Task')}",
+        except Exception:
+            pass
+        if node.limit == 1 and getattr(node, "chat_id", 0) and getattr(node, "source_message_id", 0):
+            # 若仍存在未完成占位条目则清理，不删除 completed 历史
+            _delete_download_progress(
+                f"{node.chat_id}_{node.source_message_id}",
+                allowed_statuses=("pending", "fetching", "downloading"),
             )
     else:
-        task_id = query.data.split(" ")[2]
-        await client.edit_message_text(
-            query.message.chat.id,
-            query.message.id,
-            f"{_t('Stop')} {_t(task_type.name)}...",
+        # 未开始下载的排队占位任务：直接清理待执行记录与未完成占位，不动已完成历史
+        try:
+            storage = get_storage()
+            await asyncio.to_thread(
+                storage.delete_task,
+                str(tid),
+                allowed_statuses=("pending", "fetching", "interrupted"),
+            )
+        except Exception:
+            pass
+        if node.limit == 1 and getattr(node, "chat_id", 0) and getattr(node, "source_message_id", 0):
+            _delete_download_progress(
+                f"{node.chat_id}_{node.source_message_id}",
+                allowed_statuses=("pending", "fetching", "downloading"),
+            )
+
+    await task_notifier.refresh_task_card(
+        node, force=True, force_phase=TaskPhase.CANCELLED, bot=_bot.bot
+    )
+    if node.total_task == 0:
+        complete_task(tid)
+        _bot.remove_task_node(tid)
+    return True
+
+
+_ACTIVE_SYNC_STATUSES = ("pending", "fetching", "downloading", "interrupted")
+
+
+async def sync_task_card_for_webui(action: str, identifier, *, fallback_rec=None) -> None:
+    """由 WebUI 跨线程调度到主事件循环，实时同步 Telegram 任务卡状态（P1）。"""
+    if not _bot or not _bot.bot or identifier in (None, ""):
+        return
+    try:
+        is_delete_action = action in ("delete", "cancel", "remove_pending")
+        if is_delete_action and fallback_rec is not None:
+            rec_status = str(getattr(fallback_rec, "status", "") or "")
+            if rec_status not in _ACTIVE_SYNC_STATUSES:
+                return
+
+        node = _bot.find_task_node(identifier)
+        if node is not None and is_delete_action:
+            if getattr(node, "final_notified", False) or (
+                node.task_type is not TaskType.ListenForward and node.is_finish()
+            ):
+                return
+
+        fallback_reply_mid = 0
+        fallback_reply_cid: Any = 0
+        if node is not None and action == "retry_queued" and _is_node_terminal(node):
+            # PG 重试会原地复用同一 task_id；若旧终态节点仍在内存，必须先取消其终态补偿并移除，
+            # 再基于 fallback_rec 重建全新轻量节点，避免 update_reply_message 误判 is_finish() 删除新 pending 任务。
+            fallback_reply_mid = int(getattr(node, "reply_message_id", 0) or 0)
+            fallback_reply_cid = getattr(node, "reply_chat_id", 0) or getattr(node, "from_user_id", 0)
+            task_notifier.cancel_pending_final(node.task_id)
+            _bot.remove_task_node(node.task_id)
+            node = None
+
+        if node is None:
+            # 待执行任务可能仅在存储中（如重启恢复后未加载 TaskNode），优先用预读快照或查存储
+            rec = fallback_rec
+            if rec is None:
+                allowed = _ACTIVE_SYNC_STATUSES if is_delete_action else None
+                rec = await asyncio.to_thread(
+                    get_storage().find_task, str(identifier), allowed_statuses=allowed
+                )
+            if rec is not None:
+                rec_status = str(getattr(rec, "status", "") or "")
+                if is_delete_action and rec_status not in _ACTIVE_SYNC_STATUSES:
+                    return
+                node = _build_light_node_from_record(
+                    rec,
+                    bot=_bot.bot,
+                    fallback_reply_mid=fallback_reply_mid,
+                    fallback_reply_cid=fallback_reply_cid,
+                )
+        if node is None:
+            return
+
+        if action == "pause":
+            await task_notifier.refresh_task_card(
+                node, force=True, force_phase=TaskPhase.PAUSED, is_paused=True, bot=_bot.bot
+            )
+        elif action == "resume":
+            await task_notifier.refresh_task_card(
+                node, force=True, force_phase=None, is_paused=False, bot=_bot.bot
+            )
+        elif action == "retry_queued":
+            task_notifier.reset_for_retry(node)
+            await task_notifier.refresh_task_card(
+                node, force=True, force_phase=TaskPhase.QUEUED, bot=_bot.bot
+            )
+        elif is_delete_action:
+            node.stop_transmission()
+            await task_notifier.refresh_task_card(
+                node, force=True, force_phase=TaskPhase.CANCELLED, bot=_bot.bot
+            )
+            if action == "remove_pending":
+                _bot.remove_task_node(node.task_id)
+    except Exception as e:
+        logger.debug(f"sync_task_card_for_webui({action}, {identifier}) failed: {e}")
+
+
+def schedule_webui_card_sync(action: str, identifier, *, fallback_rec=None) -> bool:
+    """线程安全投递：从 Flask 线程异步刷新对应 Telegram 任务卡。"""
+    def _kick():
+        try:
+            _spawn_bg_task(
+                sync_task_card_for_webui(action, identifier, fallback_rec=fallback_rec)
+            )
+        except Exception:
+            pass
+
+    try:
+        return runtime.call_soon_threadsafe(_kick)
+    except Exception:
+        return False
+
+
+async def stop(client: pyrogram.Client, message: pyrogram.types.Message):
+    """发送精简 /stop 面板（直接展示活跃任务 #display_id 与文件/群名）。"""
+    active = _bot.get_active_tasks()
+    text, markup = build_stop_panel(active)
+    await send_html(client, message.chat.id, text, reply_markup=markup)
+
+
+async def _safe_answer_query(query: pyrogram.types.CallbackQuery, text: str = ""):
+    try:
+        await query.answer(text)
+    except Exception:
+        pass
+
+
+async def _clear_query_keyboard(client: pyrogram.Client, query: pyrogram.types.CallbackQuery):
+    try:
+        msg = getattr(query, "message", None)
+        if msg is not None and getattr(msg, "chat", None) is not None:
+            await client.edit_message_reply_markup(msg.chat.id, msg.id, reply_markup=None)
+    except Exception:
+        pass
+
+
+async def _handle_card_retry_callback(
+    client: pyrogram.Client, query: pyrogram.types.CallbackQuery, tid_str: str
+):
+    """处理单文件失败卡上的 [🔄 重试] 按钮：复用原任务卡并防连点。"""
+    msg = getattr(query, "message", None)
+    card_msg_id = getattr(msg, "id", 0) if msg else 0
+    card_chat_id = getattr(getattr(msg, "chat", None), "id", 0) if msg else 0
+
+    storage = get_storage()
+    # 先尝试按内部 task_id、display_id 或原 node 查找对应失败记录
+    candidates = [tid_str]
+    existing_node = _bot.find_task_node(tid_str)
+    if existing_node is not None:
+        if getattr(existing_node, "task_id_display", ""):
+            candidates.append(str(existing_node.task_id_display))
+        if getattr(existing_node, "chat_id", 0) and getattr(existing_node, "source_message_id", 0):
+            candidates.append(f"{existing_node.chat_id}_{existing_node.source_message_id}")
+
+    retried = None
+    for cand in candidates:
+        retried = await asyncio.to_thread(storage.retry_failed, cand)
+        if retried is not None:
+            break
+
+    if retried is None:
+        await _safe_answer_query(query, notify_text("toast_retry_unavailable"))
+        # 连续双击失败卡重试时，若该 card_msg_id 已被刚创建的活跃 TaskNode 接管，绝不清空其键盘
+        has_active_bound = bool(card_msg_id) and any(
+            getattr(n, "reply_message_id", 0) == card_msg_id
+            and not getattr(n, "final_notified", False)
+            and not getattr(n, "is_stop_transmission", False)
+            for n in list(_bot.task_node.values())
         )
-        _bot.stop_task(task_id)
+        if not has_active_bound:
+            await _clear_query_keyboard(client, query)
+        return
+
+    new_tid = retried.effective_task_id
+    new_did = retried.display_id or str(new_tid)
+    if existing_node is not None:
+        task_notifier.cancel_pending_final(existing_node.task_id)
+        _bot.remove_task_node(existing_node.task_id)
+    # 持久化原卡 message_id / chat_id 到 extra_data，重启也能复用同一张卡
+    if card_msg_id and card_chat_id:
+        upd_extra = getattr(storage, "update_extra_data", None)
+        if callable(upd_extra):
+            try:
+                await asyncio.to_thread(
+                    upd_extra,
+                    new_tid,
+                    {"reply_message_id": card_msg_id, "reply_chat_id": card_chat_id},
+                )
+            except Exception:
+                pass
+
+    clear_cancelled_task(
+        retried.composite_key,
+        str(new_tid),
+        str(new_did),
+        tid_str,
+    )
+
+    # 绑定同一张任务卡并立即刷新为“重试排队中”，避免重复点击
+    node = TaskNode(
+        chat_id=retried.chat_id,
+        from_user_id=retried.from_user_id or card_chat_id,
+        reply_message_id=card_msg_id,
+        limit=1,
+        bot=_bot.bot or client,
+        task_id=new_tid,
+        task_id_display=new_did,
+    )
+    node.reply_chat_id = card_chat_id or retried.from_user_id or 0
+    node.source_chat_id = retried.source_chat_id or retried.chat_id
+    node.source_message_id = retried.source_message_id or retried.message_id or 0
+    node.source_chat_title = retried.chat_title or ""
+    node.current_file_name = retried.file_name or ""
+    task_notifier.reset_for_retry(node)
+    node.is_running = True
+    _bot.add_task_node(node)
+
+    await _safe_answer_query(query, notify_text("toast_retry_queued"))
+    await task_notifier.refresh_task_card(
+        node, force=True, force_phase=TaskPhase.QUEUED, bot=_bot.bot or client
+    )
 
 
 async def on_query_handler(
     client: pyrogram.Client, query: pyrogram.types.CallbackQuery
 ):
-    """
-    Asynchronous function that handles query callbacks.
+    """统一处理任务卡按钮（t:）、/stop 面板（s:）及旧版本按钮优雅过期提示。"""
+    data = str(getattr(query, "data", "") or "")
+    msg = getattr(query, "message", None)
+    chat_id = getattr(getattr(msg, "chat", None), "id", 0) if msg else 0
+    msg_id = getattr(msg, "id", 0) if msg else 0
 
-    Parameters:
-        client (pyrogram.Client): The Pyrogram client object.
-        query (pyrogram.types.CallbackQuery): The callback query object.
+    # 1. 任务卡轻交互按钮：t:<action>:<task_id>
+    if data.startswith("t:"):
+        parts = data.split(":", 2)
+        if len(parts) != 3:
+            await _safe_answer_query(query, notify_text("toast_invalid_action"))
+            return
+        action, tid_str = parts[1], parts[2]
 
-    Returns:
-        None
-    """
+        if action == "retry":
+            await _handle_card_retry_callback(client, query, tid_str)
+            return
 
-    for it in QueryHandler:
-        queryHandler = QueryHandlerStr.get_str(it.value)
-        if queryHandler in query.data:
-            await stop_task(client, query, queryHandler, TaskType(it.value))
+        node = _bot.find_task_node(tid_str)
+        if node is None and action in ("pause", "resume"):
+            storage = get_storage()
+            rec = await asyncio.to_thread(
+                storage.find_task,
+                tid_str,
+                allowed_statuses=_ACTIVE_SYNC_STATUSES,
+            )
+            if rec is not None:
+                eff_tid = rec.effective_task_id
+                disp_id = rec.display_id or str(eff_tid)
+                if action == "pause":
+                    _pause_download_task(str(eff_tid))
+                    if disp_id and disp_id != str(eff_tid):
+                        _pause_download_task(str(disp_id))
+                    if rec.composite_key:
+                        _pause_download_task(rec.composite_key)
+                    await _safe_answer_query(query, notify_text("toast_paused"))
+                else:
+                    _resume_download_task(str(eff_tid))
+                    if disp_id and disp_id != str(eff_tid):
+                        _resume_download_task(str(disp_id))
+                    if rec.composite_key:
+                        _resume_download_task(rec.composite_key)
+                    await _safe_answer_query(query, notify_text("toast_resumed"))
+                light_node = _build_light_node_from_record(
+                    rec,
+                    bot=_bot.bot or client,
+                    fallback_reply_mid=msg_id,
+                    fallback_reply_cid=chat_id,
+                )
+                if light_node is not None:
+                    if action == "pause":
+                        await task_notifier.refresh_task_card(
+                            light_node,
+                            force=True,
+                            force_phase=TaskPhase.PAUSED,
+                            is_paused=True,
+                            bot=_bot.bot or client,
+                        )
+                    else:
+                        await task_notifier.refresh_task_card(
+                            light_node,
+                            force=True,
+                            force_phase=None,
+                            is_paused=False,
+                            bot=_bot.bot or client,
+                        )
+                return
+
+        if node is None and action in ("cancel", "stop"):
+            storage = get_storage()
+            pending_rec = await asyncio.to_thread(
+                storage.find_task,
+                tid_str,
+                allowed_statuses=("pending", "fetching", "interrupted"),
+            )
+            if pending_rec is not None:
+                eff_tid = pending_rec.effective_task_id
+                disp_id = pending_rec.display_id or str(eff_tid)
+                cancel_keys = [tid_str, str(eff_tid)]
+                if disp_id:
+                    cancel_keys.append(str(disp_id))
+                if pending_rec.composite_key:
+                    cancel_keys.append(pending_rec.composite_key)
+                mark_task_cancelled(*cancel_keys)
+                try:
+                    await asyncio.to_thread(
+                        storage.delete_task,
+                        str(eff_tid),
+                        allowed_statuses=("pending", "fetching", "interrupted"),
+                    )
+                except Exception:
+                    pass
+                cleanup_pending_task_memory(eff_tid)
+                if pending_rec.chat_id and pending_rec.message_id:
+                    _delete_download_progress(
+                        f"{pending_rec.chat_id}_{pending_rec.message_id}",
+                        allowed_statuses=("pending", "fetching", "downloading"),
+                    )
+                await _safe_answer_query(
+                    query,
+                    notify_text("toast_cancelled" if action == "cancel" else "toast_stopped"),
+                )
+                light_node = _build_light_node_from_record(
+                    pending_rec,
+                    bot=_bot.bot or client,
+                    fallback_reply_mid=msg_id,
+                    fallback_reply_cid=chat_id,
+                )
+                if light_node is not None:
+                    light_node.stop_transmission()
+                    await task_notifier.refresh_task_card(
+                        light_node, force=True, force_phase=TaskPhase.CANCELLED, bot=_bot.bot or client
+                    )
+                else:
+                    await _clear_query_keyboard(client, query)
+                return
+
+        if _is_node_terminal(node):
+            await _safe_answer_query(query, notify_text("toast_task_finished"))
+            await _clear_query_keyboard(client, query)
+            return
+
+        if action == "pause":
+            _pause_download_task(str(node.task_id))
+            if node.chat_id and node.source_message_id:
+                _pause_download_task(f"{node.chat_id}_{node.source_message_id}")
+            await _safe_answer_query(query, notify_text("toast_paused"))
+            await task_notifier.refresh_task_card(
+                node, force=True, force_phase=TaskPhase.PAUSED, is_paused=True, bot=_bot.bot or client
+            )
+            return
+
+        if action == "resume":
+            _resume_download_task(str(node.task_id))
+            if node.chat_id and node.source_message_id:
+                _resume_download_task(f"{node.chat_id}_{node.source_message_id}")
+            await _safe_answer_query(query, notify_text("toast_resumed"))
+            await task_notifier.refresh_task_card(
+                node, force=True, force_phase=None, is_paused=False, bot=_bot.bot or client
+            )
+            return
+
+        if action in ("cancel", "stop"):
+            await _safe_answer_query(
+                query,
+                notify_text("toast_cancelled" if action == "cancel" else "toast_stopped"),
+            )
+            await _cancel_or_stop_node_and_refresh(node)
+            return
+
+        await _safe_answer_query(query, notify_text("toast_unsupported"))
+        return
+
+    # 2. /stop 面板按钮：s:<action>[:<task_id>]
+    if data.startswith("s:"):
+        parts = data.split(":", 2)
+        action = parts[1] if len(parts) >= 2 else ""
+
+        if action == "close":
+            await _safe_answer_query(query, notify_text("toast_closed"))
+            if chat_id and msg_id:
+                try:
+                    await edit_html(
+                        client, chat_id, msg_id, notify_text("panel_closed_msg"), reply_markup=None
+                    )
+                except Exception:
+                    pass
+            return
+
+        if action == "all":
+            active = _bot.get_active_tasks()
+            text, markup = build_stop_panel(active, confirm_all=True)
+            await _safe_answer_query(query, notify_text("toast_confirm_stop_all"))
+            if chat_id and msg_id:
+                try:
+                    await edit_html(client, chat_id, msg_id, text, reply_markup=markup)
+                except Exception:
+                    pass
+            return
+
+        if action == "back":
+            active = _bot.get_active_tasks()
+            text, markup = build_stop_panel(active, confirm_all=False)
+            await _safe_answer_query(query)
+            if chat_id and msg_id:
+                try:
+                    await edit_html(client, chat_id, msg_id, text, reply_markup=markup)
+                except Exception:
+                    pass
+            return
+
+        if action == "all_ok":
+            active = _bot.get_active_tasks()
+            await _safe_answer_query(query, notify_text("toast_all_stopped"))
+            for node in active:
+                await _cancel_or_stop_node_and_refresh(node)
+            if chat_id and msg_id:
+                try:
+                    await edit_html(
+                        client,
+                        chat_id,
+                        msg_id,
+                        notify_text("panel_all_stopped_msg", n=len(active)),
+                        reply_markup=None,
+                    )
+                except Exception:
+                    pass
+            return
+
+        if action == "one" and len(parts) == 3:
+            tid_str = parts[2]
+            node = _bot.find_task_node(tid_str)
+            if node is not None and not _is_node_terminal(node):
+                await _safe_answer_query(query, notify_text("toast_stopped"))
+                await _cancel_or_stop_node_and_refresh(node)
+            else:
+                await _safe_answer_query(query, notify_text("toast_task_finished"))
+            active = _bot.get_active_tasks()
+            text, markup = build_stop_panel(active, confirm_all=False)
+            if chat_id and msg_id:
+                try:
+                    await edit_html(client, chat_id, msg_id, text, reply_markup=markup)
+                except Exception:
+                    pass
+            return
+
+        await _safe_answer_query(query, notify_text("toast_invalid_action"))
+        return
+
+    # 3. 升级前旧按钮优雅过期兜底（如 stop_download / stop_forward / stop_listen_forward）
+    legacy_prefixes = tuple(QueryHandlerStr.get_str(it.value) for it in QueryHandler)
+    if any(p in data for p in legacy_prefixes):
+        await _safe_answer_query(query, notify_text("toast_btn_expired_stop"))
+        await _clear_query_keyboard(client, query)
+        return
+
+    await _safe_answer_query(query, notify_text("toast_btn_expired"))
+    await _clear_query_keyboard(client, query)
 
 
 async def forward_to_comments(client: pyrogram.Client, message: pyrogram.types.Message):

@@ -11,6 +11,7 @@ to work without any import errors.
 from __future__ import annotations
 
 import datetime as dt
+import json
 import os
 import time
 from pathlib import Path
@@ -781,6 +782,38 @@ class PostgresStorageBackend:
 
         self._exec_with_retry(_op)
 
+    def update_extra_data(self, task_id: Any, updates: Dict[str, Any]) -> None:
+        if not updates:
+            return
+
+        def _op(conn: Any) -> None:
+            with conn.cursor() as cur:
+                ids = self._resolve_matching_ids(
+                    cur,
+                    str(task_id),
+                    allowed_statuses=("pending", "fetching", "downloading", "interrupted"),
+                )
+                if not ids:
+                    return
+                cur.execute(
+                    """
+                    UPDATE tgdown_tasks
+                    SET extra_data = (
+                            CASE
+                                WHEN jsonb_typeof(extra_data) = 'object' THEN extra_data
+                                ELSE '{}'::jsonb
+                            END
+                        ) || %s::jsonb,
+                        updated_at = NOW()
+                    WHERE id = ANY(%s::bigint[])
+                      AND status IN ('pending', 'fetching', 'downloading', 'interrupted')
+                    """,
+                    (json.dumps(updates, ensure_ascii=False), ids),
+                )
+            conn.commit()
+
+        self._exec_with_retry(_op)
+
     def mark_completed(
         self,
         task_id: Optional[Any],
@@ -944,6 +977,8 @@ class PostgresStorageBackend:
         total_size: int = 0,
         source_link: str = "",
         from_user_id: Any = 0,
+        reply_message_id: int = 0,
+        reply_chat_id: Any = 0,
     ) -> None:
         def _op(conn: Any) -> None:
             with conn.cursor() as cur:

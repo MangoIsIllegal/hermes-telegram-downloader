@@ -410,6 +410,85 @@ class StorageContractMixin:
         self.assertEqual(rec2.effective_task_id, t2)
         self.assertEqual(rec3.effective_task_id, t3)
 
+    def test_12_update_extra_data_contract(self):
+        """P0-2 + P2-1: StorageBackend.update_extra_data merges extra_data on active tasks only."""
+        from module.storage.base import StorageBackend
+
+        self.assertTrue(isinstance(self.backend, StorageBackend))
+        self.assertTrue(callable(getattr(self.backend, "update_extra_data", None)))
+
+        tid = self.backend.next_task_id()
+        rec = self.backend.create_task(TaskRecord(
+            id=tid,
+            task_id=tid,
+            display_id="1205-91",
+            task_type="direct",
+            status="pending",
+            chat_id=-100640,
+            message_id=401,
+            created_at=740.0,
+            extra_data={"message_id": 401, "task_id_display": "1205-91"},
+        ))
+        self.assertIsNotNone(rec)
+
+        # Merge by internal id + idempotency
+        self.backend.update_extra_data(tid, {"reply_message_id": 123, "reply_chat_id": 456})
+        self.backend.update_extra_data(tid, {"reply_message_id": 123, "reply_chat_id": 456})
+        found = self.backend.find_task(str(tid), allowed_statuses=("pending",))
+        self.assertIsNotNone(found)
+        self.assertEqual(found.extra_data.get("reply_message_id"), 123)
+        self.assertEqual(found.extra_data.get("reply_chat_id"), 456)
+        self.assertEqual(found.extra_data.get("message_id"), 401)
+
+        # Merge by display_id on active task
+        self.backend.update_extra_data("1205-91", {"source_chat_title": "Test Group"})
+        found2 = self.backend.find_task(str(tid), allowed_statuses=("pending",))
+        self.assertIsNotNone(found2)
+        self.assertEqual(found2.extra_data.get("source_chat_title"), "Test Group")
+        self.assertEqual(found2.extra_data.get("reply_message_id"), 123)
+
+    def test_13_mark_failed_and_retry_preserve_reply_card(self):
+        tid = self.backend.next_task_id()
+        did = self.backend.next_display_id("1206")
+        created = self.backend.create_task(TaskRecord(
+            task_id=tid,
+            display_id=did,
+            task_type="direct",
+            status="pending",
+            chat_id=-100888,
+            message_id=88,
+            from_user_id=9001,
+            extra_data={
+                "message_id": 88,
+                "task_id_display": did,
+                "reply_message_id": 5001,
+                "reply_chat_id": 9001,
+            },
+        ))
+        self.assertIsNotNone(created)
+
+        self.backend.mark_failed(
+            tid,
+            chat_id=-100888,
+            msg_id=88,
+            display_id=did,
+            file_name="clip.mp4",
+            error_message="network reset",
+            from_user_id=9001,
+        )
+        failed_rec = self.backend.find_task(did, allowed_statuses=("failed",))
+        self.assertIsNotNone(failed_rec)
+        self.assertEqual(failed_rec.extra_data.get("reply_message_id"), 5001)
+        self.assertEqual(failed_rec.extra_data.get("reply_chat_id"), 9001)
+        legacy = failed_rec.to_legacy_failed_dict()
+        self.assertEqual(legacy.get("reply_message_id"), 5001)
+        self.assertEqual(legacy.get("reply_chat_id"), 9001)
+
+        retried = self.backend.retry_failed(did)
+        self.assertIsNotNone(retried)
+        self.assertEqual(retried.extra_data.get("reply_message_id"), 5001)
+        self.assertEqual(retried.extra_data.get("reply_chat_id"), 9001)
+
 
 class TestFileBackend(StorageContractMixin, unittest.TestCase):
     """Contract + file-specific tests for FileStorageBackend."""

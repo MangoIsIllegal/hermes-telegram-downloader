@@ -37,7 +37,6 @@ from module.pyrogram_extension import (
     fetch_message,
     get_extension,
     record_download_status,
-    report_bot_download_status,
     set_max_concurrent_transmissions,
     set_meta_data,
     update_cloud_upload_stat,
@@ -537,23 +536,50 @@ async def _get_media_meta(
     return truncate_filename(file_name), truncate_filename(temp_file_name), file_format
 
 
+_bg_notify_tasks: set = set()
+
+
+def _spawn_notify_task(loop, coro):
+    """强引用托管后台通知任务，避免 GC 回收未完成协程。"""
+    task = loop.create_task(coro)
+    _bg_notify_tasks.add(task)
+    task.add_done_callback(_bg_notify_tasks.discard)
+    return task
+
+
 def _move_task_to_failed(node, message, error_message):
-    """移任务到失败列表 + 清理 placeholder + 从 bot_tasks.json 删除。"""
+    """移任务到失败列表 + 清理 placeholder + 补发终态失败卡 + 从 bot_tasks.json 删除。"""
     try:
         from module.download_stat import add_failed_download, delete_download_result_entry as _ddre
+        from module.notify import TaskPhase, task_notifier
         from module.task_store import complete_task as _ct
         if node and node.task_id:
-            msg_id = message.id if message else 0
+            msg_id = message.id if message else getattr(node, "source_message_id", 0)
             source_link = ""
             if getattr(node, 'source_chat_id', 0) and getattr(node, 'source_message_id', 0):
                 sid = node.source_chat_id
                 link_id = str(sid)[4:] if str(sid).startswith("-100") else str(sid)
                 source_link = f"https://t.me/c/{link_id}/{node.source_message_id}"
+            elif message and getattr(message, "chat", None):
+                cid_link = message.chat.id
+                if getattr(message.chat, "username", None):
+                    source_link = f"https://t.me/{message.chat.username}/{msg_id}"
+                else:
+                    link_id = str(cid_link)[4:] if str(cid_link).startswith("-100") else str(cid_link)
+                    source_link = f"https://t.me/c/{link_id}/{msg_id}"
+            node.error_summary = error_message or "下载失败"
+            if msg_id:
+                node.download_status[msg_id] = DownloadStatus.FailedDownload
+            if callable(getattr(node, "stat", None)):
+                node.stat(DownloadStatus.FailedDownload)
+            else:
+                node.total_download_task = getattr(node, "total_download_task", 0) + 1
+                node.failed_download_task = getattr(node, "failed_download_task", 0) + 1
             add_failed_download(
                 chat_id=node.chat_id,
                 msg_id=msg_id,
                 task_id=getattr(node, "task_id_display", str(node.task_id)),
-                file_name="",
+                file_name=getattr(node, "current_file_name", "") or "",
                 error_message=error_message,
                 total_size=0,
                 source_link=source_link,
@@ -561,8 +587,41 @@ def _move_task_to_failed(node, message, error_message):
                 internal_task_id=node.task_id,
             )
             _ddre(node.chat_id, msg_id)
-            _ct(node.task_id)
             _watchdog_retry_count.pop(node.task_id, None)
+
+            is_single = (
+                getattr(node, "limit", 0) == 1
+                and not getattr(node, "upload_telegram_chat_id", None)
+            )
+            is_finished = (
+                bool(node.is_finish())
+                if callable(getattr(node, "is_finish", None))
+                else False
+            )
+            is_terminal = is_single or is_finished
+            if is_terminal:
+                _ct(node.task_id)
+
+            # 仅单文件或批量已完成时补发终态卡；多文件未完成时保留活跃态与 [⏹ 停止] 按钮
+            if getattr(node, "bot", None):
+                try:
+                    loop = asyncio.get_running_loop()
+                    if is_terminal:
+                        _spawn_notify_task(
+                            loop,
+                            task_notifier.refresh_task_card(
+                                node,
+                                force=True,
+                                force_phase=TaskPhase.FAILED if is_single else None,
+                            ),
+                        )
+                    else:
+                        _spawn_notify_task(
+                            loop,
+                            task_notifier.refresh_task_card(node, force=False),
+                        )
+                except RuntimeError:
+                    pass
     except Exception:
         pass
 
@@ -609,6 +668,9 @@ async def _reset_task_for_retry(node, message):
     node.last_reply_time = _time.time()
     node.last_edit_msg = ""
     node.last_progress_pct = -1
+    node.last_progress_key = None
+    node.last_card_edit_time = 0.0
+    node.final_notified = False
     node.initial_progress_reported = False
 
 
@@ -674,12 +736,36 @@ async def download_task(client: pyrogram.Client, message: pyrogram.types.Message
             node.source_chat_title = cached
     if app.enable_download_txt and message and message.text and not message.media:
         download_status, file_name = await save_msg_to_file(app, node.chat_id, message)
+    if file_name:
+        node.current_file_name = file_name
+    composite_key = f"{node.chat_id}_{message_id}"
+    was_cancelled = bool(
+        node.is_stop_transmission
+        or is_task_cancelled(composite_key)
+        or is_task_cancelled(node.task_id)
+        or (getattr(node, "task_id_display", "") and is_task_cancelled(node.task_id_display))
+    )
+    if was_cancelled and download_status is not DownloadStatus.SuccessDownload:
+        # 明确区分“手动取消/停止”与“真正跳过”，绝不把取消显示成“跳过”
+        node.is_stop_transmission = True
+        from module.download_stat import delete_download_result_entry as _ddre
+        from module.notify import TaskPhase, task_notifier
+        _ddre(node.chat_id, message_id)
+        if node.bot:
+            try:
+                await task_notifier.refresh_task_card(
+                    node, force=True, force_phase=TaskPhase.CANCELLED
+                )
+            except Exception as e:
+                logger.warning(f"Failed to send cancelled status for task {node.task_id}: {e}")
+        return
     if not node.bot:
         app.set_download_id(node, message_id, download_status)
     node.download_status[message_id] = download_status
     file_size = os.path.getsize(file_name) if file_name else 0
     # Record failed downloads to the failed list for webui display
     if download_status is DownloadStatus.FailedDownload:
+        node.error_summary = error_message or "下载失败"
         # Get task_id_display (format: MMDD-N)
         task_id_display = getattr(node, "task_id_display", "") or str(node.task_id)
         # Build source link from node or message
@@ -707,7 +793,7 @@ async def download_task(client: pyrogram.Client, message: pyrogram.types.Message
             chat_id=node.chat_id,
             msg_id=message_id,
             task_id=task_id_display,
-            file_name=file_name or "",
+            file_name=file_name or getattr(node, "current_file_name", "") or "",
             error_message=error_message or "下载失败",
             total_size=file_size,
             source_link=source_link,
@@ -730,6 +816,14 @@ async def download_task(client: pyrogram.Client, message: pyrogram.types.Message
             total_size=file_size,
             chat_title=getattr(node, "source_chat_title", "") or "",
         )
+        if node.bot:
+            try:
+                from module.notify import throttle_notifier
+                target_uid = getattr(node, "reply_chat_id", 0) or getattr(node, "from_user_id", 0)
+                if target_uid:
+                    await throttle_notifier.notify_recovered_if_active(node.bot, target_uid)
+            except Exception:
+                pass
     elif download_status is DownloadStatus.SkipDownload:
         # Remove placeholder from active download list
         from module.download_stat import delete_download_result_entry as _ddre
@@ -742,10 +836,14 @@ async def download_task(client: pyrogram.Client, message: pyrogram.types.Message
         ui_file_name = file_name
         if app.hide_file_name:
             ui_file_name = f"****{os.path.splitext(file_name)[-1]}"
-        if await app.upload_file(file_name, update_cloud_upload_stat, (node, message_id, ui_file_name)):
-            node.upload_success_count += 1
-    await report_bot_download_status(node.bot, node, download_status, file_size)
-    # Send final status with full stats immediately for single downloads
+        try:
+            if await app.upload_file(file_name, update_cloud_upload_stat, (node, message_id, ui_file_name)):
+                node.upload_success_count += 1
+        finally:
+            node.cloud_drive_upload_stat_dict.pop(message_id, None)
+    node.stat(download_status)
+    node.total_download_byte += file_size
+    # Send final status with full stats immediately when finished, otherwise throttled progress
     if node.bot and node.is_finish() and not node.is_stop_transmission:
         from module.pyrogram_extension import report_bot_status
         try:
@@ -757,6 +855,9 @@ async def download_task(client: pyrogram.Client, message: pyrogram.types.Message
             _ct(node.task_id)
         except Exception as e:
             logger.warning(f"Failed to complete task {node.task_id}: {e}")
+    elif node.bot:
+        from module.pyrogram_extension import report_bot_status
+        await report_bot_status(node.bot, node)
 
 
 async def _safe_fetch_message(
@@ -879,6 +980,8 @@ async def download_media(
             ui_file_name = file_name
             if app.hide_file_name:
                 ui_file_name = f"****{os.path.splitext(file_name)[-1]}"
+            if ui_file_name:
+                node.current_file_name = ui_file_name
 
             if _can_download(_type, file_formats, file_format):
                 if _is_exist(file_name):
@@ -888,6 +991,7 @@ async def download_media(
                             f"id={message_id} {ui_file_name} "
                             f"{_t('already download,download skipped')}."
                         )
+                        node.skip_reason = "file_exists"
                         return DownloadStatus.SkipDownload, None, ""
                     elif file_size > 0:
                         # 先重命名原文件为 .bak，下载成功后再删除备份
@@ -899,6 +1003,7 @@ async def download_media(
                             f"{file_size} != {media_size}, {_t('re-downloading')}."
                         )
             else:
+                node.skip_reason = "format_excluded"
                 return DownloadStatus.SkipDownload, None, ""
             break
     except Exception as e:
@@ -910,6 +1015,7 @@ async def download_media(
         return DownloadStatus.SkipDownload, None, ""
     if _media is None:
         logger.warning(f"Message[{message_id}]: no media found in message, skipping download")
+        node.skip_reason = "no_media"
         return DownloadStatus.SkipDownload, None, ""
     # Build source link from message for failed downloads
     source_link = ""
@@ -1012,6 +1118,7 @@ async def download_media(
                         continue
                 except pyrogram.StopTransmission:
                     logger.info(f"Message[{message_id}] {ui_file_name}: resume stopped/cancelled by user")
+                    node.is_stop_transmission = True
                     return DownloadStatus.SkipDownload, None, ""
                 except (
                     pyrogram.errors.exceptions.flood_420.FloodWait,
@@ -1137,6 +1244,7 @@ async def download_media(
                         f"Message[{message_id}] {ui_file_name}: "
                         f"download stopped/cancelled (returned None), exiting without retry"
                     )
+                    node.is_stop_transmission = True
                     return DownloadStatus.SkipDownload, None, ""
                 reason = "下载返回为空" if temp_download_path is None else f"下载返回类型异常: {type(temp_download_path).__name__}"
                 logger.warning(
@@ -1162,6 +1270,7 @@ async def download_media(
                         error_message = f"{error_message}（重试3次后失败）"
         except pyrogram.StopTransmission:
             logger.info(f"Message[{message_id}] {ui_file_name}: download stopped/cancelled by user")
+            node.is_stop_transmission = True
             return DownloadStatus.SkipDownload, None, ""
         except pyrogram.errors.exceptions.bad_request_400.BadRequest as br_err:
             # S-05: 区分 FILE_REFERENCE_EXPIRED / 大小不符 与永久性 BadRequest
@@ -1204,6 +1313,7 @@ async def download_media(
                         return DownloadStatus.SuccessDownload, file_name, ""
                 except pyrogram.StopTransmission:
                     logger.info(f"Message[{message_id}] {ui_file_name}: resume stopped/cancelled by user")
+                    node.is_stop_transmission = True
                     return DownloadStatus.SkipDownload, None, ""
                 except (
                     pyrogram.errors.exceptions.flood_420.FloodWait,
@@ -1266,31 +1376,23 @@ async def download_media(
                 break
             _unified_flood_wait["until"] = time.time() + wait_err.value + 5
             _unified_flood_wait["reason"] = f"download_media FloodWait {wait_err.value}s (msg {message_id})"
-            if total_wait == wait_err.value and node and node.bot and getattr(node, "from_user_id", ""):
-                try:
-                    notify_text = (
-                        "⏳ 下载遇到 TG 限速\n"
-                        f"任务: {getattr(node, 'task_id_display', str(node.task_id))}\n"
-                        f"文件: {ui_file_name}\n"
-                        f"需等待 {wait_err.value} 秒后自动重试"
-                    )
-                    await node.bot.send_message(int(node.from_user_id), notify_text)
-                except Exception:
-                    pass
+            if node and node.bot:
+                target_uid = getattr(node, "reply_chat_id", 0) or getattr(node, "from_user_id", 0)
+                if target_uid:
+                    try:
+                        from module.notify import throttle_notifier
+                        await throttle_notifier.notify_flood_wait(
+                            node.bot,
+                            target_uid,
+                            wait_err.value,
+                            scope_hint=f"任务 #{getattr(node, 'task_id_display', node.task_id)}",
+                        )
+                    except Exception:
+                        pass
             await _heartbeat_sleep(wait_err.value, composite_key, task_id=node.task_id)
             logger.info("Message[{}]: FlowWait {}s, waiting (total={}s)", message_id, wait_err.value, total_wait)
             error_message = f"频率限制，等待{wait_err.value}秒"
             _check_timeout(retry, message_id)
-            if node and node.bot and getattr(node, "from_user_id", ""):
-                try:
-                    resume_text = (
-                        "✅ 限速恢复，继续下载\n"
-                        f"任务: {getattr(node, 'task_id_display', str(node.task_id))}\n"
-                        f"文件: {ui_file_name}"
-                    )
-                    await node.bot.send_message(int(node.from_user_id), resume_text)
-                except Exception:
-                    pass
         except TypeError as type_err:
             # L15: Log real TypeError details with stack trace instead of misreporting as timeout
             _cleanup_temp_file(temp_file_name)
@@ -1314,18 +1416,19 @@ async def download_media(
             runtime.inc_conn_errors(1)
             if await _maybe_reconnect_client():
                 backoff = 5  # Short backoff after reconnect
-            if retry == 0 and node and node.bot and getattr(node, "from_user_id", ""):
-                try:
-                    notify_text = (
-                        "⏸️ TG 连接超时，疑似限速\n"
-                        f"任务: {getattr(node, 'task_id_display', str(node.task_id))}\n"
-                        f"文件: {ui_file_name}\n"
-                        f"暂停 {backoff} 秒后自动重试\n"
-                        f"原因: Request timed out (非FloodWait)"
-                    )
-                    await node.bot.send_message(int(node.from_user_id), notify_text)
-                except Exception:
-                    pass
+            if retry == 0 and node and node.bot:
+                target_uid = getattr(node, "reply_chat_id", 0) or getattr(node, "from_user_id", 0)
+                if target_uid:
+                    try:
+                        from module.notify import throttle_notifier
+                        await throttle_notifier.notify_timeout(
+                            node.bot,
+                            target_uid,
+                            backoff,
+                            scope_hint=f"任务 #{getattr(node, 'task_id_display', node.task_id)}",
+                        )
+                    except Exception:
+                        pass
             await _heartbeat_sleep(backoff, composite_key, task_id=node.task_id)
             _refreshed, _msg_deleted = await _safe_fetch_message(
                 client, message, composite_key=composite_key, task_id=node.task_id, label=ui_file_name
@@ -1440,6 +1543,7 @@ async def download_media(
         file_size = os.path.getsize(file_name)
         if media_size > 0 and file_size >= media_size:
             logger.info(f"Message[{message_id}] {ui_file_name}: 文件已存在({file_size}字节)，标记为跳过")
+            node.skip_reason = "file_exists"
             return DownloadStatus.SkipDownload, None, ""
     # Log the specific failure reason before returning
     final_reason = error_message or "下载失败（未知原因）"
@@ -1528,6 +1632,14 @@ async def worker(client: pyrogram.client.Client):
                     _bot._in_queue.discard(node.task_id)
                     update_download_state(node.task_id, "downloading")
                 if node.is_stop_transmission:
+                    if getattr(node, "bot", None) and not getattr(node, "final_notified", False):
+                        try:
+                            from module.notify import TaskPhase, task_notifier
+                            await task_notifier.refresh_task_card(
+                                node, force=True, force_phase=TaskPhase.CANCELLED
+                            )
+                        except Exception:
+                            pass
                     continue
 
                 target_client = node.client if node.client else client
@@ -1769,6 +1881,34 @@ async def download_chat_task(
     node.is_running = True
     if is_config_chat:
         app.update_config(immediate=True)
+    elif node.bot:
+        from module.notify import TaskPhase, task_notifier
+        if node.is_stop_transmission:
+            await task_notifier.refresh_task_card(
+                node, force=True, force_phase=TaskPhase.CANCELLED
+            )
+            if node.total_task == 0:
+                try:
+                    from module.bot import _bot
+                    from module.task_store import complete_task as _ct
+                    _ct(node.task_id)
+                    _bot.remove_task_node(node.task_id)
+                except Exception:
+                    pass
+        elif node.total_task == 0:
+            # 批量/受保护转发范围内 0 条匹配媒体：补发终态卡并清理任务，避免残留 1 小时
+            await task_notifier.refresh_task_card(
+                node, force=True, force_phase=TaskPhase.EMPTY
+            )
+            try:
+                from module.bot import _bot
+                from module.task_store import complete_task as _ct
+                _ct(node.task_id)
+                _bot.remove_task_node(node.task_id)
+            except Exception:
+                pass
+        else:
+            await task_notifier.refresh_task_card(node, force=True)
 
 
 async def download_all_chat(client: pyrogram.Client):

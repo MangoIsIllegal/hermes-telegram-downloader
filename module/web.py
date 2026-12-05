@@ -566,6 +566,11 @@ def web_pause_task():
     if not task_id:
         return jsonify({"code": "0", "message": "task_id required"})
     pause_task(task_id)
+    try:
+        from module.bot import schedule_webui_card_sync
+        schedule_webui_card_sync("pause", task_id)
+    except Exception:
+        pass
     return jsonify({"code": "1", "message": "paused"})
 
 
@@ -577,6 +582,11 @@ def web_resume_task():
         return jsonify({"code": "0", "message": "task_id required"})
     success = resume_task(task_id)
     if success:
+        try:
+            from module.bot import schedule_webui_card_sync
+            schedule_webui_card_sync("resume", task_id)
+        except Exception:
+            pass
         return jsonify({"code": "1", "message": "resumed"})
     return jsonify({"code": "0", "message": "task not paused"})
 
@@ -643,6 +653,7 @@ def web_delete_task():
     # Find file path before deleting (needed if delete_file=true)
     file_path = None
     matched_entries = []
+    had_active_in_dr = False
     if allowed_statuses is None or bool(set(allowed_statuses) & {"fetching", "downloading", "completed"}):
         download_result = snapshot_download_result()
         for chat_id, messages in download_result.items():
@@ -654,6 +665,8 @@ def web_delete_task():
                         continue
                     if allowed_statuses == ("fetching", "downloading") and is_comp:
                         continue
+                    if not is_comp:
+                        had_active_in_dr = True
                     file_path = value.get("file_name", "")
                     matched_entries.append((chat_id, msg_id))
 
@@ -688,6 +701,19 @@ def web_delete_task():
     for chat_id, msg_id in matched_entries:
         remove_download_cache(chat_id, msg_id)
 
+    _active_sync_statuses = ("pending", "fetching", "downloading", "interrupted")
+    sync_allowed = (
+        _active_sync_statuses
+        if allowed_statuses is None
+        else tuple(s for s in allowed_statuses if s in _active_sync_statuses)
+    )
+    pre_delete_rec = None
+    if sync_allowed:
+        try:
+            pre_delete_rec = get_storage().find_task(str(task_id), allowed_statuses=sync_allowed)
+        except Exception:
+            pre_delete_rec = None
+
     # S4: Respect allowed_statuses when deleting so completed/failed delete never hits active tasks
     if allowed_statuses == ("failed",):
         success = remove_failed_download(task_id)
@@ -696,6 +722,12 @@ def web_delete_task():
         if not success and allowed_statuses is None:
             success = remove_failed_download(task_id)
     if success:
+        if sync_allowed and (pre_delete_rec is not None or had_active_in_dr):
+            try:
+                from module.bot import schedule_webui_card_sync
+                schedule_webui_card_sync("delete", task_id, fallback_rec=pre_delete_rec)
+            except Exception:
+                pass
         return jsonify({
             "code": "1",
             "message": "deleted",
@@ -729,6 +761,7 @@ def web_batch_delete():
     files_deleted = 0
     files_not_found = 0
     handled_ids = set()
+    active_dr_tids = set()
     task_id_set = {str(tid) for tid in task_ids}
     if allowed_statuses is None or bool(set(allowed_statuses) & {"fetching", "downloading", "completed"}):
         download_result = snapshot_download_result()
@@ -742,6 +775,11 @@ def web_batch_delete():
                         continue
                     if allowed_statuses == ("fetching", "downloading") and is_comp:
                         continue
+                    if not is_comp:
+                        if composite_key in task_id_set:
+                            active_dr_tids.add(composite_key)
+                        if val_tid and val_tid in task_id_set:
+                            active_dr_tids.add(val_tid)
                     handled_ids.add(composite_key)
                     if val_tid:
                         handled_ids.add(val_tid)
@@ -786,6 +824,24 @@ def web_batch_delete():
                 else:
                     files_not_found += 1
 
+    _active_sync_statuses = ("pending", "fetching", "downloading", "interrupted")
+    sync_allowed = (
+        _active_sync_statuses
+        if allowed_statuses is None
+        else tuple(s for s in allowed_statuses if s in _active_sync_statuses)
+    )
+    pre_delete_recs = {}
+    if sync_allowed:
+        try:
+            storage_pre = get_storage()
+            for tid in task_ids:
+                tid_s = str(tid)
+                rec = storage_pre.find_task(tid_s, allowed_statuses=sync_allowed)
+                if rec is not None:
+                    pre_delete_recs[tid_s] = rec
+        except Exception:
+            pass
+
     if allowed_statuses is not None:
         if allowed_statuses == ("failed",):
             total = batch_delete_failed(task_ids)
@@ -796,16 +852,19 @@ def web_batch_delete():
         deleted_failed = batch_delete_failed(task_ids)
         deleted_pending = batch_remove_tasks(task_ids)
         total = deleted_active + deleted_failed + deleted_pending
-    if total > 0 and (allowed_statuses is None or bool(set(allowed_statuses) & {"pending", "fetching", "downloading", "interrupted"})):
+    if total > 0 and sync_allowed:
         try:
-            from module.bot import cleanup_pending_task_memory
+            from module.bot import cleanup_pending_task_memory, schedule_webui_card_sync
             storage = get_storage()
             for tid in task_ids:
+                tid_s = str(tid)
                 if allowed_statuses == ("pending", "interrupted"):
-                    if storage.find_task(str(tid), allowed_statuses=("fetching", "downloading")) is not None:
+                    if storage.find_task(tid_s, allowed_statuses=("fetching", "downloading")) is not None:
                         continue
                 if not runtime.call_soon_threadsafe(cleanup_pending_task_memory, tid):
                     cleanup_pending_task_memory(tid)
+                if tid_s in pre_delete_recs or tid_s in active_dr_tids:
+                    schedule_webui_card_sync("delete", tid, fallback_rec=pre_delete_recs.get(tid_s))
         except Exception:
             pass
 
@@ -847,6 +906,11 @@ def web_retry_task():
             str(retried.display_id),
             str(task_id),
         )
+        try:
+            from module.bot import schedule_webui_card_sync
+            schedule_webui_card_sync("retry_queued", retried.effective_task_id, fallback_rec=retried)
+        except Exception:
+            pass
         return jsonify({"code": "1", "message": "已加入重试队列"})
 
     # File backend: preserve exact existing retry flow
@@ -865,6 +929,8 @@ def web_retry_task():
     msg_id = target.get("msg_id")
     from_user_id = target.get("from_user_id", "") or ""
     source_link = target.get("source_link", "") or ""
+    reply_message_id = target.get("reply_message_id", 0) or 0
+    reply_chat_id = target.get("reply_chat_id", "") or ""
     if not chat_id or not msg_id:
         return jsonify({"code": "0", "message": "incomplete task data (missing chat_id/msg_id)"})
 
@@ -876,7 +942,15 @@ def web_retry_task():
     remove_failed_download(task_id)
     try:
         asyncio.run_coroutine_threadsafe(
-            _async_retry_download(chat_id, msg_id, from_user_id, source_link=source_link, original_task_id=task_id),
+            _async_retry_download(
+                chat_id,
+                msg_id,
+                from_user_id,
+                source_link=source_link,
+                original_task_id=task_id,
+                reply_message_id=reply_message_id,
+                reply_chat_id=reply_chat_id,
+            ),
             _app.loop,
         )
         return jsonify({"code": "1", "message": "已加入重试队列"})
@@ -891,6 +965,8 @@ def web_retry_task():
             total_size=target.get("total_size", 0),
             source_link=source_link,
             from_user_id=from_user_id,
+            reply_message_id=reply_message_id,
+            reply_chat_id=reply_chat_id,
         )
         return jsonify({"code": "0", "message": f"重试失败: {str(e)}"})
 
@@ -922,6 +998,11 @@ def web_batch_retry():
                 str(retried.display_id),
                 str(task_id),
             )
+            try:
+                from module.bot import schedule_webui_card_sync
+                schedule_webui_card_sync("retry_queued", retried.effective_task_id, fallback_rec=retried)
+            except Exception:
+                pass
             queued += 1
         return jsonify({
             "code": "1",
@@ -960,6 +1041,8 @@ def web_batch_retry():
         msg_id = target.get("msg_id")
         from_user_id = target.get("from_user_id", "")
         source_link = target.get("source_link", "") or ""
+        reply_message_id = target.get("reply_message_id", 0) or 0
+        reply_chat_id = target.get("reply_chat_id", "") or ""
         if not chat_id or not msg_id:
             errors.append(f"{task_id}: incomplete data")
             continue
@@ -999,6 +1082,8 @@ def web_batch_retry():
                     placeholder_task_id=placeholder_id,
                     source_link=source_link,
                     original_task_id=task_id,
+                    reply_message_id=reply_message_id,
+                    reply_chat_id=reply_chat_id,
                 ),
                 _app.loop,
             )
@@ -1014,6 +1099,8 @@ def web_batch_retry():
                 total_size=target.get("total_size", 0),
                 source_link=source_link,
                 from_user_id=from_user_id,
+                reply_message_id=reply_message_id,
+                reply_chat_id=reply_chat_id,
             )
             errors.append(f"{task_id}: {str(e)}")
 
@@ -1143,20 +1230,35 @@ def web_remove_pending():
         task_id_int = int(task_id)
     except (ValueError, TypeError):
         task_id_int = task_id
+    pre_remove_rec = None
+    try:
+        pre_remove_rec = get_storage().find_task(str(task_id_int), allowed_statuses=("pending", "interrupted"))
+    except Exception:
+        pre_remove_rec = None
     removed = delete_task(task_id_int, allowed_statuses=("pending", "interrupted"))
     if not removed:
         return jsonify({"code": "0", "message": "任务已开始下载或不存在"})
     try:
-        from module.bot import cleanup_pending_task_memory
+        from module.bot import cleanup_pending_task_memory, schedule_webui_card_sync
         if get_storage().find_task(str(task_id_int), allowed_statuses=("fetching", "downloading")) is None:
             if not runtime.call_soon_threadsafe(cleanup_pending_task_memory, task_id_int):
                 cleanup_pending_task_memory(task_id_int)
+        schedule_webui_card_sync("remove_pending", task_id_int, fallback_rec=pre_remove_rec)
     except Exception:
         pass
     return jsonify({"code": "1", "message": "removed"})
 
 
-async def _async_retry_download(chat_id, msg_id, from_user_id="", placeholder_task_id="", source_link="", original_task_id=""):
+async def _async_retry_download(
+    chat_id,
+    msg_id,
+    from_user_id="",
+    placeholder_task_id="",
+    source_link="",
+    original_task_id="",
+    reply_message_id=0,
+    reply_chat_id="",
+):
     """Async helper: fetch the message and re-add to download queue
 
     Args:
@@ -1182,6 +1284,8 @@ async def _async_retry_download(chat_id, msg_id, from_user_id="", placeholder_ta
                 total_size=0,
                 source_link=source_link or "",
                 from_user_id=str(from_user_id) if from_user_id else "",
+                reply_message_id=reply_message_id,
+                reply_chat_id=reply_chat_id,
             )
         except Exception:
             pass
@@ -1253,11 +1357,56 @@ async def _async_retry_download(chat_id, msg_id, from_user_id="", placeholder_ta
             return
 
         from module.app import TaskNode
+        from module.notify import TaskPhase, edit_html, render_duplicate_task, task_notifier
+
+        # 优先复用原失败任务卡（内存 old_node → 调用方传入的 target 字段 → 存储 failed 记录），避免重试双发卡片
+        reused_reply_mid = 0
+        reused_reply_cid = notify_user_id
+        if original_task_id:
+            old_node = _bot.find_task_node(original_task_id)
+            if old_node is not None:
+                if getattr(old_node, "reply_message_id", 0):
+                    reused_reply_mid = int(old_node.reply_message_id)
+                    reused_reply_cid = getattr(old_node, "reply_chat_id", 0) or old_node.from_user_id or notify_user_id
+                # 命中旧节点时立即取消其未完成终态补偿并移除，防止旧补偿反写新卡
+                task_notifier.cancel_pending_final(old_node.task_id)
+                _bot.remove_task_node(old_node.task_id)
+
+        if not reused_reply_mid and reply_message_id:
+            try:
+                parsed_rmid = int(reply_message_id)
+                if parsed_rmid > 0:
+                    reused_reply_mid = parsed_rmid
+            except (TypeError, ValueError):
+                pass
+        if reply_chat_id not in (None, "", 0) and (not reused_reply_cid or reused_reply_cid == notify_user_id):
+            reused_reply_cid = reply_chat_id
+
+        if not reused_reply_mid:
+            try:
+                st = get_storage()
+                rec = None
+                for ident in (original_task_id, f"{cid}_{msg_id}"):
+                    if ident:
+                        rec = st.find_task(str(ident), allowed_statuses=("failed",))
+                        if rec is not None:
+                            break
+                if rec is not None and isinstance(rec.extra_data, dict):
+                    rmid = rec.extra_data.get("reply_message_id")
+                    rcid = rec.extra_data.get("reply_chat_id")
+                    if rmid:
+                        parsed_rmid = int(rmid)
+                        if parsed_rmid > 0:
+                            reused_reply_mid = parsed_rmid
+                    if rcid not in (None, "", 0):
+                        reused_reply_cid = rcid
+            except Exception:
+                pass
 
         node = TaskNode(
             chat_id=target_cid,
             from_user_id=notify_user_id,
-            reply_message_id=0,
+            reply_message_id=reused_reply_mid,
             replay_message="WebUI retry",
             limit=1,
             bot=_bot.bot,
@@ -1267,6 +1416,44 @@ async def _async_retry_download(chat_id, msg_id, from_user_id="", placeholder_ta
         node.source_chat_id = target_cid
         node.source_message_id = target_msg_id
         node.source_chat_title = getattr(msg.chat, "title", "") or ""
+        node.reply_chat_id = reused_reply_cid
+        node.is_retry = True
+
+        # 先准备/复用任务卡并拿到 reply_message_id，再 save_task 与 node.is_running=True，
+        # 彻底消除与 _pending_consumer_loop 竞态双发第二张卡的问题
+        sent_new_card = False
+        touched_card = False
+        if (from_user_id or reused_reply_mid) and _bot and _bot.bot:
+            try:
+                if node.reply_message_id:
+                    task_notifier.reset_for_retry(node)
+                    edited_ok = await task_notifier.refresh_task_card(
+                        node, force=True, force_phase=TaskPhase.QUEUED, bot=_bot.bot
+                    )
+                    if getattr(node, "card_deleted", False):
+                        node.reply_message_id = 0
+                        if from_user_id:
+                            await task_notifier.send_initial_card(
+                                _bot.bot,
+                                int(from_user_id),
+                                node,
+                                TaskPhase.QUEUED,
+                            )
+                            sent_new_card = bool(node.reply_message_id)
+                            touched_card = sent_new_card
+                    elif edited_ok:
+                        touched_card = True
+                elif from_user_id:
+                    await task_notifier.send_initial_card(
+                        _bot.bot,
+                        int(from_user_id),
+                        node,
+                        TaskPhase.QUEUED,
+                    )
+                    sent_new_card = bool(node.reply_message_id)
+                    touched_card = sent_new_card
+            except Exception as e:
+                logger.warning(f"Retry notification failed for user {from_user_id}: {e}")
 
         # S-01: Persist FIRST with atomic replace_task_id; only add TaskNode if save_task succeeds
         from module.task_store import save_task as _save_task
@@ -1286,6 +1473,8 @@ async def _async_retry_download(chat_id, msg_id, from_user_id="", placeholder_ta
                 "source_chat_id": target_cid,
                 "source_message_id": target_msg_id,
                 "source_chat_title": node.source_chat_title,
+                "reply_message_id": node.reply_message_id,
+                "reply_chat_id": node.reply_chat_id,
             },
             replace_task_id=placeholder_task_id or None,
         )
@@ -1296,6 +1485,35 @@ async def _async_retry_download(chat_id, msg_id, from_user_id="", placeholder_ta
                     remove_task(placeholder_task_id)
                 except Exception:
                     pass
+            if (sent_new_card or touched_card) and node.reply_message_id and _bot and _bot.bot:
+                existing_did = ""
+                existing_reply_mid = 0
+                try:
+                    existing_rec = get_storage().find_task(
+                        f"{target_cid}_{target_msg_id}",
+                        allowed_statuses=("pending", "fetching", "downloading"),
+                    )
+                    if existing_rec:
+                        existing_did = existing_rec.display_id or ""
+                        ex_extra = getattr(existing_rec, "extra_data", None) or {}
+                        if isinstance(ex_extra, dict) and ex_extra.get("reply_message_id"):
+                            try:
+                                existing_reply_mid = int(ex_extra.get("reply_message_id") or 0)
+                            except (ValueError, TypeError):
+                                existing_reply_mid = 0
+                except Exception:
+                    pass
+                if int(node.reply_message_id) != existing_reply_mid:
+                    try:
+                        await edit_html(
+                            _bot.bot,
+                            node.reply_chat_id or (int(from_user_id) if from_user_id else 0),
+                            node.reply_message_id,
+                            render_duplicate_task(existing_did),
+                            reply_markup=None,
+                        )
+                    except Exception:
+                        pass
             return
 
         _bot.add_task_node(node)
@@ -1311,20 +1529,6 @@ async def _async_retry_download(chat_id, msg_id, from_user_id="", placeholder_ta
         # Cache message in bounded LRU and trigger consumer — same flow as direct_download (L-04(4))
         _bot.cache_message(node.task_id, msg)
         node.is_running = True
-
-        # Send retry notification to user via bot and record message ID for later editing
-        if from_user_id and _bot and _bot.bot:
-            try:
-                chat_name = getattr(msg.chat, "title", str(target_cid))
-                msg_text = "🔄 重试任务已加入下载队列\n"
-                msg_text += f"消息: {target_msg_id}\n"
-                msg_text += f"任务: {node.task_id_display}\n"
-                msg_text += f"群组: {chat_name}"
-                sent_msg = await _bot.bot.send_message(int(from_user_id), msg_text)
-                # 记录消息ID，让 report_bot_status 能编辑这条消息更新进度
-                node.reply_message_id = sent_msg.id
-            except Exception as e:
-                logger.warning(f"Retry notification failed for user {from_user_id}: {e}")
 
         logger.info(f"Retry: queued message {target_msg_id} from chat {target_cid} as task {node.task_id_display}")
 

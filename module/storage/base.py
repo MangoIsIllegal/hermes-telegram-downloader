@@ -218,7 +218,7 @@ class TaskRecord:
 
     def to_legacy_failed_dict(self) -> Dict[str, Any]:
         """Serialize to download_history.json['failed'] item shape."""
-        return {
+        out: Dict[str, Any] = {
             "chat_id": self.chat_id,
             "msg_id": self.message_id if self.message_id is not None else 0,
             "task_id": str(self.display_id or self.effective_task_id or ""),
@@ -230,6 +230,15 @@ class TaskRecord:
             "from_user_id": str(self.from_user_id) if self.from_user_id not in (None, "", 0) else "",
             "timestamp": float(self.failed_at or self.updated_at or self.created_at or 0),
         }
+        extra = self.extra_data if isinstance(self.extra_data, dict) else {}
+        reply_mid = safe_int(extra.get("reply_message_id"))
+        if reply_mid and reply_mid > 0:
+            out["reply_message_id"] = reply_mid
+        reply_cid = extra.get("reply_chat_id")
+        if reply_cid not in (None, "", 0):
+            parsed_rc = safe_int(reply_cid)
+            out["reply_chat_id"] = parsed_rc if parsed_rc is not None else reply_cid
+        return out
 
 
 @runtime_checkable
@@ -271,6 +280,7 @@ class StorageBackend(Protocol):
 
     def update_download_state(self, task_id: Any, state: str) -> None: ...
     def update_scan_cursor(self, task_id: Any, last_message_id: int) -> None: ...
+    def update_extra_data(self, task_id: Any, updates: Dict[str, Any]) -> None: ...
 
     def mark_completed(
         self,
@@ -301,6 +311,8 @@ class StorageBackend(Protocol):
         total_size: int = 0,
         source_link: str = "",
         from_user_id: Any = 0,
+        reply_message_id: int = 0,
+        reply_chat_id: Any = 0,
     ) -> None: ...
 
     def retry_failed(self, identifier: str) -> Optional[TaskRecord]: ...

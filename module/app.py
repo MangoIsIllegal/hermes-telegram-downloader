@@ -188,6 +188,23 @@ class TaskNode:
         self.source_chat_id: int = 0
         self.source_message_id: int = 0
 
+        # 通知卡片状态机字段（全部带默认值，兼容旧数据恢复）
+        self.reply_chat_id: Union[int, str] = 0
+        self.phase: str = "queued"
+        self.final_notified: bool = False
+        self.card_deleted: bool = False
+        self.last_keyboard_sig: str = ""
+        self.last_progress_key = None
+        self.skip_reason: str = ""
+        self.error_summary: str = ""
+        self.dst_chat_title: str = ""
+        self.is_reply_comment: bool = False
+        self.is_retry: bool = False
+        self.created_at: float = time.time()
+        self.last_card_edit_time: float = 0.0
+        self.current_file_name: str = ""
+        self.forward_failed_items: list = []
+
         # M5: Display ID is assigned explicitly by task creation entry points
         # via storage.next_display_id() — never burn task_counter inside __init__.
         self.task_id_display: str = task_id_display or ""
@@ -419,7 +436,7 @@ class Application:
         self.web_host: str = "0.0.0.0"
         self.web_port: int = 5000
         self.max_download_task: int = 5
-        self.language = Language.EN
+        self.language = Language.ZH
         self.after_upload_telegram_delete: bool = True
         self.debug_web: bool = False
         self.log_level: str = "INFO"
@@ -535,12 +552,12 @@ class Application:
             "max_concurrent_transmissions", self.max_concurrent_transmissions
         )
 
-        language = _config.get("language", "EN")
+        language = _config.get("language") or "ZH"
 
         try:
-            self.language = Language[language.upper()]
+            self.language = Language[str(language).upper()]
         except KeyError:
-            pass
+            self.language = Language.ZH
 
         self.after_upload_telegram_delete = _config.get(
             "after_upload_telegram_delete", self.after_upload_telegram_delete

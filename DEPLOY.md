@@ -2,7 +2,7 @@
 
 本文档面向当前**纯镜像部署**形态，覆盖初始化配置、6 项个性化挂载、PostgreSQL 存储切换/回滚、备份恢复与常见故障排查。
 
-> 相关文档：[英文 README](./README.md) · [中文 README](./README_CN.md) · [config.yaml.example](./config.yaml.example) · [docker-compose.example.yaml](./docker-compose.example.yaml)
+> 相关文档：[中文 README](./README.md) · [英文 README](./README_EN.md) · [config.yaml.example](./config.yaml.example) · [docker-compose.example.yaml](./docker-compose.example.yaml)
 
 ---
 
