@@ -32,6 +32,9 @@ class TestIsBadName(unittest.TestCase):
             "11月25日(5).mp4",
             "3月4日.mp4",
             "12月1日 (12)",
+            "12月5日 (1)(9).mp4",
+            "12月5日 (1) (9).mp4",
+            "12月5日（1）（9）.mp4",
             # 2. Pure digits
             "1.mp4",
             "003.mp4",
@@ -98,6 +101,11 @@ class TestDeriveTitle(unittest.TestCase):
         # Range EP format
         msg2 = types.SimpleNamespace(caption="😀… #《任意门》 EP7-EP8")
         self.assertEqual(naming.derive_title(msg2, None), "《任意门》 EP7-EP8")
+
+    def test_xigua_multi_suffix_date_name_with_book_title_caption(self):
+        self.assertTrue(naming.is_bad_name("12月5日 (1)(9).mp4"))
+        derived = naming.derive_display_name("12月5日 (1)(9)", "《为母则淫》 EP11")
+        self.assertEqual(derived, "《为母则淫》 EP11")
 
     def test_acg_work_name_pattern(self):
         msg = types.SimpleNamespace(

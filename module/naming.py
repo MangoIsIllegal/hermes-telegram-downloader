@@ -48,8 +48,8 @@ _KNOWN_EXTENSIONS: Tuple[str, ...] = (
 
 # Built-in bad-filename patterns (all matched case-insensitively on stem without ext).
 DEFAULT_BAD_NAME_PATTERNS: Tuple[str, ...] = (
-    # 1. Pure Chinese month-day date, e.g. 11月25日 / 11月25日(5)
-    r"^\d{1,2}月\d{1,2}日(?:\s*\(\d+\))?$",
+    # 1. Pure Chinese month-day date, e.g. 11月25日 / 11月25日(5) / 12月5日 (1)(9)
+    r"^\d{1,2}月\d{1,2}日(?:\s*[（(]\d+[)）])*$",
     # 2. Pure digits, e.g. 1 / 003 / 123456
     r"^\d{1,6}$",
     # 3. Camera / phone capture names, e.g. IMG_6271 / VID_20260724_100023_536

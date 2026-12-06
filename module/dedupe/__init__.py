@@ -19,6 +19,7 @@ from module.dedupe.matcher import (
     extract_version_tag,
     normalize_title,
     resolution_tier_from_dims,
+    resolve_candidate_display_name,
 )
 from module.dedupe.models import (
     FORCE_DOWNLOADABLE_REASONS,
@@ -187,6 +188,7 @@ __all__ = [
     "normalize_title",
     "reason_label",
     "resolution_tier_from_dims",
+    "resolve_candidate_display_name",
     "set_dedupe_service",
     "shutdown_dedupe",
 ]

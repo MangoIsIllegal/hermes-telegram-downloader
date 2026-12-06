@@ -26,7 +26,11 @@ from module.app import (
     TaskType,
     UploadStatus,
 )
-from module.dedupe import extract_media_candidate, get_dedupe_service
+from module.dedupe import (
+    extract_media_candidate,
+    get_dedupe_service,
+    resolve_candidate_display_name,
+)
 from module.download_stat import (
     add_failed_download,
     clear_cancelled_task,
@@ -610,7 +614,7 @@ class DownloadBot:
                                         chat_id=chat_id,
                                         msg_id=message.id,
                                         display_id=f"config-{chat_id}-{message.id}",
-                                        file_name=_cand.raw_file_name or _cand.derived_title or "",
+                                        file_name=resolve_candidate_display_name(_cand),
                                         save_path=_cand.rel_path or _cand.raw_file_name or "",
                                         total_size=_cand.file_size,
                                         chat_title=_cand.chat_title or str(chat_id),
@@ -1308,8 +1312,9 @@ async def direct_download(
             dedupe_cand.task_id = node.task_id if isinstance(node.task_id, int) else None
             dedupe_cand.display_id = node.task_id_display
             node.dedupe_candidate = dedupe_cand
-            if dedupe_cand.raw_file_name or dedupe_cand.derived_title:
-                node.current_file_name = dedupe_cand.raw_file_name or dedupe_cand.derived_title
+            display_name = resolve_candidate_display_name(dedupe_cand)
+            if display_name:
+                node.current_file_name = display_name
     else:
         try:
             dedupe_cand = extract_media_candidate(
@@ -1324,8 +1329,9 @@ async def direct_download(
             if dedupe_cand is not None:
                 dedupe_cand.message_id = eff_msg_id
                 node.dedupe_candidate = dedupe_cand
-                if dedupe_cand.raw_file_name or dedupe_cand.derived_title:
-                    node.current_file_name = dedupe_cand.raw_file_name or dedupe_cand.derived_title
+                display_name = resolve_candidate_display_name(dedupe_cand)
+                if display_name:
+                    node.current_file_name = display_name
                 dedupe_res = get_dedupe_service().precheck(
                     dedupe_cand,
                     bypass_dedupe=False,
@@ -1630,6 +1636,22 @@ async def _finish_forward_media(
                 or source_chat_id
             )
             eff_msg_id = getattr(source_msg, "id", 0) or source_message_id
+            src_mgid = getattr(source_msg, "media_group_id", None)
+            pm_mgid = getattr(message, "media_group_id", None)
+            if (
+                _bot.app is not None
+                and src_mgid
+                and not getattr(source_msg, "caption", None)
+                and pm_mgid
+                and hasattr(_bot.app, "get_raw_caption_name")
+                and hasattr(_bot.app, "set_raw_caption_name")
+            ):
+                try:
+                    pm_group_cap = _bot.app.get_raw_caption_name(source_chat_id, pm_mgid)
+                    if pm_group_cap:
+                        _bot.app.set_raw_caption_name(eff_chat_id, src_mgid, pm_group_cap)
+                except Exception:
+                    pass
             await direct_download(
                 _bot,
                 eff_chat_id,
@@ -1781,6 +1803,19 @@ async def download_forward_media(
             local_dedupe_res = None
             local_file_name = ""
             try:
+                pm_caption = getattr(message, "caption", None)
+                pm_mgid = getattr(message, "media_group_id", None)
+                if (
+                    _bot.app is not None
+                    and pm_caption
+                    and pm_mgid
+                    and bot_pm_chat_id != source_chat_id
+                    and hasattr(_bot.app, "set_raw_caption_name")
+                ):
+                    try:
+                        _bot.app.set_raw_caption_name(bot_pm_chat_id, pm_mgid, str(pm_caption))
+                    except Exception:
+                        pass
                 local_cand = extract_media_candidate(
                     message,
                     app=_bot.app,
@@ -1790,7 +1825,7 @@ async def download_forward_media(
                 )
                 if local_cand is not None:
                     local_cand.message_id = int(source_message_id)
-                    local_file_name = local_cand.raw_file_name or local_cand.derived_title or ""
+                    local_file_name = resolve_candidate_display_name(local_cand)
                     local_dedupe_res = get_dedupe_service().precheck(
                         local_cand,
                         bypass_dedupe=False,
@@ -2841,6 +2876,7 @@ async def _consume_one_pending():
                     or ""
                 )
                 node.client = _bot.client or client
+            node.current_file_name = claimed.file_name or extra.get("filename", "") or ""
             node.bypass_dedupe = bool(extra.get("bypass_dedupe") or extra.get("force_download"))
             if isinstance(extra.get("dedupe_meta"), dict):
                 node.dedupe_meta = dict(extra["dedupe_meta"])

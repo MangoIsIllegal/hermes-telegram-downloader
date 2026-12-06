@@ -460,6 +460,35 @@ def extract_media_candidate(
     )
 
 
+_DISPLAY_EXT_RE = re.compile(r"^\.[A-Za-z0-9]{1,8}$")
+
+
+def resolve_candidate_display_name(candidate: Optional[MediaCandidate]) -> str:
+    """Resolve user-facing display file name from a MediaCandidate.
+
+    Prefers `derived_title` (from `module.naming`) over `raw_file_name`, preserving
+    the original file extension when available so good names keep their exact
+    filename and renamed bad names match `_get_media_meta()`. Falls back to
+    `raw_file_name` when `derived_title` is empty.
+    """
+    if candidate is None:
+        return ""
+    derived = str(getattr(candidate, "derived_title", "") or "").strip()
+    raw = str(getattr(candidate, "raw_file_name", "") or "").strip()
+    if not derived:
+        return raw
+    if raw:
+        raw_base = os.path.basename(raw)
+        _, ext = os.path.splitext(raw_base)
+        if (
+            ext
+            and _DISPLAY_EXT_RE.match(ext)
+            and not derived.lower().endswith(ext.lower())
+        ):
+            return f"{derived}{ext}"
+    return derived
+
+
 def _titles_high_confidence_match(norm_a: str, norm_b: str) -> bool:
     if not norm_a or not norm_b:
         return False

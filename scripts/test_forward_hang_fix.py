@@ -37,7 +37,10 @@ from module.dedupe import (
     DedupeConfig,
     DedupeService,
     JsonDedupeStore,
+    MediaCandidate,
     MediaIndexRecord,
+    extract_media_candidate,
+    resolve_candidate_display_name,
     set_dedupe_service,
     shutdown_dedupe,
 )
@@ -106,6 +109,8 @@ def _make_forwarded_video_msg(
     file_name: str = "demo_clip_1080p.mp4",
     file_unique_id: str = "AgAD_FUID_001",
     file_size: int = 120 * 1024 * 1024,
+    caption: str = None,
+    media_group_id: str = None,
 ):
     video_obj = types.SimpleNamespace(
         file_id=f"FID_{pm_msg_id}",
@@ -125,13 +130,13 @@ def _make_forwarded_video_msg(
     return types.SimpleNamespace(
         id=pm_msg_id,
         text=None,
-        caption=None,
-        chat=types.SimpleNamespace(id=user_id, title=None, first_name="Henry", username="henry"),
-        from_user=types.SimpleNamespace(id=user_id, first_name="Henry"),
+        caption=caption,
+        chat=types.SimpleNamespace(id=user_id, title=None, first_name="TestUser", username="testuser"),
+        from_user=types.SimpleNamespace(id=user_id, first_name="TestUser"),
         media=types.SimpleNamespace(value="video"),
         video=video_obj,
         photo=None,
-        media_group_id=None,
+        media_group_id=media_group_id,
         forward_from_chat=fwd_chat,
         forward_from_message_id=source_message_id,
         empty=False,
@@ -148,6 +153,8 @@ def _make_source_video_msg(
     file_name: str = "demo_clip_1080p.mp4",
     file_unique_id: str = "AgAD_FUID_001",
     file_size: int = 120 * 1024 * 1024,
+    caption: str = None,
+    media_group_id: str = None,
 ):
     video_obj = types.SimpleNamespace(
         file_id=f"SRC_FID_{source_message_id}",
@@ -162,10 +169,12 @@ def _make_source_video_msg(
     return types.SimpleNamespace(
         id=source_message_id,
         text=None,
-        caption=None,
+        caption=caption,
         chat=types.SimpleNamespace(id=source_chat_id, title=source_title, username=source_username),
         media=types.SimpleNamespace(value="video"),
         video=video_obj,
+        photo=None,
+        media_group_id=media_group_id,
         empty=False,
         date=None,
     )
@@ -354,7 +363,7 @@ class TestForwardHangFix(unittest.TestCase):
 
         msg = _make_forwarded_video_msg(
             pm_msg_id=803,
-            source_chat_id=-100333444555,
+            source_chat_id=-100901,
             source_message_id=88,
             source_title="离线测试频道",
         )
@@ -367,7 +376,7 @@ class TestForwardHangFix(unittest.TestCase):
             self.assertEqual(len(fake_user.get_messages_calls), 0)
             rows, total = get_storage().list_pending()
             self.assertEqual(total, 1)
-            self.assertEqual((rows[0].chat_id, rows[0].message_id), (-100333444555, 88))
+            self.assertEqual((rows[0].chat_id, rows[0].message_id), (-100901, 88))
             self.assertEqual(len(fake_bot.sent), 1)
             self.assertEqual(len(fake_bot.edited), 1)
             self.assertIn("排队中", fake_bot.edited[0]["text"])
@@ -591,7 +600,7 @@ class TestForwardHangFix(unittest.TestCase):
         self.json_store.upsert_media(
             MediaIndexRecord(
                 file_unique_id="AgAD_DUP_HIT",
-                chat_id=-100888999000,
+                chat_id=-100900,
                 message_id=12,
                 chat_title="已归档频道",
                 media_type="video",
@@ -817,6 +826,526 @@ class TestForwardHangFix(unittest.TestCase):
             elapsed2 = time.monotonic() - t1
             self.assertIsNone(res2)
             self.assertLess(elapsed2, 0.5)
+
+        asyncio.run(_run())
+
+
+class _FakeNamingApp:
+    """Minimal Application double with NamingConfig and media-group raw caption LRU."""
+
+    def __init__(self, save_root: str):
+        from module.naming import NamingConfig
+
+        self.naming = NamingConfig(enabled=True)
+        self.date_format = "%Y_%m"
+        self.file_path_prefix = ["chat_title"]
+        self.save_path = save_root
+        self.temp_save_path = os.path.join(save_root, "temp")
+        self._raw_caps = {}
+        self._caps = {}
+
+    def set_raw_caption_name(self, chat_id, media_group_id, caption):
+        if media_group_id and caption:
+            self._raw_caps[(chat_id, media_group_id)] = str(caption)
+
+    def get_raw_caption_name(self, chat_id, media_group_id):
+        if not media_group_id:
+            return None
+        return self._raw_caps.get((chat_id, media_group_id))
+
+    def set_caption_name(self, chat_id, media_group_id, caption):
+        if media_group_id and caption:
+            self._caps[(chat_id, media_group_id)] = str(caption)
+
+    def get_caption_name(self, chat_id, media_group_id):
+        if not media_group_id:
+            return None
+        return self._caps.get((chat_id, media_group_id))
+
+    def get_file_save_path(self, _media_type, dirname, _dt):
+        return os.path.join(self.save_path, dirname)
+
+    def get_file_name(self, message_id, file_name, _caption):
+        return file_name or str(message_id)
+
+
+def _make_forwarded_photo_msg(
+    *,
+    pm_msg_id: int = 2001,
+    user_id: int = 9001,
+    source_chat_id: int = -1001234567890,
+    source_message_id: int = 100,
+    source_title: str = "西瓜短剧",
+    file_unique_id: str = "AgAD_PHOTO_001",
+    caption: str = None,
+    media_group_id: str = None,
+):
+    photo_obj = types.SimpleNamespace(
+        file_id=f"PFID_{pm_msg_id}",
+        file_unique_id=file_unique_id,
+        file_size=120_000,
+        width=1080,
+        height=1920,
+    )
+    fwd_chat = types.SimpleNamespace(id=source_chat_id, title=source_title, username="")
+    return types.SimpleNamespace(
+        id=pm_msg_id,
+        text=None,
+        caption=caption,
+        chat=types.SimpleNamespace(id=user_id, title=None, first_name="TestUser", username="testuser"),
+        from_user=types.SimpleNamespace(id=user_id, first_name="TestUser"),
+        media=types.SimpleNamespace(value="photo"),
+        video=None,
+        photo=photo_obj,
+        media_group_id=media_group_id,
+        forward_from_chat=fwd_chat,
+        forward_from_message_id=source_message_id,
+        empty=False,
+        date=None,
+    )
+
+
+class TestForwardCardNaming(unittest.TestCase):
+    """Verify Ack/task card/extra_data naming prefers derived_title and matches _get_media_meta."""
+
+    def setUp(self):
+        set_language(Language.ZH)
+        self._tmpdir = tempfile.TemporaryDirectory()
+        init_storage({"storage": {"backend": "file", "file": {"data_dir": self._tmpdir.name}}})
+        self.json_idx_path = os.path.join(self._tmpdir.name, "dedupe_index.json")
+        self.json_store = JsonDedupeStore(self.json_idx_path)
+        self.json_store.initialize()
+        self.dedupe_svc = DedupeService(
+            config=DedupeConfig(enabled=True, json_fallback_path=self.json_idx_path),
+            store=self.json_store,
+        )
+        set_dedupe_service(self.dedupe_svc)
+
+        self._orig_bot = bot_mod._bot.bot
+        self._orig_client = bot_mod._bot.client
+        self._orig_app = bot_mod._bot.app
+        self._orig_timeout = bot_mod.FORWARD_SOURCE_FETCH_TIMEOUT
+        bot_mod._bot.task_node.clear()
+        bot_mod._bot._cached_messages.clear()
+        bot_mod._bot._in_queue.clear()
+        bot_mod._bot._consuming.clear()
+        bot_mod._bg_tasks.clear()
+        self.fake_app = _FakeNamingApp(self._tmpdir.name)
+        bot_mod._bot.app = self.fake_app
+
+    def tearDown(self):
+        bot_mod._bot.bot = self._orig_bot
+        bot_mod._bot.client = self._orig_client
+        bot_mod._bot.app = self._orig_app
+        bot_mod.FORWARD_SOURCE_FETCH_TIMEOUT = self._orig_timeout
+        bot_mod._bot.task_node.clear()
+        bot_mod._bot._cached_messages.clear()
+        bot_mod._bot._in_queue.clear()
+        bot_mod._bot._consuming.clear()
+        bot_mod._bg_tasks.clear()
+        shutdown_dedupe()
+        shutdown_storage()
+        self._tmpdir.cleanup()
+
+    def test_xigua_date_name_ack_card_extra_data_and_media_meta_consistent(self):
+        import media_downloader as md
+
+        src_msg = _make_source_video_msg(
+            source_chat_id=-100901,
+            source_message_id=211,
+            source_title="西瓜短剧",
+            file_name="12月5日 (1)(9).mp4",
+            file_unique_id="AgAD_XIGUA_EP11",
+            caption="《为母则淫》 EP11",
+        )
+
+        async def _ok_fetch(_cid, _mid):
+            return src_msg
+
+        fake_bot = _FakeBotClient()
+        fake_user = _FakeUserClient(is_connected=True, handler=_ok_fetch)
+        bot_mod._bot.bot = fake_bot
+        bot_mod._bot.client = fake_user
+
+        fwd_msg = _make_forwarded_video_msg(
+            pm_msg_id=2101,
+            source_chat_id=-100901,
+            source_message_id=211,
+            source_title="西瓜短剧",
+            file_name="12月5日 (1)(9).mp4",
+            file_unique_id="AgAD_XIGUA_EP11",
+            caption="《为母则淫》 EP11",
+        )
+
+        async def _run():
+            # Candidate itself derives the clean title
+            cand = extract_media_candidate(
+                fwd_msg,
+                app=self.fake_app,
+                chat_id=-100901,
+                chat_title="西瓜短剧",
+            )
+            self.assertIsNotNone(cand)
+            self.assertEqual(cand.derived_title, "《为母则淫》 EP11")
+            self.assertEqual(resolve_candidate_display_name(cand), "《为母则淫》 EP11.mp4")
+
+            await bot_mod.download_forward_media(fake_bot, fwd_msg)
+            # Immediate Ack card already shows readable title, NOT date name
+            self.assertEqual(len(fake_bot.sent), 1)
+            ack_text = fake_bot.sent[0]["text"]
+            self.assertIn("《为母则淫》 EP11", ack_text)
+            self.assertNotIn("12月5日", ack_text)
+
+            await _drain_bg_tasks()
+
+            # QUEUED card edited in-place shows the same readable title
+            self.assertEqual(len(fake_bot.edited), 1)
+            queued_text = fake_bot.edited[0]["text"]
+            self.assertIn("《为母则淫》 EP11", queued_text)
+            self.assertNotIn("12月5日", queued_text)
+
+            # Task record, extra_data, and node.current_file_name all match
+            rows, total = get_storage().list_pending()
+            self.assertEqual(total, 1)
+            rec = rows[0]
+            self.assertEqual(rec.file_name, "《为母则淫》 EP11.mp4")
+            self.assertEqual(rec.extra_data.get("filename"), "《为母则淫》 EP11.mp4")
+            node = bot_mod._bot.task_node[rec.effective_task_id]
+            self.assertEqual(node.current_file_name, "《为母则淫》 EP11.mp4")
+
+            # Actual download path from _get_media_meta matches the exact same filename
+            orig_md_app = md.app
+            md.app = self.fake_app
+            try:
+                disk_path, _tmp_path, _fmt = await md._get_media_meta(
+                    -100901, src_msg, src_msg.video, "video", source_chat_title="西瓜短剧"
+                )
+                self.assertEqual(os.path.basename(disk_path), "《为母则淫》 EP11.mp4")
+                self.assertEqual(os.path.basename(disk_path), rec.file_name)
+            finally:
+                md.app = orig_md_app
+
+        asyncio.run(_run())
+
+    def test_media_group_forward_user_client_and_bot_client_fallback(self):
+        import media_downloader as md
+
+        # Case A: User Client ok path with distinct PM/source media_group_id and out-of-order fetch
+        src_photo = types.SimpleNamespace(
+            id=300,
+            text=None,
+            caption="😀 精彩更新 #《为母则淫》 EP11\n更多精彩见频道",
+            chat=types.SimpleNamespace(id=-100444555666, title="西瓜短剧", username=""),
+            media=types.SimpleNamespace(value="photo"),
+            video=None,
+            photo=types.SimpleNamespace(file_id="SP_300", file_unique_id="AgAD_MG_P1", file_size=50_000, width=1080, height=1920),
+            media_group_id="MG_SRC_1",
+            empty=False,
+            date=None,
+        )
+        src_video = _make_source_video_msg(
+            source_chat_id=-100444555666,
+            source_message_id=301,
+            source_title="西瓜短剧",
+            file_name="12月5日 (1)(9).mp4",
+            file_unique_id="AgAD_MG_V1",
+            caption=None,
+            media_group_id="MG_SRC_1",
+        )
+
+        async def _mg_fetch(_cid, mid):
+            if int(mid) == 300:
+                await asyncio.sleep(0.05)  # photo resolves slower than video
+                return src_photo
+            return src_video
+
+        fake_bot = _FakeBotClient()
+        fake_user = _FakeUserClient(is_connected=True, handler=_mg_fetch)
+        bot_mod._bot.bot = fake_bot
+        bot_mod._bot.client = fake_user
+
+        pm_photo = _make_forwarded_photo_msg(
+            pm_msg_id=2200,
+            source_chat_id=-100444555666,
+            source_message_id=300,
+            source_title="西瓜短剧",
+            file_unique_id="AgAD_MG_P1",
+            caption="😀 精彩更新 #《为母则淫》 EP11\n更多精彩见频道",
+            media_group_id="MG_PM_1",
+        )
+        pm_video = _make_forwarded_video_msg(
+            pm_msg_id=2201,
+            source_chat_id=-100444555666,
+            source_message_id=301,
+            source_title="西瓜短剧",
+            file_name="12月5日 (1)(9).mp4",
+            file_unique_id="AgAD_MG_V1",
+            caption=None,
+            media_group_id="MG_PM_1",
+        )
+
+        async def _run_user_client():
+            await bot_mod.download_forward_media(fake_bot, pm_photo)
+            await bot_mod.download_forward_media(fake_bot, pm_video)
+            # Video Ack card (2nd sent message) displays group-derived title
+            self.assertEqual(len(fake_bot.sent), 2)
+            self.assertIn("《为母则淫》 EP11", fake_bot.sent[1]["text"])
+            self.assertNotIn("12月5日", fake_bot.sent[1]["text"])
+
+            await _drain_bg_tasks()
+
+            rows, _ = get_storage().list_pending()
+            vrows = [r for r in rows if r.message_id == 301]
+            self.assertEqual(len(vrows), 1)
+            self.assertEqual(vrows[0].file_name, "《为母则淫》 EP11.mp4")
+            self.assertEqual(vrows[0].extra_data.get("filename"), "《为母则淫》 EP11.mp4")
+
+            # Verify video QUEUED card edited with derived title
+            vid_ack_id = fake_bot.sent[1]["id"]
+            vid_edits = [e for e in fake_bot.edited if e["message_id"] == vid_ack_id]
+            self.assertEqual(len(vid_edits), 1)
+            self.assertIn("《为母则淫》 EP11", vid_edits[0]["text"])
+            self.assertNotIn("12月5日", vid_edits[0]["text"])
+
+            # _get_media_meta on source video resolves identical filename
+            orig_md_app = md.app
+            md.app = self.fake_app
+            try:
+                disk_path, _, _ = await md._get_media_meta(
+                    -100444555666, src_video, src_video.video, "video", source_chat_title="西瓜短剧"
+                )
+                self.assertEqual(os.path.basename(disk_path), "《为母则淫》 EP11.mp4")
+            finally:
+                md.app = orig_md_app
+
+        asyncio.run(_run_user_client())
+
+        # Case B: Bot Client fallback (ChannelPrivate) on forwarded media group
+        async def _priv_fetch(_cid, _mid):
+            raise ChannelPrivate("400 CHANNEL_PRIVATE")
+
+        fake_bot_b = _FakeBotClient()
+        fake_user_b = _FakeUserClient(is_connected=True, handler=_priv_fetch)
+        bot_mod._bot.bot = fake_bot_b
+        bot_mod._bot.client = fake_user_b
+
+        pm_photo_b = _make_forwarded_photo_msg(
+            pm_msg_id=2300,
+            source_chat_id=-100555666777,
+            source_message_id=400,
+            source_title="私密西瓜短剧",
+            file_unique_id="AgAD_MG_P2",
+            caption="😀 精彩更新 #《为母则淫》 EP11\n更多精彩见频道",
+            media_group_id="MG_PM_2",
+        )
+        pm_video_b = _make_forwarded_video_msg(
+            pm_msg_id=2301,
+            source_chat_id=-100555666777,
+            source_message_id=401,
+            source_title="私密西瓜短剧",
+            file_name="12月5日 (1)(9).mp4",
+            file_unique_id="AgAD_MG_V2",
+            caption=None,
+            media_group_id="MG_PM_2",
+        )
+
+        async def _run_bot_fallback():
+            await bot_mod.download_forward_media(fake_bot_b, pm_photo_b)
+            await bot_mod.download_forward_media(fake_bot_b, pm_video_b)
+            self.assertIn("《为母则淫》 EP11", fake_bot_b.sent[1]["text"])
+            self.assertNotIn("12月5日", fake_bot_b.sent[1]["text"])
+
+            await _drain_bg_tasks()
+
+            rows, _ = get_storage().list_pending()
+            vrows = [r for r in rows if r.chat_id == 9001 and r.message_id == 2301]
+            self.assertEqual(len(vrows), 1)
+            self.assertTrue(vrows[0].extra_data.get("use_bot_client"))
+            self.assertEqual(vrows[0].file_name, "《为母则淫》 EP11.mp4")
+            self.assertEqual(vrows[0].extra_data.get("filename"), "《为母则淫》 EP11.mp4")
+
+            vid_ack_id = fake_bot_b.sent[1]["id"]
+            vid_edits = [e for e in fake_bot_b.edited if e["message_id"] == vid_ack_id]
+            self.assertEqual(len(vid_edits), 1)
+            self.assertIn("《为母则淫》 EP11", vid_edits[0]["text"])
+            self.assertNotIn("12月5日", vid_edits[0]["text"])
+
+            orig_md_app = md.app
+            md.app = self.fake_app
+            try:
+                disk_path, _, _ = await md._get_media_meta(
+                    9001, pm_video_b, pm_video_b.video, "video", source_chat_title="私密西瓜短剧"
+                )
+                self.assertEqual(os.path.basename(disk_path), "《为母则淫》 EP11.mp4")
+            finally:
+                md.app = orig_md_app
+
+        asyncio.run(_run_bot_fallback())
+
+    def test_direct_upload_and_bot_fallback_bad_names_img_digits_date(self):
+        cases = [
+            ("12月5日 (1)(9).mp4", "《为母则淫》 EP11", "《为母则淫》 EP11.mp4", "12月5日"),
+            ("IMG_6271.mp4", "标题：海边日落", "海边日落.mp4", "IMG_6271"),
+            ("123456.mp4", "标题：城市夜景", "城市夜景.mp4", "123456"),
+        ]
+
+        async def _priv_fetch(_cid, _mid):
+            raise ChannelPrivate("400 CHANNEL_PRIVATE")
+
+        for idx, (raw_fn, cap, expected_fn, bad_token) in enumerate(cases, start=1):
+            with self.subTest(raw_fn=raw_fn):
+                fake_bot = _FakeBotClient()
+                fake_user = _FakeUserClient(is_connected=True, handler=_priv_fetch)
+                bot_mod._bot.bot = fake_bot
+                bot_mod._bot.client = fake_user
+
+                # Direct upload (no forward_from_chat)
+                direct_msg = _make_forwarded_video_msg(
+                    pm_msg_id=2400 + idx,
+                    user_id=9001,
+                    file_name=raw_fn,
+                    file_unique_id=f"AgAD_DIRECT_BAD_{idx}",
+                    caption=cap,
+                )
+                direct_msg.forward_from_chat = None
+                direct_msg.forward_from_message_id = None
+
+                # Bot Client fallback forwarded message
+                fwd_msg = _make_forwarded_video_msg(
+                    pm_msg_id=2500 + idx,
+                    user_id=9001,
+                    source_chat_id=-100666777000 - idx,
+                    source_message_id=500 + idx,
+                    source_title="私密频道",
+                    file_name=raw_fn,
+                    file_unique_id=f"AgAD_FWD_BAD_{idx}",
+                    caption=cap,
+                )
+
+                async def _run():
+                    await bot_mod.download_forward_media(fake_bot, direct_msg)
+                    self.assertEqual(len(fake_bot.sent), 1)
+                    self.assertIn(expected_fn, fake_bot.sent[0]["text"])
+                    self.assertNotIn(bad_token, fake_bot.sent[0]["text"])
+
+                    await bot_mod.download_forward_media(fake_bot, fwd_msg)
+                    self.assertEqual(len(fake_bot.sent), 2)
+                    self.assertIn(expected_fn, fake_bot.sent[1]["text"])
+                    self.assertNotIn(bad_token, fake_bot.sent[1]["text"])
+
+                    await _drain_bg_tasks()
+
+                    self.assertEqual(len(fake_bot.edited), 1)
+                    self.assertIn(expected_fn, fake_bot.edited[0]["text"])
+                    self.assertNotIn(bad_token, fake_bot.edited[0]["text"])
+
+                    rows, _ = get_storage().list_pending()
+                    by_mid = {r.message_id: r for r in rows}
+                    self.assertEqual(by_mid[2400 + idx].file_name, expected_fn)
+                    self.assertEqual(by_mid[2400 + idx].extra_data.get("filename"), expected_fn)
+                    self.assertEqual(by_mid[2500 + idx].file_name, expected_fn)
+                    self.assertEqual(by_mid[2500 + idx].extra_data.get("filename"), expected_fn)
+
+                asyncio.run(_run())
+
+    def test_good_name_preserved_and_empty_derived_title_falls_back_to_raw(self):
+        import media_downloader as md
+
+        # Unit check on resolve_candidate_display_name
+        self.assertEqual(
+            resolve_candidate_display_name(
+                MediaCandidate(raw_file_name="raw_only.mp4", derived_title="")
+            ),
+            "raw_only.mp4",
+        )
+        self.assertEqual(
+            resolve_candidate_display_name(
+                MediaCandidate(raw_file_name="", derived_title="《为母则淫》 EP11")
+            ),
+            "《为母则淫》 EP11",
+        )
+        self.assertEqual(resolve_candidate_display_name(None), "")
+
+        fake_bot = _FakeBotClient()
+        fake_user = _FakeUserClient(is_connected=False)
+        bot_mod._bot.bot = fake_bot
+        bot_mod._bot.client = fake_user
+
+        # Good filename must remain untouched even when caption is present
+        good_msg = _make_forwarded_video_msg(
+            pm_msg_id=2601,
+            source_chat_id=-100902,
+            source_message_id=601,
+            source_title="高清影视",
+            file_name="正常好名_1080p.mp4",
+            file_unique_id="AgAD_GOOD_NAME_1",
+            caption="《为母则淫》 EP11",
+        )
+
+        # Fallback path when derived_title is empty -> uses raw_file_name
+        raw_fallback_msg = _make_forwarded_video_msg(
+            pm_msg_id=2602,
+            source_chat_id=-100902,
+            source_message_id=602,
+            source_title="高清影视",
+            file_name="fallback_raw_name.mp4",
+            file_unique_id="AgAD_RAW_FALLBACK_1",
+            caption=None,
+        )
+
+        async def _run():
+            await bot_mod.download_forward_media(fake_bot, good_msg)
+            self.assertIn("正常好名_1080p.mp4", fake_bot.sent[0]["text"])
+            self.assertNotIn("《为母则淫》", fake_bot.sent[0]["text"])
+
+            await _drain_bg_tasks()
+
+            self.assertIn("正常好名_1080p.mp4", fake_bot.edited[0]["text"])
+            rows, _ = get_storage().list_pending()
+            good_rows = [r for r in rows if r.message_id == 601]
+            self.assertEqual(len(good_rows), 1)
+            self.assertEqual(good_rows[0].file_name, "正常好名_1080p.mp4")
+
+            orig_md_app = md.app
+            md.app = self.fake_app
+            try:
+                disk_path, _, _ = await md._get_media_meta(
+                    -100902, good_msg, good_msg.video, "video", source_chat_title="高清影视"
+                )
+                self.assertEqual(os.path.basename(disk_path), "正常好名_1080p.mp4")
+            finally:
+                md.app = orig_md_app
+
+            # direct_download with prechecked candidate whose derived_title is "" -> falls back to raw
+            cand_empty_derived = MediaCandidate(
+                chat_id=-100902,
+                message_id=602,
+                chat_title="高清影视",
+                media_type="video",
+                file_unique_id="AgAD_RAW_FALLBACK_1",
+                raw_file_name="fallback_raw_name.mp4",
+                derived_title="",
+                file_size=120 * 1024 * 1024,
+            )
+            await bot_mod.direct_download(
+                bot_mod._bot,
+                -100902,
+                raw_fallback_msg,
+                raw_fallback_msg,
+                fake_user,
+                source_chat_id=-100902,
+                source_message_id=602,
+                source_chat_title="高清影视",
+                effective_message_id=602,
+                cache_download_message=False,
+                prechecked_dedupe=(cand_empty_derived, None),
+            )
+            rows2, _ = get_storage().list_pending()
+            fb_rows = [r for r in rows2 if r.message_id == 602]
+            self.assertEqual(len(fb_rows), 1)
+            self.assertEqual(fb_rows[0].file_name, "fallback_raw_name.mp4")
+            self.assertEqual(fb_rows[0].extra_data.get("filename"), "fallback_raw_name.mp4")
+            self.assertIn("fallback_raw_name.mp4", fake_bot.sent[-1]["text"])
 
         asyncio.run(_run())
 

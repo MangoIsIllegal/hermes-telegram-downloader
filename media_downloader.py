@@ -19,6 +19,7 @@ from module.dedupe import (
     extract_media_candidate,
     get_dedupe_service,
     init_dedupe,
+    resolve_candidate_display_name,
     shutdown_dedupe,
 )
 from module.download_stat import (
@@ -969,7 +970,7 @@ async def download_task(client: pyrogram.Client, message: pyrogram.types.Message
                 skip_fname = (
                     file_name
                     or getattr(node, "current_file_name", "")
-                    or (cand.raw_file_name if cand else "")
+                    or resolve_candidate_display_name(cand)
                     or ""
                 )
                 skip_size = file_size or (cand.file_size if cand else 0)
@@ -2230,7 +2231,7 @@ async def download_chat_task(
                                     chat_id=node.chat_id,
                                     msg_id=message.id,
                                     display_id=getattr(node, "task_id_display", "") or str(node.task_id),
-                                    file_name=_cand.raw_file_name or _cand.derived_title or "",
+                                    file_name=resolve_candidate_display_name(_cand),
                                     save_path=_cand.rel_path or _cand.raw_file_name or "",
                                     total_size=_cand.file_size,
                                     chat_title=getattr(node, "source_chat_title", "") or _cand.chat_title or "",
