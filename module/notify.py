@@ -130,6 +130,7 @@ _TEXTS: Dict[str, Tuple[str, str]] = {
     "batch_done": ("批量下载完成", "Batch Download Complete"),
     "batch_partial": ("批量下载完成（有失败）", "Batch Complete (With Failures)"),
     "batch_failed": ("批量下载失败", "Batch Download Failed"),
+    "batch_skipped": ("批量任务已跳过", "Batch Download Skipped"),
     "batch_empty": ("批量下载结束", "Batch Download Ended"),
     "forward_preparing": ("转发准备中", "Preparing Forward"),
     "forward_comments_preparing": ("转发至评论区 · 准备中", "Forward to Comments · Preparing"),
@@ -176,6 +177,7 @@ _TEXTS: Dict[str, Tuple[str, str]] = {
     "btn_cancel": ("⏹ 取消", "⏹ Cancel"),
     "btn_stop": ("⏹ 停止", "⏹ Stop"),
     "btn_retry": ("🔄 重试", "🔄 Retry"),
+    "btn_force_download": ("⬇️ 强制下载", "⬇️ Force Download"),
     "btn_stop_all": ("全部停止", "Stop All"),
     "btn_close": ("关闭", "Close"),
     "btn_confirm_stop_all": ("确认全部停止", "Confirm Stop All"),
@@ -207,6 +209,8 @@ _TEXTS: Dict[str, Tuple[str, str]] = {
     "toast_unsupported": ("不支持的操作", "Unsupported action"),
     "toast_retry_unavailable": ("该任务已不在失败列表或已在队列中", "Task is no longer failed or already queued"),
     "toast_retry_queued": ("已重新加入下载队列", "Re-added to download queue"),
+    "toast_force_unavailable": ("该跳过任务不可强制下载或已在队列中", "Skipped task is not force-downloadable or already queued"),
+    "toast_force_queued": ("已加入强制下载队列", "Queued for force download"),
     "toast_closed": ("已关闭", "Closed"),
     "toast_confirm_stop_all": ("请确认是否全部停止", "Please confirm stopping all tasks"),
     "toast_all_stopped": ("已全部停止", "All tasks stopped"),
@@ -218,6 +222,12 @@ _TEXTS: Dict[str, Tuple[str, str]] = {
     "skip_file_exists": ("文件已存在", "File already exists"),
     "skip_format_excluded": ("格式不在下载范围", "Media type not in download list"),
     "skip_no_media": ("消息无媒体", "No media in message"),
+    "skip_duplicate_file": ("重复文件", "Duplicate file"),
+    "skip_duplicate_file_in_channel": ("重复文件（已在频道 {channel} 下载）", "Duplicate file (already downloaded in {channel})"),
+    "skip_duplicate_version": ("已有更高清版本", "Higher-quality version already exists"),
+    "skip_duplicate_inflight": ("重复文件正在下载", "Duplicate file is currently downloading"),
+    "skip_matched_channel": ("命中频道", "Matched channel"),
+    "skip_matched_resolution": ("已有清晰度", "Existing quality"),
 }
 
 
@@ -251,6 +261,15 @@ _SKIP_REASON_ALIASES: Dict[str, str] = {
     "no_media": "skip_no_media",
     "消息无媒体": "skip_no_media",
     "no media in message": "skip_no_media",
+    "duplicate_file": "skip_duplicate_file",
+    "重复文件": "skip_duplicate_file",
+    "duplicate file": "skip_duplicate_file",
+    "duplicate_version": "skip_duplicate_version",
+    "已有更高清版本": "skip_duplicate_version",
+    "higher-quality version already exists": "skip_duplicate_version",
+    "duplicate_inflight": "skip_duplicate_inflight",
+    "重复文件正在下载": "skip_duplicate_inflight",
+    "duplicate file is currently downloading": "skip_duplicate_inflight",
 }
 
 
@@ -780,6 +799,8 @@ def resolve_task_phase(
             if getattr(node, "error_summary", ""):
                 return TaskPhase.FAILED
             return TaskPhase.EMPTY
+        if stats.success == 0 and stats.failed == 0 and stats.skipped > 0:
+            return TaskPhase.SKIPPED
         if stats.success == 0 and stats.failed > 0 and stats.skipped == 0:
             return TaskPhase.FAILED
         return TaskPhase.COMPLETED
@@ -1114,11 +1135,43 @@ def render_task_card(
             return "\n".join(lines)
 
         if phase is TaskPhase.SKIPPED:
-            skip_reason = format_skip_reason(getattr(node, "skip_reason", ""), lang=lang)
-            if _resolve_lang(lang) is Language.EN:
-                lines = [f"⏭ <b>{esc(_S('skipped', lang))} ({esc(skip_reason)})</b>  <code>#{did}</code>"]
+            raw_skip = str(getattr(node, "skip_reason", "") or "").strip()
+            dedupe_meta = getattr(node, "dedupe_meta", None)
+            if not isinstance(dedupe_meta, dict):
+                dedupe_meta = {}
+            matched = dedupe_meta.get("matched") if isinstance(dedupe_meta.get("matched"), dict) else {}
+            matched_channel = str(matched.get("chat_title") or "").strip()
+            matched_res = str(matched.get("resolution") or matched.get("resolution_tag") or "").strip()
+
+            if raw_skip == "duplicate_file":
+                if matched_channel:
+                    reason_text = _S("skip_duplicate_file_in_channel", lang, channel=matched_channel)
+                else:
+                    reason_text = _S("skip_duplicate_file", lang)
+                if _resolve_lang(lang) is Language.EN:
+                    lines = [f"⏭️ <b>{esc(_S('skipped', lang))}: {esc(reason_text)}</b>  <code>#{did}</code>"]
+                else:
+                    lines = [f"⏭️ <b>{esc(_S('skipped', lang))}：{esc(reason_text)}</b>  <code>#{did}</code>"]
+            elif raw_skip == "duplicate_version":
+                reason_text = _S("skip_duplicate_version", lang)
+                if _resolve_lang(lang) is Language.EN:
+                    lines = [f"⏭️ <b>{esc(_S('skipped', lang))}: {esc(reason_text)}</b>  <code>#{did}</code>"]
+                else:
+                    lines = [f"⏭️ <b>{esc(_S('skipped', lang))}：{esc(reason_text)}</b>  <code>#{did}</code>"]
+                if matched_channel:
+                    lines.append(f"{esc(_S('skip_matched_channel', lang))}：{esc(matched_channel)}")
+                if matched_res:
+                    lines.append(f"{esc(_S('skip_matched_resolution', lang))}：{esc(matched_res)}")
+            elif raw_skip == "duplicate_inflight":
+                lines = [f"⏳ <b>{esc(_S('skip_duplicate_inflight', lang))}</b>  <code>#{did}</code>"]
+                if matched_channel:
+                    lines.append(f"{esc(_S('skip_matched_channel', lang))}：{esc(matched_channel)}")
             else:
-                lines = [f"⏭ <b>{esc(_S('skipped', lang))}（{esc(skip_reason)}）</b>  <code>#{did}</code>"]
+                skip_reason = format_skip_reason(raw_skip, lang=lang)
+                if _resolve_lang(lang) is Language.EN:
+                    lines = [f"⏭ <b>{esc(_S('skipped', lang))} ({esc(skip_reason)})</b>  <code>#{did}</code>"]
+                else:
+                    lines = [f"⏭ <b>{esc(_S('skipped', lang))}（{esc(skip_reason)}）</b>  <code>#{did}</code>"]
             if fname:
                 lines.append(esc(fname))
             elif has_src:
@@ -1186,6 +1239,16 @@ def render_task_card(
         if has_src:
             lines.append(f"{esc(_S('source', lang))}：{esc(src_title)}")
         lines.append(esc(_S("no_matching_media", lang)))
+        return "\n".join(lines)
+
+    if phase is TaskPhase.SKIPPED:
+        lines = [f"⏭️ <b>{esc(_S('batch_skipped', lang))}</b>  <code>#{did}</code>"]
+        if has_src:
+            lines.append(f"{esc(_S('source', lang))}：{esc(src_title)}")
+        lines.append(f"{esc(_S('result', lang))}：{_format_result_summary(stats, lang)}")
+        elapsed_line = _format_elapsed_line(node, now, lang)
+        if elapsed_line:
+            lines.append(esc(elapsed_line))
         return "\n".join(lines)
 
     if phase is TaskPhase.CANCELLED:
@@ -1718,6 +1781,21 @@ def build_task_keyboard(
             if len(cb.encode("utf-8")) > 64:
                 cb = f"t:retry:{tid_str}"
             return _make_keyboard([[(_S("btn_retry", lang), cb)]])
+        if phase is TaskPhase.SKIPPED:
+            raw_skip = str(getattr(node, "skip_reason", "") or "").strip()
+            dedupe_meta = getattr(node, "dedupe_meta", None)
+            meta_force = dedupe_meta.get("force_downloadable") if isinstance(dedupe_meta, dict) else None
+            can_force = (
+                meta_force is True
+                or (meta_force is None and raw_skip in ("duplicate_file", "duplicate_version"))
+            )
+            if can_force:
+                force_id = _display_id(node)
+                cb = f"t:force:{force_id}"
+                if len(cb.encode("utf-8")) > 64:
+                    cb = f"t:force:{tid_str}"
+                return _make_keyboard([[(_S("btn_force_download", lang), cb)]])
+            return None
         return None
 
     # 批量下载 / 转发 / 监听转发：活跃态仅 [停止]，终态清空

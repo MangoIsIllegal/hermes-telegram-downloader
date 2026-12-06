@@ -20,6 +20,7 @@ from loguru import logger
 from ruamel import yaml
 
 from module.cloud_drive import CloudDrive, CloudDriveConfig
+from module.dedupe.config import DedupeConfig
 from module.filter import Filter
 from module.language import Language, set_language
 from module.naming import NamingConfig
@@ -205,6 +206,12 @@ class TaskNode:
         self.last_card_edit_time: float = 0.0
         self.current_file_name: str = ""
         self.forward_failed_items: list = []
+
+        # 去重预检与强制下载上下文（全部带默认值，兼容旧数据恢复）
+        self.bypass_dedupe: bool = False
+        self.dedupe_meta: dict = {}
+        self.dedupe_upgrade_of = None
+        self.dedupe_candidate = None
 
         # M5: Display ID is assigned explicitly by task creation entry points
         # via storage.next_display_id() — never burn task_counter inside __init__.
@@ -435,6 +442,7 @@ class Application:
         self.caption_name_dict: OrderedDict = OrderedDict()
         self.raw_caption_name_dict: OrderedDict = OrderedDict()
         self.naming: NamingConfig = NamingConfig()
+        self.dedupe: DedupeConfig = DedupeConfig()
         self.max_concurrent_transmissions: int = 1
         self.web_host: str = "0.0.0.0"
         self.web_port: int = 5000
@@ -504,6 +512,9 @@ class Application:
             self.storage_config = {}
         self.naming = NamingConfig.from_dict(
             _config.get("naming") if isinstance(_config.get("naming"), dict) else None
+        )
+        self.dedupe = DedupeConfig.from_dict(
+            _config.get("dedupe") if isinstance(_config.get("dedupe"), dict) else None
         )
         if _config.get("restart_program"):
             self.restart_program = _config["restart_program"]

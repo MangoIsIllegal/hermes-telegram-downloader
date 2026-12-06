@@ -93,4 +93,12 @@ storage:
 #       enabled: false
 #       max_len: 60
 
+# 下载去重配置（Phase 1：PG 去重索引 + PG 不可用时本地 JSON 回退，0 新哈希，预检 fail-open）
+dedupe:
+  enabled: true                                # 全局开关（默认 true）
+  shadow_mode: true                            # 低清版本预检先以 Shadow Mode 只记录不实际拦截；设为 false 开启正式拦截
+  precheck_timeout_ms: 100                     # 预检硬超时（毫秒），超时或异常一律 fail-open 放行正常下载
+  min_size_mb: 10                              # 参与低清版本判定的最小体积阈值（MB）
+  protected_forward_exempt: true               # 受保护转发任务（upload_telegram_chat_id 非空）全局豁免去重
+  json_fallback_path: ./log/dedupe_index.json  # PG 不可用时的本地 JSON 索引路径（位于现有 ./log 挂载内，原子写，非数据库）
 

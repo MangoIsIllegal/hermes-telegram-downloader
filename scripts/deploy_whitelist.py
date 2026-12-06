@@ -68,6 +68,7 @@ WHITELIST_MODULE_FILES: Sequence[str] = (
 
 # Explicit subdirectories allowed to sync (filtered against forbidden rules)
 WHITELIST_DIRS: Sequence[str] = (
+    "module/dedupe",
     "module/patches",
     "module/storage",
     "module/templates",
@@ -96,6 +97,11 @@ REQUIRED_CRITICAL_FILES: Sequence[str] = (
     "module/storage/file_backend.py",
     "module/storage/pg_backend.py",
     "module/storage/migrations/001_init.sql",
+    "module/storage/migrations/002_dedupe_index.sql",
+    "module/dedupe/__init__.py",
+    "module/dedupe/service.py",
+    "module/dedupe/store.py",
+    "module/dedupe/matcher.py",
 )
 
 # Hard-blocked path components & filenames (defense-in-depth)

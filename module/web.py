@@ -37,6 +37,7 @@ from module.download_stat import (
     set_download_state,
     snapshot_download_result,
 )
+from module.dedupe import get_dedupe_service, reason_label
 from module.runtime import runtime
 from module.storage import get_storage, get_storage_backend_name
 from utils.format import format_byte
@@ -177,11 +178,102 @@ def _scope_to_allowed_statuses(scope: str):
         return ("completed",)
     if s == "failed":
         return ("failed",)
+    if s == "skipped":
+        return ("skipped",)
     if s == "pending":
         return ("pending", "interrupted")
     if s == "active":
         return ("fetching", "downloading")
     return None
+
+
+def _build_optional_dedupe_field(extra_data, *, skip_reason: str = ""):
+    """Extract normalized optional structured `dedupe` dict from task extra_data (or None if absent)."""
+    extra = extra_data if isinstance(extra_data, dict) else {}
+    raw = extra.get("dedupe_meta")
+    if isinstance(raw, dict) and raw:
+        dm = dict(raw)
+        r = str(dm.get("reason") or skip_reason or "")
+        if r and not dm.get("reason"):
+            dm["reason"] = r
+        if r and not dm.get("reason_label"):
+            dm["reason_label"] = reason_label(r)
+        return dm
+    if skip_reason:
+        return {
+            "action": "skip",
+            "reason": skip_reason,
+            "reason_label": reason_label(skip_reason),
+            "shadow_hit": False,
+            "force_downloadable": skip_reason in ("duplicate_file", "duplicate_version", "file_exists"),
+            "current": {},
+            "matched": None,
+        }
+    if extra.get("force_download") or extra.get("bypass_dedupe"):
+        return {
+            "action": "allow",
+            "reason": "force_download",
+            "reason_label": reason_label("force_download"),
+            "shadow_hit": False,
+            "force_downloadable": False,
+            "current": {"file_unique_id": str(extra.get("file_unique_id") or "")},
+            "matched": None,
+        }
+    return None
+
+
+def _serialize_completed_records(records, offset: int, limit: int, total: int) -> dict:
+    result = []
+    for rec in records:
+        chat_id = str(rec.chat_id)
+        idx = str(rec.message_id if rec.message_id is not None else "")
+        task_id = f"{chat_id}_{idx}" if idx else str(rec.effective_task_id)
+        fpath = rec.save_path or rec.file_name or ""
+        chat_title = rec.chat_title or get_chat_title(rec.chat_id)
+        start_time = float(rec.started_at or rec.created_at or 0)
+        end_time = float(rec.completed_at or start_time or 0)
+        created_at = (
+            datetime.datetime.fromtimestamp(start_time).strftime("%m-%d %H:%M:%S")
+            if start_time
+            else ""
+        )
+        ts = end_time if end_time else start_time
+        completed_time = (
+            datetime.datetime.fromtimestamp(ts).strftime("%m-%d %H:%M:%S")
+            if ts
+            else ""
+        )
+        item = {
+            "task_id": task_id,
+            "chat": chat_id,
+            "chat_title": chat_title,
+            "id": idx,
+            "filename": os.path.basename(fpath) if fpath else f"msg_{idx}",
+            "total_size": format_byte(rec.total_size) if rec.total_size > 0 else "未知",
+            "total_size_bytes": rec.total_size,
+            "download_progress": "100.0",
+            "download_progress_raw": 100.0,
+            "download_speed": "0.00 B/s",
+            "eta": "",
+            "save_path": fpath.replace("\\", "/"),
+            "status": "completed",
+            "phase": "downloading",
+            "start_time": start_time,
+            "end_time": end_time,
+            "created_at": created_at,
+            "completed_time": completed_time,
+            "task_id_display": rec.display_id or task_id,
+        }
+        dedupe_info = _build_optional_dedupe_field(rec.extra_data)
+        if dedupe_info is not None:
+            item["dedupe"] = dedupe_info
+        result.append(item)
+    return {
+        "tasks": result,
+        "total": total,
+        "offset": offset,
+        "limit": limit,
+    }
 
 
 @_flask_app.before_request
@@ -224,6 +316,180 @@ def get_completed_count():
     """Lightweight endpoint: return only the total count of completed downloads.
     Used for polling to detect new completions without fetching full data."""
     return jsonify(total=_get_completed_count())
+
+
+@_flask_app.route("/get_completed_list")
+def get_completed_list():
+    """Return paginated completed downloads (with optional structured `dedupe` field)."""
+    offset = max(0, request.args.get("offset", 0, type=int))
+    limit = request.args.get("limit", 100, type=int)
+    search = request.args.get("search", "").strip()
+    records, total = get_storage().list_completed(offset=offset, limit=limit, search=search)
+    return jsonify(_serialize_completed_records(records, offset, limit, total))
+
+
+@_flask_app.route("/get_skipped_count")
+def get_skipped_count():
+    """Lightweight endpoint: return total count of skipped audit records (optionally filtered by reason)."""
+    reason = request.args.get("reason", "").strip()
+    return jsonify(total=get_storage().count_skipped(reason=reason))
+
+
+@_flask_app.route("/get_skipped_list")
+def get_skipped_list():
+    """Return paginated skipped audit tasks with structured `dedupe` details."""
+    offset = max(0, request.args.get("offset", 0, type=int))
+    limit = request.args.get("limit", 50, type=int)
+    search = request.args.get("search", "").strip()
+    reason = request.args.get("reason", "").strip()
+
+    records, total = get_storage().list_skipped(
+        offset=offset,
+        limit=limit,
+        search=search,
+        reason=reason,
+    )
+    items = []
+    for rec in records:
+        chat_id = str(rec.chat_id)
+        idx = str(rec.message_id if rec.message_id is not None else "")
+        composite = f"{chat_id}_{idx}" if idx else str(rec.effective_task_id)
+        fpath = rec.save_path or rec.file_name or ""
+        chat_title = rec.chat_title or get_chat_title(rec.chat_id)
+        skipped_ts = float(rec.skipped_at or rec.updated_at or rec.created_at or 0)
+        skipped_time = (
+            datetime.datetime.fromtimestamp(skipped_ts).strftime("%m-%d %H:%M:%S")
+            if skipped_ts
+            else ""
+        )
+        dedupe_info = _build_optional_dedupe_field(rec.extra_data, skip_reason=rec.skip_reason) or {}
+        eff_reason = str(rec.skip_reason or dedupe_info.get("reason") or "")
+        force_dl = dedupe_info.get("force_downloadable")
+        if force_dl is None:
+            force_dl = eff_reason in ("duplicate_file", "duplicate_version", "file_exists")
+        current_info = dict(dedupe_info.get("current") or {})
+        if not current_info.get("chat_title"):
+            current_info["chat_title"] = chat_title
+        if not current_info.get("chat_id"):
+            current_info["chat_id"] = rec.chat_id
+        if current_info.get("message_id") is None and rec.message_id is not None:
+            current_info["message_id"] = rec.message_id
+        if not current_info.get("file_name") and fpath:
+            current_info["file_name"] = os.path.basename(fpath)
+        if not current_info.get("file_size") and rec.total_size:
+            current_info["file_size"] = rec.total_size
+        if not current_info.get("file_size_label") and rec.total_size:
+            current_info["file_size_label"] = format_byte(rec.total_size)
+        if not current_info.get("display_id"):
+            current_info["display_id"] = rec.display_id or composite
+        dedupe_info["current"] = current_info
+        dedupe_info["reason"] = eff_reason
+        dedupe_info["reason_label"] = reason_label(eff_reason)
+        dedupe_info["force_downloadable"] = bool(force_dl)
+
+        items.append({
+            "task_id": str(rec.display_id or rec.effective_task_id or composite),
+            "internal_task_id": str(rec.effective_task_id) if rec.effective_task_id is not None else "",
+            "db_id": rec.id,
+            "task_id_display": rec.display_id or composite,
+            "chat": chat_id,
+            "chat_title": chat_title,
+            "id": idx,
+            "filename": os.path.basename(fpath) if fpath else (current_info.get("file_name") or f"msg_{idx}"),
+            "save_path": fpath.replace("\\", "/"),
+            "total_size": format_byte(rec.total_size) if rec.total_size > 0 else "未知",
+            "total_size_bytes": int(rec.total_size or 0),
+            "source_link": rec.source_link or "",
+            "from_user_id": str(rec.from_user_id) if rec.from_user_id not in (None, "", 0) else "",
+            "status": "skipped",
+            "skip_reason": eff_reason,
+            "skip_reason_label": reason_label(eff_reason),
+            "skipped_at": skipped_ts,
+            "skipped_time": skipped_time,
+            "force_downloadable": bool(force_dl),
+            "dedupe": dedupe_info,
+        })
+
+    return jsonify({
+        "tasks": items,
+        "total": total,
+        "offset": offset,
+        "limit": limit,
+        "reason": reason,
+    })
+
+
+@_flask_app.route("/force_download", methods=["POST"])
+def web_force_download():
+    """Force-download a skipped task (CSRF-protected; strictly requires status='skipped' + force_downloadable=True)."""
+    data = request.get_json(silent=True) or {}
+    task_id = request.args.get("task_id") or (data.get("task_id") if isinstance(data, dict) else None)
+    if not task_id or not str(task_id).strip():
+        return jsonify({"code": "0", "message": "task_id required"}), 400
+
+    tid_str = str(task_id).strip()
+    storage = get_storage()
+    existing = storage.find_task(tid_str, allowed_statuses=("skipped",))
+    if existing is None:
+        return jsonify({"code": "0", "message": "跳过任务不存在或已不在已跳过列表"}), 404
+
+    meta = (existing.extra_data or {}).get("dedupe_meta") if isinstance(existing.extra_data, dict) else {}
+    force_dl = meta.get("force_downloadable") if isinstance(meta, dict) else None
+    if force_dl is None:
+        force_dl = existing.skip_reason in ("duplicate_file", "duplicate_version", "file_exists")
+    if not bool(force_dl):
+        return jsonify({"code": "0", "message": "该跳过原因不支持强制下载"}), 400
+
+    # Write exclusion override before transitioning task (PG with JSON fallback)
+    try:
+        extra = existing.extra_data if isinstance(existing.extra_data, dict) else {}
+        fuid = (
+            str(extra.get("file_unique_id") or "")
+            or str(((meta or {}).get("current") or {}).get("file_unique_id") or "")
+        )
+        get_dedupe_service().record_force_exclusion(
+            file_unique_id=fuid,
+            chat_id=existing.chat_id,
+            message_id=existing.message_id,
+            reason="force_download",
+            created_by="webui",
+            task_id=existing.id if isinstance(existing.id, int) else None,
+        )
+    except Exception as exc:
+        logger.warning(f"web_force_download: record_force_exclusion warning for {tid_str}: {exc}")
+
+    forced = storage.force_download_skipped(tid_str)
+    if forced is None:
+        return jsonify({"code": "0", "message": "强制下载失败：同消息已在下载队列中或任务状态已变化"}), 409
+
+    clear_cancelled_task(
+        forced.composite_key,
+        str(forced.effective_task_id),
+        str(forced.display_id),
+        tid_str,
+    )
+    try:
+        from module.bot import schedule_webui_card_sync
+        schedule_webui_card_sync("force_queued", forced.effective_task_id, fallback_rec=forced)
+    except Exception:
+        pass
+
+    return jsonify({
+        "code": "1",
+        "message": "已加入强制下载队列",
+        "task_id": str(forced.effective_task_id),
+        "task_id_display": forced.display_id or str(forced.effective_task_id),
+    })
+
+
+@_flask_app.route("/clear_skipped", methods=["POST"])
+def web_clear_skipped():
+    """Clear ONLY skipped audit records; never touches dedupe index, completed/failed, or disk files."""
+    try:
+        cleared = get_storage().clear_skipped()
+        return jsonify({"code": "1", "cleared": cleared})
+    except Exception as e:
+        return jsonify({"code": "0", "message": str(e)})
 
 
 @_flask_app.route("/get_download_status")
@@ -345,53 +611,7 @@ def get_download_list():
 
     if already_down:
         records, total = get_storage().list_completed(offset=offset, limit=limit, search=search)
-        result = []
-        for rec in records:
-            chat_id = str(rec.chat_id)
-            idx = str(rec.message_id if rec.message_id is not None else "")
-            task_id = f"{chat_id}_{idx}" if idx else str(rec.effective_task_id)
-            fpath = rec.save_path or rec.file_name or ""
-            chat_title = rec.chat_title or get_chat_title(rec.chat_id)
-            start_time = float(rec.started_at or rec.created_at or 0)
-            end_time = float(rec.completed_at or start_time or 0)
-            created_at = (
-                datetime.datetime.fromtimestamp(start_time).strftime("%m-%d %H:%M:%S")
-                if start_time
-                else ""
-            )
-            ts = end_time if end_time else start_time
-            completed_time = (
-                datetime.datetime.fromtimestamp(ts).strftime("%m-%d %H:%M:%S")
-                if ts
-                else ""
-            )
-            result.append({
-                "task_id": task_id,
-                "chat": chat_id,
-                "chat_title": chat_title,
-                "id": idx,
-                "filename": os.path.basename(fpath) if fpath else f"msg_{idx}",
-                "total_size": format_byte(rec.total_size) if rec.total_size > 0 else "未知",
-                "total_size_bytes": rec.total_size,
-                "download_progress": "100.0",
-                "download_progress_raw": 100.0,
-                "download_speed": "0.00 B/s",
-                "eta": "",
-                "save_path": fpath.replace("\\", "/"),
-                "status": "completed",
-                "phase": "downloading",
-                "start_time": start_time,
-                "end_time": end_time,
-                "created_at": created_at,
-                "completed_time": completed_time,
-                "task_id_display": rec.display_id or task_id,
-            })
-        return jsonify({
-            "tasks": result,
-            "total": total,
-            "offset": offset,
-            "limit": limit,
-        })
+        return jsonify(_serialize_completed_records(records, offset, limit, total))
 
     search_lower = search.lower()
     download_result = snapshot_download_result()
@@ -464,7 +684,7 @@ def get_download_list():
                 if search_lower not in searchable:
                     continue
 
-            result.append({
+            active_item = {
                 "task_id": str(task_id),
                 "chat": str(chat_id),
                 "chat_title": chat_title,
@@ -484,7 +704,10 @@ def get_download_list():
                 "created_at": created_at,
                 "completed_time": "",
                 "task_id_display": value.get("task_id_display", "") or task_id,
-            })
+            }
+            if isinstance(value.get("dedupe_meta"), dict):
+                active_item["dedupe"] = dict(value["dedupe_meta"])
+            result.append(active_item)
 
     # Include storage-level 'fetching' tasks not yet mirrored in _download_result
     try:
@@ -502,7 +725,7 @@ def get_download_list():
                 else ""
             )
             chat_title = rec.chat_title or get_chat_title(rec.chat_id)
-            result.append({
+            fetch_item = {
                 "task_id": ckey,
                 "chat": str(rec.chat_id),
                 "chat_title": chat_title,
@@ -522,7 +745,11 @@ def get_download_list():
                 "created_at": created_at,
                 "completed_time": "",
                 "task_id_display": rec.display_id or ckey,
-            })
+            }
+            dedupe_info = _build_optional_dedupe_field(rec.extra_data)
+            if dedupe_info is not None:
+                fetch_item["dedupe"] = dedupe_info
+            result.append(fetch_item)
     except Exception:
         pass
 
@@ -544,7 +771,7 @@ def web_get_failed_downloads():
         ts = f.get("timestamp", 0)
         if ts:
             failed_time = datetime.datetime.fromtimestamp(ts).strftime("%m-%d %H:%M:%S")
-        result.append({
+        failed_item = {
             "task_id": str(f["task_id"]),
             "chat": str(chat_id),
             "chat_title": chat_title,
@@ -555,7 +782,10 @@ def web_get_failed_downloads():
             "failed_time": failed_time,
             "source_link": f.get("source_link", ""),
             "from_user_id": f.get("from_user_id", "") or "",
-        })
+        }
+        if isinstance(f.get("dedupe_meta"), dict):
+            failed_item["dedupe"] = dict(f["dedupe_meta"])
+        result.append(failed_item)
     return jsonify(result)
 
 
@@ -1195,7 +1425,7 @@ def web_get_pending_list():
         )
         queue_label = "已暂停" if paused else "等待中"
 
-        result.append({
+        pending_item = {
             "task_id": str(task_id),
             "task_id_display": task_id_display,
             "chat": str(task.get("chat_id", "")),
@@ -1209,7 +1439,11 @@ def web_get_pending_list():
             "wait_time": wait_time,
             "queue_label": queue_label,
             "is_paused": paused,
-        })
+        }
+        dedupe_info = _build_optional_dedupe_field(task.get("extra_data"))
+        if dedupe_info is not None:
+            pending_item["dedupe"] = dedupe_info
+        result.append(pending_item)
 
     # Sort by created_at ascending (earliest first)
     result.sort(key=lambda x: x.get("created_ts", 0))
@@ -1418,6 +1652,7 @@ async def _async_retry_download(
         node.source_chat_title = getattr(msg.chat, "title", "") or ""
         node.reply_chat_id = reused_reply_cid
         node.is_retry = True
+        node.bypass_dedupe = True
 
         # 先准备/复用任务卡并拿到 reply_message_id，再 save_task 与 node.is_running=True，
         # 彻底消除与 _pending_consumer_loop 竞态双发第二张卡的问题
@@ -1475,6 +1710,7 @@ async def _async_retry_download(
                 "source_chat_title": node.source_chat_title,
                 "reply_message_id": node.reply_message_id,
                 "reply_chat_id": node.reply_chat_id,
+                "bypass_dedupe": True,
             },
             replace_task_id=placeholder_task_id or None,
         )

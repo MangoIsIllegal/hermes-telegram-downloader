@@ -15,6 +15,12 @@ from rich.logging import RichHandler
 
 from module.app import Application, ChatDownloadConfig, DownloadStatus, TaskNode
 from module.bot import start_download_bot, stop_download_bot
+from module.dedupe import (
+    extract_media_candidate,
+    get_dedupe_service,
+    init_dedupe,
+    shutdown_dedupe,
+)
 from module.download_stat import (
     add_failed_download as _add_failed_download,
     clear_cancelled_task,
@@ -261,6 +267,37 @@ def _can_download(_type: str, file_formats: dict, file_format: Optional[str]) ->
 def _is_exist(file_path: str) -> bool:
     """Check if a file exists and it is not a directory."""
     return not os.path.isdir(file_path) and os.path.exists(file_path)
+
+
+def _next_non_clobbering_path(file_path: str) -> str:
+    """Generate a non-colliding file path (never overwriting/deleting existing disk files)."""
+    if not file_path or not _is_exist(file_path):
+        return file_path
+    root, ext = os.path.splitext(file_path)
+    for idx in range(2, 1000):
+        cand = f"{root} ({idx}){ext}"
+        if not _is_exist(cand):
+            return cand
+    return f"{root} ({int(time.time())}){ext}"
+
+
+def _build_message_source_link(node: TaskNode, message, message_id: int) -> str:
+    """Build clickable Telegram source link from node or message."""
+    if getattr(node, "source_chat_id", 0) and getattr(node, "source_message_id", 0):
+        source_id = node.source_chat_id
+        link_id = str(source_id)[4:] if str(source_id).startswith("-100") else str(source_id)
+        return f"https://t.me/c/{link_id}/{node.source_message_id}"
+    if message and getattr(message, "chat", None):
+        chat_id_for_link = message.chat.id
+        if getattr(message.chat, "username", None):
+            return f"https://t.me/{message.chat.username}/{message_id}"
+        link_id = (
+            str(chat_id_for_link)[4:]
+            if str(chat_id_for_link).startswith("-100")
+            else str(chat_id_for_link)
+        )
+        return f"https://t.me/c/{link_id}/{message_id}"
+    return ""
 
 
 def _cleanup_temp_file(temp_file_name: str):
@@ -756,9 +793,18 @@ async def save_msg_to_file(app, chat_id: Union[int, str], message: pyrogram.type
 async def download_task(client: pyrogram.Client, message: pyrogram.types.Message, node: TaskNode):
     """Download and Forward media"""
     message_id = message.id if message else getattr(node, "source_message_id", 0)
-    download_status, file_name, error_message = await download_media(
-        client, message, app.media_types, app.file_formats, node
-    )
+    try:
+        download_status, file_name, error_message = await download_media(
+            client, message, app.media_types, app.file_formats, node
+        )
+    finally:
+        try:
+            get_dedupe_service().unregister_inflight(
+                getattr(node, "dedupe_candidate", None),
+                task_id=node.task_id,
+            )
+        except Exception:
+            pass
     # Backfill source_chat_title from cache (populated during download_media)
     if not node.source_chat_title and getattr(node, 'source_chat_id', 0):
         from module.download_stat import get_chat_title as _gct
@@ -847,6 +893,30 @@ async def download_task(client: pyrogram.Client, message: pyrogram.types.Message
             total_size=file_size,
             chat_title=getattr(node, "source_chat_title", "") or "",
         )
+        # Phase 1 dedupe indexing: write metadata ONLY (0 hashing, never scans/deletes old files; failures never affect completion)
+        if not getattr(node, "upload_telegram_chat_id", None):
+            try:
+                cand = getattr(node, "dedupe_candidate", None)
+                if cand is None and message is not None:
+                    cand = extract_media_candidate(
+                        message,
+                        app=app,
+                        chat_id=node.chat_id,
+                        chat_title=getattr(node, "source_chat_title", "") or "",
+                        task_id=node.task_id if isinstance(node.task_id, int) else None,
+                        display_id=getattr(node, "task_id_display", "") or "",
+                    )
+                if cand is not None:
+                    get_dedupe_service().record_download_completed(
+                        cand,
+                        save_path=file_name or "",
+                        save_root=app.save_path,
+                        actual_file_size=file_size,
+                        upgrade_of=getattr(node, "dedupe_upgrade_of", None),
+                        match_reason=str((getattr(node, "dedupe_meta", None) or {}).get("match_detail") or ""),
+                    )
+            except Exception as idx_err:
+                logger.warning(f"Dedupe post-download indexing failed (ignored) msg={message_id}: {idx_err}")
         if node.bot:
             try:
                 from module.notify import throttle_notifier
@@ -859,6 +929,37 @@ async def download_task(client: pyrogram.Client, message: pyrogram.types.Message
         # Remove placeholder from active download list
         from module.download_stat import delete_download_result_entry as _ddre
         _ddre(node.chat_id, message_id)
+        # Persist skipped audit record (never mixed into completed/failed; never deleted by complete_bot_task)
+        if not getattr(node, "upload_telegram_chat_id", None):
+            try:
+                is_single_task = getattr(node, "limit", 0) == 1
+                cand = getattr(node, "dedupe_candidate", None)
+                skip_fname = (
+                    file_name
+                    or getattr(node, "current_file_name", "")
+                    or (cand.raw_file_name if cand else "")
+                    or ""
+                )
+                skip_size = file_size or (cand.file_size if cand else 0)
+                source_link = _build_message_source_link(node, message, message_id)
+                get_storage().mark_skipped(
+                    node.task_id if is_single_task else None,
+                    chat_id=node.chat_id,
+                    msg_id=message_id,
+                    display_id=getattr(node, "task_id_display", "") or str(node.task_id),
+                    file_name=skip_fname,
+                    save_path=skip_fname,
+                    total_size=skip_size,
+                    chat_title=getattr(node, "source_chat_title", "") or "",
+                    source_link=source_link,
+                    from_user_id=getattr(node, "from_user_id", "") or "",
+                    skip_reason=getattr(node, "skip_reason", "") or "file_exists",
+                    dedupe_meta=getattr(node, "dedupe_meta", None) or {},
+                    reply_message_id=getattr(node, "reply_message_id", 0) or 0,
+                    reply_chat_id=getattr(node, "reply_chat_id", 0) or 0,
+                )
+            except Exception as skip_err:
+                logger.warning(f"Failed to persist skipped audit record (chat={node.chat_id} msg={message_id}): {skip_err}")
     await upload_telegram_chat(
         client, node.upload_user if node.upload_user else client,
         app, node, message, download_status, file_name,
@@ -979,15 +1080,39 @@ async def download_media(
     """Download media from Telegram. Each file retried 3 times with 5s delay.
     Returns: (DownloadStatus, file_name, error_message)
     """
+    try:
+        return await _download_media_impl(client, message, media_types, file_formats, node)
+    finally:
+        try:
+            get_dedupe_service().unregister_inflight(
+                getattr(node, "dedupe_candidate", None),
+                task_id=getattr(node, "task_id", None),
+            )
+        except Exception:
+            pass
+
+
+async def _download_media_impl(
+    client: pyrogram.client.Client,
+    message: pyrogram.types.Message,
+    media_types: List[str],
+    file_formats: dict,
+    node: TaskNode,
+):
     file_name: str = ""
     ui_file_name: str = ""
     task_start_time: float = time.time()
     media_size = 0
     _media = None
+    _matched_media_type = ""
+    _dedupe_candidate = None
+    _inflight_registered = False
     error_message = ""  # Track specific error reason
     message_id = message.id if message else 0
     # 心跳 key：与 update_download_status / worker watchdog 一致
     composite_key = f"{node.chat_id}_{message_id}" if message else ""
+    is_protected_forward = bool(getattr(node, "upload_telegram_chat_id", None))
+    bypass_dedupe = bool(getattr(node, "bypass_dedupe", False))
     # Skip the initial fetch_message — the pending consumer already called
     # get_messages seconds ago, so the file reference is fresh. The extra
     # get_messages call here was causing indefinite blocks when TG rate-limits
@@ -1004,6 +1129,7 @@ async def download_media(
             _media = getattr(message, _type, None)
             if _media is None:
                 continue
+            _matched_media_type = _type
             file_name, temp_file_name, file_format = await _get_media_meta(
                 node.chat_id, message, _media, _type
             )
@@ -1015,15 +1141,76 @@ async def download_media(
                 node.current_file_name = ui_file_name
 
             if _can_download(_type, file_formats, file_format):
+                # Extract metadata candidate for dedupe precheck & post-download indexing (0 hashing)
+                try:
+                    _dedupe_candidate = extract_media_candidate(
+                        message,
+                        app=app,
+                        chat_id=node.chat_id,
+                        chat_title=getattr(node, "source_chat_title", "") or "",
+                        media_obj=_media,
+                        media_type=_type,
+                        task_id=node.task_id if isinstance(node.task_id, int) else None,
+                        display_id=getattr(node, "task_id_display", "") or "",
+                    )
+                    if _dedupe_candidate is not None and file_name:
+                        try:
+                            _dedupe_candidate.rel_path = os.path.relpath(file_name, app.save_path).replace("\\", "/")
+                        except ValueError:
+                            _dedupe_candidate.rel_path = file_name.replace("\\", "/")
+                    node.dedupe_candidate = _dedupe_candidate
+                except Exception as cand_err:
+                    logger.debug(f"Message[{message_id}]: extract_media_candidate warning: {cand_err}")
+
+                # Unified dedupe precheck fallback (exempt for protected forwards; fail-open on error/timeout)
+                if not is_protected_forward and _dedupe_candidate is not None:
+                    dedupe_svc = get_dedupe_service()
+                    dedupe_res = dedupe_svc.precheck(
+                        _dedupe_candidate,
+                        bypass_dedupe=bypass_dedupe,
+                        is_protected_forward=is_protected_forward,
+                        exclude_task_id=node.task_id,
+                    )
+                    if dedupe_res.should_skip:
+                        node.skip_reason = dedupe_res.reason
+                        node.dedupe_meta = dedupe_res.to_meta_dict()
+                        logger.info(
+                            f"id={message_id} {ui_file_name} dedupe skipped: "
+                            f"reason={dedupe_res.reason} ({dedupe_res.match_detail})"
+                        )
+                        return DownloadStatus.SkipDownload, None, ""
+                    if dedupe_res.shadow_hit or dedupe_res.reason == "upgrade_candidate":
+                        node.dedupe_meta = dedupe_res.to_meta_dict()
+                        node.dedupe_upgrade_of = dedupe_res.upgrade_of
+
                 if _is_exist(file_name):
                     file_size = os.path.getsize(file_name)
                     if media_size > 0 and file_size >= media_size:
-                        logger.info(
-                            f"id={message_id} {ui_file_name} "
-                            f"{_t('already download,download skipped')}."
-                        )
-                        node.skip_reason = "file_exists"
-                        return DownloadStatus.SkipDownload, None, ""
+                        if bypass_dedupe:
+                            file_name = _next_non_clobbering_path(file_name)
+                            ui_file_name = file_name
+                            if app.hide_file_name:
+                                ui_file_name = f"****{os.path.splitext(file_name)[-1]}"
+                            node.current_file_name = ui_file_name
+                            logger.info(
+                                f"id={message_id} bypass_dedupe active; using non-clobbering path {ui_file_name}"
+                            )
+                        else:
+                            logger.info(
+                                f"id={message_id} {ui_file_name} "
+                                f"{_t('already download,download skipped')}."
+                            )
+                            node.skip_reason = "file_exists"
+                            if _dedupe_candidate is not None:
+                                node.dedupe_meta = {
+                                    "action": "skip",
+                                    "reason": "file_exists",
+                                    "reason_label": "文件已存在",
+                                    "force_downloadable": True,
+                                    "current": _dedupe_candidate.to_summary_dict(),
+                                    "matched": None,
+                                }
+                            return DownloadStatus.SkipDownload, None, ""
                     elif file_size > 0:
                         # 先重命名原文件为 .bak，下载成功后再删除备份
                         backup_path = file_name + ".bak"
@@ -1035,6 +1222,14 @@ async def download_media(
                         )
             else:
                 node.skip_reason = "format_excluded"
+                node.dedupe_meta = {
+                    "action": "skip",
+                    "reason": "format_excluded",
+                    "reason_label": "格式不在下载范围",
+                    "force_downloadable": False,
+                    "current": _dedupe_candidate.to_summary_dict() if _dedupe_candidate else {},
+                    "matched": None,
+                }
                 return DownloadStatus.SkipDownload, None, ""
             break
     except Exception as e:
@@ -1047,7 +1242,22 @@ async def download_media(
     if _media is None:
         logger.warning(f"Message[{message_id}]: no media found in message, skipping download")
         node.skip_reason = "no_media"
+        node.dedupe_meta = {
+            "action": "skip",
+            "reason": "no_media",
+            "reason_label": "消息无媒体",
+            "force_downloadable": False,
+            "current": {},
+            "matched": None,
+        }
         return DownloadStatus.SkipDownload, None, ""
+    if not is_protected_forward and _dedupe_candidate is not None:
+        get_dedupe_service().register_inflight(
+            _dedupe_candidate,
+            task_id=node.task_id,
+            display_id=getattr(node, "task_id_display", "") or "",
+        )
+        _inflight_registered = True
     # Build source link from message for failed downloads
     source_link = ""
     if message and message.chat:
@@ -1609,6 +1819,10 @@ def _check_config() -> bool:
         )
 
         init_storage(app.config)
+        try:
+            init_dedupe(app.config)
+        except Exception as dedupe_err:
+            logger.warning(f"Dedupe initialization warning (fail-open): {dedupe_err}")
         load_downloads(force=True)
     except StorageStartupError as e:
         logger.error(f"Storage initialization failed (fail_fast): {e}")
@@ -1893,7 +2107,53 @@ async def download_chat_task(
             continue
         if app.exec_filter(chat_download_config, meta_data):
             if message.media:  # Only add to download queue if message has media
-                await add_download_task(message, node)
+                # Batch/config precheck (protected forwards with upload_telegram_chat_id are globally exempt)
+                _precheck_skipped = False
+                if not getattr(node, "upload_telegram_chat_id", None) and not getattr(node, "bypass_dedupe", False):
+                    try:
+                        _cand = extract_media_candidate(
+                            message,
+                            app=app,
+                            chat_id=node.chat_id,
+                            chat_title=getattr(node, "source_chat_title", "") or "",
+                            task_id=node.task_id if isinstance(node.task_id, int) else None,
+                            display_id=getattr(node, "task_id_display", "") or "",
+                        )
+                        if _cand is not None:
+                            _dres = get_dedupe_service().precheck(
+                                _cand,
+                                bypass_dedupe=False,
+                                is_protected_forward=False,
+                                exclude_task_id=node.task_id,
+                            )
+                            if _dres.should_skip:
+                                _precheck_skipped = True
+                                node.download_status[message.id] = DownloadStatus.SkipDownload
+                                node.total_task += 1
+                                node.stat(DownloadStatus.SkipDownload)
+                                node.skip_reason = _dres.reason
+                                node.dedupe_meta = _dres.to_meta_dict()
+                                _slink = _build_message_source_link(node, message, message.id)
+                                get_storage().mark_skipped(
+                                    None,
+                                    chat_id=node.chat_id,
+                                    msg_id=message.id,
+                                    display_id=getattr(node, "task_id_display", "") or str(node.task_id),
+                                    file_name=_cand.raw_file_name or _cand.derived_title or "",
+                                    save_path=_cand.rel_path or _cand.raw_file_name or "",
+                                    total_size=_cand.file_size,
+                                    chat_title=getattr(node, "source_chat_title", "") or _cand.chat_title or "",
+                                    source_link=_slink,
+                                    from_user_id=getattr(node, "from_user_id", "") or "",
+                                    skip_reason=_dres.reason,
+                                    dedupe_meta=_dres.to_meta_dict(),
+                                    reply_message_id=getattr(node, "reply_message_id", 0) or 0,
+                                    reply_chat_id=getattr(node, "reply_chat_id", 0) or 0,
+                                )
+                    except Exception as pre_err:
+                        logger.warning(f"download_chat_task dedupe precheck error (fail-open) msg={message.id}: {pre_err}")
+                if not _precheck_skipped:
+                    await add_download_task(message, node)
         else:
             node.download_status[message.id] = DownloadStatus.SkipDownload
             if message.media_group_id:
@@ -1932,6 +2192,20 @@ async def download_chat_task(
             await task_notifier.refresh_task_card(
                 node, force=True, force_phase=TaskPhase.EMPTY
             )
+            try:
+                from module.bot import _bot
+                from module.task_store import complete_task as _ct
+                _ct(node.task_id)
+                _bot.remove_task_node(node.task_id)
+            except Exception:
+                pass
+        elif node.is_finish():
+            # 所有条目在预检阶段即全部跳过（未入 worker 队列）：立即发送终态 SKIPPED 卡并清理父任务
+            from module.pyrogram_extension import report_bot_status
+            try:
+                await report_bot_status(node.bot, node, immediate_reply=True)
+            except Exception as e:
+                logger.warning(f"Failed to send all-skipped final bot status for task {node.task_id}: {e}")
             try:
                 from module.bot import _bot
                 from module.task_store import complete_task as _ct
@@ -2324,6 +2598,10 @@ def main():
             app.update_config()
         except Exception as e:
             logger.warning(f"Shutdown update_config error: {e}")
+        try:
+            shutdown_dedupe()
+        except Exception as e:
+            logger.warning(f"Shutdown dedupe error: {e}")
         try:
             shutdown_storage()
         except Exception as e:

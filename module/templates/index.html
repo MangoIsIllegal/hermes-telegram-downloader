@@ -1153,6 +1153,69 @@ a:hover { text-decoration: underline; }
   word-break: break-word;
 }
 .fail-reason svg { margin-top: 2px; color: var(--md-error); }
+.reason-select {
+  min-height: 40px;
+  padding: 0 12px;
+  border-radius: var(--r-full);
+  border: 1px solid var(--md-outline-variant);
+  background: var(--md-surface-container-low);
+  color: var(--md-on-surface);
+  font-size: 13px;
+  cursor: pointer;
+}
+.reason-select:focus {
+  outline: 2px solid var(--md-primary);
+  outline-offset: 1px;
+}
+.dedupe-detail {
+  margin-top: 8px;
+  padding: 9px 12px;
+  border-radius: var(--r-sm);
+  background: var(--md-surface-container-low);
+  border: 1px solid var(--md-outline-variant);
+  font-size: 12px;
+  color: var(--md-on-surface-variant);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.dedupe-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 6px 14px;
+}
+.dedupe-col-title {
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--md-on-surface-muted);
+  margin-bottom: 2px;
+}
+.dedupe-kv {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 10px;
+  line-height: 1.45;
+}
+.dedupe-kv span strong {
+  color: var(--md-on-surface);
+  font-weight: 600;
+}
+.force-dl-btn {
+  min-height: 34px;
+  padding: 0 12px;
+  border-radius: var(--r-full);
+  background: var(--md-primary-container);
+  color: var(--md-on-primary-container);
+  font-size: 12px;
+  font-weight: 650;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  white-space: nowrap;
+  transition: filter var(--dur-fast);
+}
+.force-dl-btn:hover { filter: brightness(0.95); }
+.force-dl-btn:disabled { opacity: 0.5; cursor: not-allowed; }
 .source-link-row {
   margin-top: 6px;
   display: flex;
@@ -1308,8 +1371,8 @@ html[data-theme="dark"] .batch-btn:hover { background: rgba(0, 0, 0, 0.28); }
 }
 .bottom-nav-in {
   display: grid;
-  grid-template-columns: repeat(4, 1fr);
-  gap: 4px;
+  grid-template-columns: repeat(5, 1fr);
+  gap: 2px;
 }
 .bn-item {
   min-height: 56px;
@@ -1723,6 +1786,11 @@ html[data-theme="dark"] .snackbar.info .sn-ico { color: #0B57D0; }
         <span class="nav-label">失败</span>
         <span class="nav-badge err" id="cntFailed" hidden></span>
       </button>
+      <button class="nav-item" role="tab" aria-selected="false" data-tab="skipped">
+        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="5 4 15 12 5 20 5 4"/><line x1="19" y1="5" x2="19" y2="19"/></svg>
+        <span class="nav-label">已跳过</span>
+        <span class="nav-badge warn" id="cntSkipped" hidden></span>
+      </button>
     </nav>
 
     <!-- Live Telemetry & Direct Concurrency Control -->
@@ -1947,6 +2015,47 @@ html[data-theme="dark"] .snackbar.info .sn-ico { color: #0B57D0; }
           <p>失败的下载会在这里显示</p>
         </div>
       </section>
+
+      <!-- ========== PANEL 5: 已跳过 ========== -->
+      <section data-panel="skipped" role="tabpanel" aria-label="已跳过任务" hidden>
+        <div class="panel-toolbar">
+          <label class="check-hit with-label">
+            <input type="checkbox" class="md-check" id="selAllSkipped">
+            <span>全选</span>
+          </label>
+          <div class="search-field">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="M21 21l-4.3-4.3"/></svg>
+            <input type="search" id="skippedSearch" placeholder="搜索文件名 / 频道 / task..." autocomplete="off" aria-label="搜索已跳过任务">
+            <button class="search-clear" id="skippedSearchClear" title="清除搜索" aria-label="清除搜索" hidden>
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M18 6L6 18M6 6l12 12"/></svg>
+            </button>
+          </div>
+          <select class="reason-select" id="skippedReasonFilter" aria-label="按跳过原因筛选">
+            <option value="">全部原因</option>
+            <option value="duplicate_file">重复文件</option>
+            <option value="duplicate_version">已有更高清版本</option>
+            <option value="duplicate_inflight">重复文件正在下载</option>
+            <option value="file_exists">文件已存在</option>
+            <option value="format_excluded">格式不在下载范围</option>
+            <option value="no_media">消息无媒体</option>
+          </select>
+          <span class="toolbar-spacer"></span>
+          <span class="toolbar-meta" id="skippedToolbarMeta"></span>
+          <button class="md-btn danger-tonal" id="clearSkippedBtn" disabled title="清空已跳过审计记录（不影响去重索引与磁盘文件）">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 6h18M8 6V4a1 1 0 011-1h6a1 1 0 011 1v2m3 0v14a2 2 0 01-2 2H7a2 2 0 01-2-2V6"/></svg>
+            <span>清空跳过记录</span>
+          </button>
+        </div>
+        <div class="task-list" id="listSkipped"></div>
+        <div class="empty-state" id="emptySkipped" hidden>
+          <div class="empty-ico">
+            <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><polygon points="5 4 15 12 5 20 5 4"/><line x1="19" y1="5" x2="19" y2="19"/></svg>
+          </div>
+          <h3 id="emptySkippedTitle">暂无已跳过任务</h3>
+          <p id="emptySkippedDesc">命中去重或已存在而跳过的任务会在这里显示</p>
+        </div>
+        <div class="list-footer" id="skippedFooter" hidden></div>
+      </section>
     </main>
   </div>
 </div>
@@ -1981,6 +2090,13 @@ html[data-theme="dark"] .snackbar.info .sn-ico { color: #0B57D0; }
         <span class="bn-badge err" id="bnFailed"></span>
       </span>
       <span>失败</span>
+    </button>
+    <button class="bn-item" role="tab" aria-selected="false" data-tab="skipped">
+      <span class="bn-pill">
+        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="5 4 15 12 5 20 5 4"/><line x1="19" y1="5" x2="19" y2="19"/></svg>
+        <span class="bn-badge warn" id="bnSkipped"></span>
+      </span>
+      <span>已跳过</span>
     </button>
   </div>
 </nav>
@@ -2020,6 +2136,22 @@ html[data-theme="dark"] .snackbar.info .sn-ico { color: #0B57D0; }
     <div class="dialog-actions">
       <button class="md-btn text" id="clearModalCancel">取消</button>
       <button class="md-btn danger" id="clearModalConfirm">确认清空</button>
+    </div>
+  </div>
+</div>
+
+<!-- ================= Clear Skipped Audit Confirmation Dialog ================= -->
+<div class="modal-scrim" id="clearSkippedModalScrim" role="presentation">
+  <div class="md-dialog" role="dialog" aria-modal="true" aria-labelledby="clearSkippedModalTitle">
+    <h2 class="dialog-title" id="clearSkippedModalTitle">清空跳过审计记录</h2>
+    <p class="dialog-sub">将清空已跳过列表中的审计记录（不影响去重索引与磁盘文件）</p>
+    <div class="dialog-callout info">
+      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="margin-top:2px"><circle cx="12" cy="12" r="9"/><path d="M12 16v-4m0-4h.01"/></svg>
+      <span id="clearSkippedModalInfoText">此操作仅清空已跳过展示记录，不会清除去重索引，也不会删除磁盘文件。</span>
+    </div>
+    <div class="dialog-actions">
+      <button class="md-btn text" id="clearSkippedCancel">取消</button>
+      <button class="md-btn danger" id="clearSkippedConfirm">确认清空</button>
     </div>
   </div>
 </div>
@@ -2187,11 +2319,24 @@ const state = {
   pendingTasks: [],
   completedTasks: [],
   failedTasks: [],
+  skippedTasks: [],
   pendingTotal: 0,
   completedTotal: 0,
   completedLastTotal: 0,
   completedSearchTotal: 0,
   completedLoadedOnce: false,
+  skippedTotal: 0,
+  skippedFilteredTotal: 0,
+  skippedLoadedOnce: false,
+  skippedOffset: 0,
+  skippedLimit: 50,
+  skippedHasMore: true,
+  skippedLoading: false,
+  skippedSeq: 0,
+  skippedSearch: '',
+  skippedReason: '',
+  skippedSearchTimer: null,
+  clearingSkipped: false,
   pendingOffset: 0,
   pendingLimit: 100,
   pendingHasMore: true,
@@ -2226,7 +2371,8 @@ const inFlight = {
   active: false,
   failed: false,
   pendingPoll: false,
-  completedPoll: false
+  completedPoll: false,
+  skippedPoll: false
 };
 
 /* ==========================================================================
@@ -2409,6 +2555,7 @@ function renderCountsAndHeader() {
   const cPending = state.pendingTotal;
   const cCompleted = state.completedTotal;
   const cFailed = state.failedTasks.length;
+  const cSkipped = state.skippedTotal;
 
   const setBadge = (id, n) => {
     const el = document.getElementById(id);
@@ -2420,11 +2567,13 @@ function renderCountsAndHeader() {
   setBadge('cntPending', cPending);
   setBadge('cntCompleted', cCompleted);
   setBadge('cntFailed', cFailed);
+  setBadge('cntSkipped', cSkipped);
 
   $('#bnActive').textContent = cActive > 0 ? String(cActive) : '';
   $('#bnPending').textContent = cPending > 0 ? (cPending > 99 ? '99+' : String(cPending)) : '';
   $('#bnCompleted').textContent = cCompleted > 0 ? (cCompleted > 99 ? '99+' : String(cCompleted)) : '';
   $('#bnFailed').textContent = cFailed > 0 ? String(cFailed) : '';
+  $('#bnSkipped').textContent = cSkipped > 0 ? (cSkipped > 99 ? '99+' : String(cSkipped)) : '';
 
   const dl = state.activeTasks.filter(t => t.status === 'active' && t.phase !== 'fetching').length;
   const paused = state.activeTasks.filter(t => t.status === 'paused').length;
@@ -2435,7 +2584,8 @@ function renderCountsAndHeader() {
     active: ['下载中', cActive ? `${dl} 个下载中${paused ? ` · ${paused} 个已暂停` : ''}${other ? ` · ${other} 个准备中` : ''}${maxWStr}` : '暂无下载任务，队列空闲'],
     pending: ['待下载', cPending ? `${cPending} 个待下载 · 队列按消息顺序处理` : '没有待下载任务'],
     completed: ['已完成', `${cCompleted} 条完成记录 · 支持按文件名 / 频道 / task 搜索`],
-    failed: ['失败', cFailed ? `${cFailed} 个失败任务 · 可查看失败原因、源链接或重试` : '暂无失败任务']
+    failed: ['失败', cFailed ? `${cFailed} 个失败任务 · 可查看失败原因、源链接或重试` : '暂无失败任务'],
+    skipped: ['已跳过', `${cSkipped} 条跳过记录 · 支持按原因筛选、查看命中详情或强制下载`]
   };
   const [title, sub] = titles[state.tab];
   $('#wsTitle').textContent = title;
@@ -2448,10 +2598,20 @@ function renderCountsAndHeader() {
     ? `匹配 ${shownCompTotal} 条记录`
     : `${state.completedTotal} 条完成记录`;
   $('#failedToolbarMeta').textContent = cFailed > 0 ? `${cFailed} 个失败任务` : '';
+  const hasSkipFilter = !!(state.skippedSearch || state.skippedReason);
+  const shownSkipTotal = hasSkipFilter ? state.skippedFilteredTotal : state.skippedTotal;
+  const skipMetaEl = $('#skippedToolbarMeta');
+  if (skipMetaEl) {
+    skipMetaEl.textContent = hasSkipFilter
+      ? `匹配 ${shownSkipTotal} 条记录`
+      : `${state.skippedTotal} 条跳过记录`;
+  }
 
   // Clear Completed Button disabled when no completed records
   const clearBtn = $('#clearCompletedBtn');
   if (clearBtn) clearBtn.disabled = state.completedTotal <= 0 || state.clearingCompleted;
+  const clearSkipBtn = $('#clearSkippedBtn');
+  if (clearSkipBtn) clearSkipBtn.disabled = state.skippedTotal <= 0 || state.clearingSkipped;
 
   // Contextual Header Actions (Retry All on Failed Tab)
   const headerAct = $('#wsHeaderActions');
@@ -3166,6 +3326,304 @@ function renderFailed() {
 }
 
 /* ==========================================================================
+   Skipped Tasks (Dedupe Audit, Search, Reason Filter, Pagination, Force Download)
+   ========================================================================== */
+function fmtDurationSec(sec) {
+  const s = Math.max(0, Math.floor(Number(sec) || 0));
+  if (!s) return '';
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  const rem = s % 60;
+  if (h > 0) return `${h}:${String(m).padStart(2, '0')}:${String(rem).padStart(2, '0')}`;
+  return `${m}:${String(rem).padStart(2, '0')}`;
+}
+
+function skippedRowHtml(t) {
+  const sel = state.selected.has(t.task_id);
+  const tidTxt = t.task_id_display || t.task_id;
+  const chatTxt = t.chat_title || t.chat || '';
+  const dedupe = (t.dedupe && typeof t.dedupe === 'object') ? t.dedupe : {};
+  const cur = (dedupe.current && typeof dedupe.current === 'object') ? dedupe.current : {};
+  const matched = (dedupe.matched && typeof dedupe.matched === 'object') ? dedupe.matched : null;
+  const reasonLbl = t.skip_reason_label || dedupe.reason_label || t.skip_reason || '已跳过';
+  const curRes = cur.resolution || cur.resolution_tag || '';
+  const curDur = fmtDurationSec(cur.duration_sec);
+  const curSize = cur.file_size_label || (t.total_size && t.total_size !== '未知' ? t.total_size : '');
+
+  let matchedHtml = '';
+  if (matched) {
+    const mChan = matched.chat_title || (matched.chat_id ? String(matched.chat_id) : '');
+    const mDid = matched.display_id || (matched.task_id ? String(matched.task_id) : '');
+    const mRes = matched.resolution || matched.resolution_tag || '';
+    const mDur = fmtDurationSec(matched.duration_sec);
+    const mSize = matched.file_size_label || (matched.file_size ? formatBytes(matched.file_size) : '');
+    const mFile = matched.file_name || matched.rel_path || '';
+    matchedHtml = `
+      <div>
+        <div class="dedupe-col-title">命中记录</div>
+        <div class="dedupe-kv">
+          ${mChan ? `<span>频道: <strong>${esc(mChan)}</strong></span>` : ''}
+          ${mDid ? `<span>任务: <strong class="mono">#${esc(mDid)}</strong></span>` : ''}
+          ${mRes ? `<span>分辨率: <strong>${esc(mRes)}</strong></span>` : ''}
+          ${mSize ? `<span>大小: <strong class="num">${esc(mSize)}</strong></span>` : ''}
+          ${mDur ? `<span>时长: <strong class="num">${esc(mDur)}</strong></span>` : ''}
+          ${mFile ? `<span title="${esc(mFile)}">文件: <strong>${esc(mFile)}</strong></span>` : ''}
+        </div>
+      </div>`;
+  }
+
+  return `
+    <div class="task-row${sel ? ' selected' : ''}" data-id="${esc(t.task_id)}" data-kind="skipped">
+      <label class="check-hit" aria-label="选择已跳过任务 ${esc(tidTxt)}">
+        <input type="checkbox" class="md-check" ${sel ? 'checked' : ''}>
+      </label>
+      <div class="task-main">
+        <div class="task-title-line">
+          <span class="file-kind-ico" aria-hidden="true">${fileKindIcon(t.filename)}</span>
+          <div class="task-title" title="${esc(t.filename)}">${esc(t.filename || '(未命名文件)')}</div>
+        </div>
+        <div class="task-meta">
+          <span class="st-badge warn"><span class="bdot"></span>${esc(reasonLbl)}</span>
+          ${chatTxt ? `<span class="meta-chip" title="${esc(chatTxt)}">${esc(chatTxt)}</span><span class="meta-sep">·</span>` : ''}
+          <span class="meta-tid">task ${esc(tidTxt)}</span>
+          ${t.skipped_time ? `<span class="meta-sep">·</span><span>${esc(t.skipped_time)}</span>` : ''}
+          ${curSize ? `<span class="meta-sep">·</span><span class="num">${esc(curSize)}</span>` : ''}
+          ${curRes ? `<span class="meta-sep">·</span><span>${esc(curRes)}</span>` : ''}
+          ${curDur ? `<span class="meta-sep">·</span><span class="num">${esc(curDur)}</span>` : ''}
+        </div>
+        <div class="dedupe-detail">
+          <div class="dedupe-grid">
+            <div>
+              <div class="dedupe-col-title">原任务信息</div>
+              <div class="dedupe-kv">
+                ${chatTxt ? `<span>频道: <strong>${esc(chatTxt)}</strong></span>` : ''}
+                <span>原因: <strong>${esc(reasonLbl)}</strong></span>
+                ${curRes ? `<span>分辨率: <strong>${esc(curRes)}</strong></span>` : ''}
+                ${curSize ? `<span>大小: <strong class="num">${esc(curSize)}</strong></span>` : ''}
+                ${curDur ? `<span>时长: <strong class="num">${esc(curDur)}</strong></span>` : ''}
+                ${t.skipped_time ? `<span>时间: <strong class="num">${esc(t.skipped_time)}</strong></span>` : ''}
+              </div>
+            </div>
+            ${matchedHtml}
+          </div>
+        </div>
+        ${t.source_link ? `
+          <div class="source-link-row">
+            ${ICO.link}
+            ${safeHttpUrl(t.source_link)
+              ? `<a href="${esc(safeHttpUrl(t.source_link))}" target="_blank" rel="noopener noreferrer">${esc(safeHttpUrl(t.source_link))}</a>`
+              : `<span>${esc(t.source_link)}</span>`}
+            <button class="mini-copy-btn" data-act="copy-link" data-val="${esc(t.source_link)}" title="复制源链接">${ICO.copy}<span>复制</span></button>
+          </div>` : ''}
+      </div>
+      <div class="task-nums"></div>
+      <div class="task-actions">
+        ${t.force_downloadable ? `<button class="force-dl-btn" data-act="force-download" title="跳过查重并强制加入下载队列">⬇️ 强制下载</button>` : ''}
+        <button class="icon-btn danger" data-act="delete" title="删除审计记录" aria-label="删除跳过记录">${ICO.trash}</button>
+      </div>
+    </div>`;
+}
+
+function renderSkippedFooter() {
+  const footer = $('#skippedFooter');
+  if (!footer) return;
+  const tasks = state.skippedTasks;
+  if (state.skippedLoading) {
+    footer.hidden = false;
+    footer.innerHTML = '<span class="spin-row"><span class="spinner"></span>正在加载已跳过记录…</span>';
+    return;
+  }
+  if (!tasks.length) {
+    footer.hidden = true;
+    footer.innerHTML = '';
+    return;
+  }
+  footer.hidden = false;
+  const hasFilter = !!(state.skippedSearch || state.skippedReason);
+  const total = hasFilter ? state.skippedFilteredTotal : state.skippedTotal;
+  if (state.skippedHasMore) {
+    footer.innerHTML = `<span>已加载 ${tasks.length} / ${total} 条</span><button class="md-btn outlined" id="loadMoreSkippedBtn">加载更多</button>`;
+    const btn = $('#loadMoreSkippedBtn');
+    if (btn) btn.addEventListener('click', () => loadMoreSkipped());
+  } else {
+    footer.innerHTML = `<span>已显示全部 ${tasks.length} 条跳过记录</span>`;
+  }
+}
+
+function renderSkipped() {
+  const list = $('#listSkipped');
+  const tasks = state.skippedTasks;
+  const hasFilter = !!(state.skippedSearch || state.skippedReason);
+  const emptyEl = $('#emptySkipped');
+  if (emptyEl) {
+    emptyEl.hidden = tasks.length > 0 || state.skippedLoading;
+    const tEl = $('#emptySkippedTitle');
+    const dEl = $('#emptySkippedDesc');
+    if (tEl) tEl.textContent = hasFilter ? '没有匹配的跳过记录' : '暂无已跳过任务';
+    if (dEl) dEl.textContent = hasFilter ? '尝试更换关键词或跳过原因筛选' : '命中去重或已存在而跳过的任务会在这里显示';
+  }
+  pruneSelectedForTab('skipped', tasks);
+  const sig = tasks.map(t => `${t.task_id}:${t.skipped_at || ''}:${t.skip_reason || ''}:${t.force_downloadable ? 1 : 0}`).join('|');
+  if (list.dataset.sig !== sig) {
+    list.dataset.sig = sig;
+    list.innerHTML = tasks.map(skippedRowHtml).join('');
+  }
+  renderSkippedFooter();
+  updateBatchBar();
+}
+
+async function loadMoreSkipped() {
+  if (state.skippedLoading || !state.skippedHasMore) return;
+  state.skippedLoading = true;
+  renderSkippedFooter();
+  const reqSeq = state.skippedSeq;
+  const reqSearch = state.skippedSearch;
+  const reqReason = state.skippedReason;
+  try {
+    const q = new URLSearchParams({
+      offset: String(state.skippedOffset),
+      limit: String(state.skippedLimit),
+    });
+    if (reqSearch) q.set('search', reqSearch);
+    if (reqReason) q.set('reason', reqReason);
+    const d = await apiJson(`/get_skipped_list?${q.toString()}`);
+    if (reqSeq !== state.skippedSeq || reqSearch !== state.skippedSearch || reqReason !== state.skippedReason) {
+      return;
+    }
+    const tasks = Array.isArray(d.tasks) ? d.tasks : [];
+    const existing = new Set(state.skippedTasks.map(t => t.task_id));
+    const fresh = tasks.filter(t => !existing.has(t.task_id));
+    state.skippedTasks = [...state.skippedTasks, ...fresh];
+    state.skippedOffset += tasks.length;
+    state.skippedLoadedOnce = true;
+
+    const respTotal = Number(d.total ?? state.skippedTasks.length);
+    if (reqSearch || reqReason) {
+      state.skippedFilteredTotal = respTotal;
+    } else {
+      state.skippedTotal = respTotal;
+      state.skippedFilteredTotal = respTotal;
+    }
+    if (tasks.length < state.skippedLimit || state.skippedTasks.length >= respTotal) {
+      state.skippedHasMore = false;
+    }
+    renderSkipped();
+    renderCountsAndHeader();
+  } catch (e) {}
+  if (reqSeq === state.skippedSeq) {
+    state.skippedLoading = false;
+    renderSkipped();
+  }
+}
+
+function resetSkippedList() {
+  state.skippedSeq++;
+  state.skippedTasks = [];
+  state.skippedOffset = 0;
+  state.skippedHasMore = true;
+  state.skippedLoading = false;
+  const list = $('#listSkipped');
+  if (list) list.dataset.sig = '';
+  loadMoreSkipped();
+}
+
+async function refreshSkippedCount() {
+  try {
+    const d = await apiJson('/get_skipped_count');
+    state.skippedTotal = Number(d.total ?? 0);
+    renderCountsAndHeader();
+  } catch (e) {}
+}
+
+async function pollSkippedCount() {
+  if (inFlight.skippedPoll) return;
+  inFlight.skippedPoll = true;
+  try {
+    const d = await apiJson('/get_skipped_count');
+    const newTotal = Number(d.total ?? 0);
+    const changed = newTotal !== state.skippedTotal;
+    state.skippedTotal = newTotal;
+    if (changed && state.tab === 'skipped' && state.skippedLoadedOnce) {
+      resetSkippedList();
+    }
+    renderCountsAndHeader();
+  } catch (e) {} finally {
+    inFlight.skippedPoll = false;
+  }
+}
+
+async function forceDownloadSkipped(taskId) {
+  try {
+    const d = await apiJson('/force_download', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ task_id: taskId }),
+    });
+    if (d && d.code === '1') {
+      showToast(d.message || '已加入强制下载队列');
+      state.skippedTasks = state.skippedTasks.filter(t => t.task_id !== taskId);
+      state.selected.delete(taskId);
+      state.skippedTotal = Math.max(0, state.skippedTotal - 1);
+      $('#listSkipped').dataset.sig = '';
+      renderSkipped();
+      renderCountsAndHeader();
+      fetchPending(true).catch(() => {});
+      fetchActive().catch(() => {});
+    } else {
+      showToast((d && d.message) || '强制下载失败', 'error');
+    }
+  } catch (e) {
+    showToast('网络错误: ' + (e && e.message || '未知错误'), 'error');
+  }
+}
+
+function openClearSkippedModal() {
+  if (state.skippedTotal <= 0 || state.clearingSkipped) return;
+  $('#clearSkippedModalInfoText').textContent = `当前共有 ${state.skippedTotal} 条已跳过审计记录。确认后仅清空已跳过列表，不会清除去重索引，也不会影响本地文件。`;
+  $('#clearSkippedConfirm').disabled = false;
+  $('#clearSkippedModalScrim').classList.add('open');
+}
+
+function closeClearSkippedModal() {
+  $('#clearSkippedModalScrim').classList.remove('open');
+}
+
+async function executeClearSkipped() {
+  if (state.clearingSkipped) return;
+  state.clearingSkipped = true;
+  $('#clearSkippedConfirm').disabled = true;
+  renderCountsAndHeader();
+  try {
+    const d = await apiJson('/clear_skipped', { method: 'POST' });
+    if (d && d.code === '1') {
+      closeClearSkippedModal();
+      const cleared = Number(d.cleared ?? 0);
+      showToast(`已清空 ${cleared} 条跳过审计记录`);
+      state.skippedSeq++;
+      state.skippedLoading = false;
+      state.skippedTasks = [];
+      state.skippedTotal = 0;
+      state.skippedFilteredTotal = 0;
+      state.skippedOffset = 0;
+      state.skippedHasMore = false;
+      state.skippedLoadedOnce = true;
+      if (state.tab === 'skipped') state.selected.clear();
+      $('#listSkipped').dataset.sig = '';
+      renderSkipped();
+      renderCountsAndHeader();
+      updateBatchBar();
+    } else {
+      showToast((d && d.message) || '清空跳过记录失败', 'error');
+    }
+  } catch (e) {
+    showToast('网络错误: ' + (e && e.message || '未知错误'), 'error');
+  }
+  state.clearingSkipped = false;
+  $('#clearSkippedConfirm').disabled = false;
+  renderCountsAndHeader();
+}
+
+/* ==========================================================================
    Tab Switching & Selection / Batch Bar
    ========================================================================== */
 function switchTab(tab) {
@@ -3180,6 +3638,10 @@ function switchTab(tab) {
     sec.hidden = sec.dataset.panel !== tab;
   });
   if (tab === 'completed' && !state.completedLoadedOnce) resetCompletedList();
+  if (tab === 'skipped') {
+    if (!state.skippedLoadedOnce) resetSkippedList();
+    else pollSkippedCount();
+  }
   if (tab === 'pending') {
     // 切页即拉最新：首次全量 reset；已有数据时静默增量刷新（服务端 2ms 级）
     if (state.pendingTasks.length === 0) fetchPending(true);
@@ -3195,6 +3657,7 @@ function currentVisibleIds() {
   if (state.tab === 'pending') return state.pendingTasks.map(t => t.task_id);
   if (state.tab === 'completed') return state.completedTasks.map(t => t.task_id);
   if (state.tab === 'failed') return state.failedTasks.map(t => t.task_id);
+  if (state.tab === 'skipped') return state.skippedTasks.map(t => t.task_id);
   return [];
 }
 
@@ -3209,7 +3672,7 @@ function updateBatchBar() {
   $('#batchRetryBtn').hidden = state.tab !== 'failed';
   $('#batchDeleteBtn').textContent = state.tab === 'pending' ? '移出队列' : '删除选中';
 
-  const map = { active: '#selAllActive', pending: '#selAllPending', completed: '#selAllCompleted', failed: '#selAllFailed' };
+  const map = { active: '#selAllActive', pending: '#selAllPending', completed: '#selAllCompleted', failed: '#selAllFailed', skipped: '#selAllSkipped' };
   const selAll = $(map[state.tab]);
   if (selAll) {
     const ids = currentVisibleIds();
@@ -3336,6 +3799,10 @@ async function batchDelete() {
       fetchPending(true).catch(() => {});
       fetchFailed().catch(() => {});
       refreshCompletedCount();
+      if (state.tab === 'skipped') {
+        resetSkippedList();
+        refreshSkippedCount();
+      }
     } else {
       showToast(d.message || '删除失败', 'error');
     }
@@ -3670,7 +4137,7 @@ $('#settingsSheetScrim').addEventListener('click', e => {
 });
 
 // Select-All checkboxes
-['#selAllActive', '#selAllPending', '#selAllCompleted', '#selAllFailed'].forEach(sel => {
+['#selAllActive', '#selAllPending', '#selAllCompleted', '#selAllFailed', '#selAllSkipped'].forEach(sel => {
   const el = $(sel);
   if (!el) return;
   el.addEventListener('change', e => {
@@ -3738,6 +4205,8 @@ document.addEventListener('click', async e => {
         showToast(d.message || '重试失败', 'error');
       }
     } catch (err) { showToast('网络错误: ' + (err && err.message || '未知错误'), 'error'); }
+  } else if (act === 'force-download') {
+    forceDownloadSkipped(id);
   } else if (act === 'remove') {
     removePending(id);
   } else if (act === 'delete') {
@@ -3752,6 +4221,12 @@ document.addEventListener('click', async e => {
         if (d.code === '1') {
           showToast('任务已删除');
           state.selected.delete(id);
+          if (kind === 'skipped') {
+            state.skippedTasks = state.skippedTasks.filter(t => t.task_id !== id);
+            $('#listSkipped').dataset.sig = '';
+            renderSkipped();
+            refreshSkippedCount();
+          }
           updateBatchBar();
           fetchActive();
           fetchPending(true);
@@ -3790,6 +4265,41 @@ $('#clearCompletedModalScrim').addEventListener('click', e => {
   if (e.target === $('#clearCompletedModalScrim')) closeClearCompletedModal();
 });
 
+// Clear Skipped Modal & Filters controls
+$('#clearSkippedBtn').addEventListener('click', openClearSkippedModal);
+$('#clearSkippedCancel').addEventListener('click', closeClearSkippedModal);
+$('#clearSkippedConfirm').addEventListener('click', executeClearSkipped);
+$('#clearSkippedModalScrim').addEventListener('click', e => {
+  if (e.target === $('#clearSkippedModalScrim')) closeClearSkippedModal();
+});
+$('#skippedReasonFilter').addEventListener('change', e => {
+  state.skippedReason = (e.target.value || '').trim();
+  state.selected.clear();
+  updateBatchBar();
+  resetSkippedList();
+});
+$('#skippedSearch').addEventListener('input', e => {
+  const val = e.target.value;
+  $('#skippedSearchClear').hidden = !val;
+  clearTimeout(state.skippedSearchTimer);
+  state.skippedSearchTimer = setTimeout(() => {
+    state.skippedSearch = val.trim();
+    state.selected.clear();
+    updateBatchBar();
+    resetSkippedList();
+  }, 300);
+});
+$('#skippedSearchClear').addEventListener('click', () => {
+  $('#skippedSearch').value = '';
+  $('#skippedSearchClear').hidden = true;
+  clearTimeout(state.skippedSearchTimer);
+  state.skippedSearch = '';
+  state.selected.clear();
+  updateBatchBar();
+  resetSkippedList();
+  $('#skippedSearch').focus();
+});
+
 // Completed Server-Side Search (300ms debounce)
 $('#completedSearch').addEventListener('input', e => {
   const val = e.target.value;
@@ -3820,6 +4330,7 @@ window.addEventListener('scroll', () => {
   const clientHeight = document.documentElement.clientHeight;
   if (scrollTop + clientHeight < scrollHeight - 300) return;
   if (state.tab === 'completed') loadMoreCompleted();
+  else if (state.tab === 'skipped') loadMoreSkipped();
   else if (state.tab === 'pending') fetchPending(false);
 }, { passive: true });
 
@@ -3828,6 +4339,7 @@ document.addEventListener('keydown', e => {
   if (e.key === 'Escape') {
     closeDeleteModal();
     closeClearCompletedModal();
+    closeClearSkippedModal();
     closeSheet();
   }
 });
@@ -3847,8 +4359,9 @@ async function init() {
   await fetchFailed();
   await fetchDownloadStatus();
   await fetchFloodWait();
-  // Completed list loads lazily on first tab visit; fetch count upfront
+  // Completed & skipped lists load lazily on first tab visit; fetch counts upfront
   refreshCompletedCount();
+  refreshSkippedCount();
 
   let _fastPollTimer = null;
   let _midPollTimer = null;
@@ -3882,7 +4395,10 @@ async function init() {
         pollPendingRefresh();
         fetchFailed();
       }, 5000);
-      _slowPollTimer = setInterval(pollCompletedCount, 10000);
+      _slowPollTimer = setInterval(() => {
+        pollCompletedCount();
+        pollSkippedCount();
+      }, 10000);
     }
   }
 
@@ -3896,6 +4412,7 @@ async function init() {
       pollPendingRefresh();
       fetchFailed();
       pollCompletedCount();
+      pollSkippedCount();
     }
   });
 }

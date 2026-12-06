@@ -192,14 +192,18 @@ class PostgresStorageBackend:
             raise
 
     def _run_migrations(self) -> None:
-        if not _INIT_SQL_PATH.is_file():
-            raise StorageError(f"Migration SQL file not found: {_INIT_SQL_PATH}")
-        sql_text = _INIT_SQL_PATH.read_text(encoding="utf-8")
+        if not _MIGRATIONS_DIR.is_dir():
+            raise StorageError(f"Migrations directory not found: {_MIGRATIONS_DIR}")
+        sql_files = sorted(p for p in _MIGRATIONS_DIR.glob("*.sql") if p.is_file())
+        if not sql_files:
+            raise StorageError(f"No migration SQL files found in: {_MIGRATIONS_DIR}")
         with self._pool.connection(timeout=float(self._cfg.get("connect_timeout", 5))) as conn:
-            with conn.cursor() as cur:
-                cur.execute(sql_text)
-            conn.commit()
-        logger.info(f"Applied idempotent PostgreSQL migration: {_INIT_SQL_PATH.name}")
+            for sql_path in sql_files:
+                sql_text = sql_path.read_text(encoding="utf-8")
+                with conn.cursor() as cur:
+                    cur.execute(sql_text)
+                conn.commit()
+                logger.info(f"Applied idempotent PostgreSQL migration: {sql_path.name}")
 
     def _self_check(self) -> None:
         with self._pool.connection(timeout=float(self._cfg.get("connect_timeout", 5))) as conn:
@@ -325,6 +329,7 @@ class PostgresStorageBackend:
             total_size=int(row.get("total_size") or 0),
             error_message=str(row.get("error_message") or ""),
             retry_count=int(row.get("retry_count") or 0),
+            skip_reason=str(row.get("skip_reason") or ""),
             extra_data=extra,
             legacy_key=row.get("legacy_key"),
             created_at=_dt_to_ts(row.get("created_at")) or 0.0,
@@ -332,6 +337,7 @@ class PostgresStorageBackend:
             completed_at=_dt_to_ts(row.get("completed_at")),
             failed_at=_dt_to_ts(row.get("failed_at")),
             paused_at=_dt_to_ts(row.get("paused_at")),
+            skipped_at=_dt_to_ts(row.get("skipped_at")),
             updated_at=_dt_to_ts(row.get("updated_at")) or 0.0,
         )
 
@@ -365,7 +371,8 @@ class PostgresStorageBackend:
         order_sql = (
             " ORDER BY CASE status "
             "WHEN 'downloading' THEN 1 WHEN 'fetching' THEN 2 WHEN 'pending' THEN 3 "
-            "WHEN 'failed' THEN 4 WHEN 'completed' THEN 5 ELSE 6 END, updated_at DESC, id DESC"
+            "WHEN 'failed' THEN 4 WHEN 'completed' THEN 5 WHEN 'skipped' THEN 6 ELSE 7 END, "
+            "updated_at DESC, id DESC"
         )
 
         def _query(where_clause: str, params: List[Any]) -> List[int]:
@@ -491,7 +498,7 @@ class PostgresStorageBackend:
         if task_type not in ("direct", "download", "forward", "config", "retry", "batch_download"):
             task_type = "direct"
         status = task.status or "pending"
-        if status not in ("pending", "fetching", "downloading", "completed", "failed", "cancelled", "interrupted"):
+        if status not in ("pending", "fetching", "downloading", "completed", "failed", "cancelled", "interrupted", "skipped"):
             status = "pending"
 
         explicit_id = safe_int(task.id)
@@ -755,7 +762,7 @@ class PostgresStorageBackend:
                         started_at = CASE WHEN %s IN ('fetching', 'downloading') THEN COALESCE(started_at, NOW()) ELSE started_at END,
                         updated_at = NOW()
                     WHERE id = ANY(%s::bigint[])
-                      AND status NOT IN ('completed', 'failed')
+                      AND status NOT IN ('completed', 'failed', 'skipped')
                     """,
                     (state, state, ids),
                 )
@@ -1135,6 +1142,12 @@ class PostgresStorageBackend:
                             error_message = '',
                             failed_at = NULL,
                             retry_count = t.retry_count + 1,
+                            extra_data = (
+                                CASE
+                                    WHEN jsonb_typeof(t.extra_data) = 'object' THEN t.extra_data
+                                    ELSE '{}'::jsonb
+                                END
+                            ) || '{"bypass_dedupe": true}'::jsonb,
                             created_at = NOW(),
                             updated_at = NOW()
                         FROM target
@@ -1155,7 +1168,339 @@ class PostgresStorageBackend:
 
         return self._exec_with_retry(_op, retry_once=False)
 
+    def mark_skipped(
+        self,
+        task_id: Optional[Any],
+        *,
+        chat_id: int,
+        msg_id: Optional[int] = None,
+        display_id: str = "",
+        file_name: str = "",
+        save_path: str = "",
+        total_size: int = 0,
+        chat_title: str = "",
+        source_link: str = "",
+        from_user_id: Any = 0,
+        skip_reason: str = "",
+        dedupe_meta: Optional[Dict[str, Any]] = None,
+        reply_message_id: int = 0,
+        reply_chat_id: Any = 0,
+    ) -> Optional[TaskRecord]:
+        fpath = save_path or file_name or ""
+        meta = dict(dedupe_meta) if isinstance(dedupe_meta, dict) else {}
+        reason = str(skip_reason or meta.get("reason") or "file_exists").strip()
+        if not meta.get("reason"):
+            meta["reason"] = reason
+        if "force_downloadable" not in meta:
+            meta["force_downloadable"] = reason in ("duplicate_file", "duplicate_version", "file_exists")
+
+        extra_patch: Dict[str, Any] = {"dedupe_meta": meta}
+        cur_uid = str((meta.get("current") or {}).get("file_unique_id") or "")
+        if cur_uid:
+            extra_patch["file_unique_id"] = cur_uid
+        rm = safe_int(reply_message_id)
+        if rm and rm > 0:
+            extra_patch["reply_message_id"] = rm
+        if reply_chat_id not in (None, "", 0):
+            parsed_rc = safe_int(reply_chat_id)
+            extra_patch["reply_chat_id"] = parsed_rc if parsed_rc is not None else reply_chat_id
+        extra_patch_json = json.dumps(extra_patch, ensure_ascii=False)
+
+        def _op(conn: Any) -> Optional[TaskRecord]:
+            with conn.cursor() as cur:
+                row = None
+                skipped_id: Optional[int] = None
+                resolved_cid = int(chat_id) if chat_id else 0
+                resolved_mid = msg_id
+                tid_int = safe_int(task_id)
+
+                if tid_int is not None:
+                    cur.execute(
+                        """
+                        UPDATE tgdown_tasks
+                        SET status = 'skipped',
+                            is_paused = FALSE,
+                            paused_at = NULL,
+                            display_id = CASE WHEN %s <> '' THEN %s ELSE display_id END,
+                            file_name = CASE WHEN %s <> '' THEN %s ELSE file_name END,
+                            save_path = CASE WHEN %s <> '' THEN %s ELSE save_path END,
+                            total_size = CASE WHEN %s > 0 THEN %s ELSE total_size END,
+                            chat_title = CASE WHEN %s <> '' THEN %s ELSE chat_title END,
+                            source_link = CASE WHEN %s <> '' THEN %s ELSE source_link END,
+                            from_user_id = COALESCE(%s, from_user_id),
+                            skip_reason = %s,
+                            skipped_at = NOW(),
+                            extra_data = (
+                                CASE
+                                    WHEN jsonb_typeof(extra_data) = 'object' THEN extra_data
+                                    ELSE '{}'::jsonb
+                                END
+                            ) || %s::jsonb,
+                            updated_at = NOW()
+                        WHERE id = %s
+                          AND task_type NOT IN ('batch_download', 'forward')
+                        RETURNING *
+                        """,
+                        (
+                            display_id or "", display_id or "",
+                            fpath, fpath, fpath, fpath,
+                            int(total_size or 0), int(total_size or 0),
+                            chat_title or "", chat_title or "",
+                            source_link or "", source_link or "",
+                            safe_int(from_user_id),
+                            reason,
+                            extra_patch_json,
+                            tid_int,
+                        ),
+                    )
+                    r1 = cur.fetchone()
+                    if r1:
+                        row = r1
+                        skipped_id = int(r1["id"])
+                        if not resolved_cid:
+                            resolved_cid = int(r1["chat_id"] or 0)
+                        if resolved_mid is None:
+                            resolved_mid = r1.get("message_id")
+
+                if skipped_id is None and resolved_cid and resolved_mid is not None:
+                    cur.execute(
+                        """
+                        UPDATE tgdown_tasks
+                        SET status = 'skipped',
+                            is_paused = FALSE,
+                            paused_at = NULL,
+                            display_id = CASE WHEN %s <> '' THEN %s ELSE display_id END,
+                            file_name = CASE WHEN %s <> '' THEN %s ELSE file_name END,
+                            save_path = CASE WHEN %s <> '' THEN %s ELSE save_path END,
+                            total_size = CASE WHEN %s > 0 THEN %s ELSE total_size END,
+                            chat_title = CASE WHEN %s <> '' THEN %s ELSE chat_title END,
+                            source_link = CASE WHEN %s <> '' THEN %s ELSE source_link END,
+                            from_user_id = COALESCE(%s, from_user_id),
+                            skip_reason = %s,
+                            skipped_at = NOW(),
+                            extra_data = (
+                                CASE
+                                    WHEN jsonb_typeof(extra_data) = 'object' THEN extra_data
+                                    ELSE '{}'::jsonb
+                                END
+                            ) || %s::jsonb,
+                            updated_at = NOW()
+                        WHERE chat_id = %s AND message_id = %s
+                          AND status IN ('pending', 'fetching', 'downloading', 'skipped')
+                        RETURNING *
+                        """,
+                        (
+                            display_id or "", display_id or "",
+                            fpath, fpath, fpath, fpath,
+                            int(total_size or 0), int(total_size or 0),
+                            chat_title or "", chat_title or "",
+                            source_link or "", source_link or "",
+                            safe_int(from_user_id),
+                            reason,
+                            extra_patch_json,
+                            int(resolved_cid), int(resolved_mid),
+                        ),
+                    )
+                    r2 = cur.fetchone()
+                    if r2:
+                        row = r2
+                        skipped_id = int(r2["id"])
+
+                if skipped_id is None:
+                    cur.execute(
+                        """
+                        INSERT INTO tgdown_tasks (
+                            display_id, task_type, status, is_paused,
+                            chat_id, message_id, chat_title, source_link, from_user_id,
+                            file_name, save_path, total_size,
+                            skip_reason, skipped_at, extra_data, updated_at
+                        ) VALUES (
+                            %s, 'direct', 'skipped', FALSE,
+                            %s, %s, %s, %s, %s,
+                            %s, %s, %s,
+                            %s, NOW(), %s::jsonb, NOW()
+                        )
+                        RETURNING *
+                        """,
+                        (
+                            display_id or (f"{resolved_cid}_{resolved_mid}" if resolved_mid is not None else str(task_id or "skipped")),
+                            int(resolved_cid),
+                            resolved_mid,
+                            chat_title or "",
+                            source_link or "",
+                            safe_int(from_user_id),
+                            fpath,
+                            fpath,
+                            int(total_size or 0),
+                            reason,
+                            extra_patch_json,
+                        ),
+                    )
+                    r3 = cur.fetchone()
+                    if r3:
+                        row = r3
+                        skipped_id = int(r3["id"])
+
+                if skipped_id is not None and resolved_cid and resolved_mid is not None:
+                    cur.execute(
+                        """
+                        DELETE FROM tgdown_tasks
+                        WHERE chat_id = %s AND message_id = %s
+                          AND status = 'skipped'
+                          AND id <> %s
+                        """,
+                        (int(resolved_cid), int(resolved_mid), skipped_id),
+                    )
+            conn.commit()
+            return self._row_to_record(row) if row else None
+
+        return self._exec_with_retry(_op)
+
+    def list_skipped(
+        self,
+        offset: int = 0,
+        limit: int = 100,
+        search: str = "",
+        reason: str = "",
+    ) -> Tuple[List[TaskRecord], int]:
+        q = (search or "").strip()
+        r_filter = (reason or "").strip()
+
+        def _op(conn: Any) -> Tuple[List[TaskRecord], int]:
+            where = "status = 'skipped'"
+            params: List[Any] = []
+            if r_filter:
+                where += " AND skip_reason = %s"
+                params.append(r_filter)
+            if q:
+                q_esc = q.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+                like = f"%{q_esc}%"
+                where += (
+                    " AND ("
+                    "regexp_replace(COALESCE(file_name, ''), '^.*[/\\\\]', '') ILIKE %s ESCAPE '\\'"
+                    " OR chat_title ILIKE %s ESCAPE '\\'"
+                    " OR display_id ILIKE %s ESCAPE '\\'"
+                    " OR skip_reason ILIKE %s ESCAPE '\\'"
+                    " OR (CAST(chat_id AS TEXT) || '_' || COALESCE(CAST(message_id AS TEXT), '')) ILIKE %s ESCAPE '\\'"
+                    " OR COALESCE(extra_data->'dedupe_meta'->'matched'->>'chat_title', '') ILIKE %s ESCAPE '\\'"
+                    ")"
+                )
+                params.extend([like, like, like, like, like, like])
+
+            with conn.cursor() as cur:
+                cur.execute(f"SELECT COUNT(*) AS cnt FROM tgdown_tasks WHERE {where}", params)
+                total = int(cur.fetchone()["cnt"])
+                if limit and limit > 0:
+                    cur.execute(
+                        f"""
+                        SELECT * FROM tgdown_tasks
+                        WHERE {where}
+                        ORDER BY skipped_at DESC NULLS LAST, id DESC
+                        LIMIT %s OFFSET %s
+                        """,
+                        [*params, int(limit), max(0, int(offset))],
+                    )
+                else:
+                    cur.execute(
+                        f"""
+                        SELECT * FROM tgdown_tasks
+                        WHERE {where}
+                        ORDER BY skipped_at DESC NULLS LAST, id DESC
+                        OFFSET %s
+                        """,
+                        [*params, max(0, int(offset))],
+                    )
+                rows = cur.fetchall()
+            return [self._row_to_record(r) for r in rows], total
+
+        return self._exec_with_retry(_op)
+
+    def count_skipped(self, reason: str = "") -> int:
+        r_filter = (reason or "").strip()
+
+        def _op(conn: Any) -> int:
+            with conn.cursor() as cur:
+                if r_filter:
+                    cur.execute(
+                        "SELECT COUNT(*) AS cnt FROM tgdown_tasks WHERE status = 'skipped' AND skip_reason = %s",
+                        (r_filter,),
+                    )
+                else:
+                    cur.execute("SELECT COUNT(*) AS cnt FROM tgdown_tasks WHERE status = 'skipped'")
+                return int(cur.fetchone()["cnt"])
+
+        return self._exec_with_retry(_op)
+
+    def clear_skipped(self) -> int:
+        """Delete ONLY status='skipped' audit rows; never touches tgdown_media_index or other tables."""
+        def _op(conn: Any) -> int:
+            with conn.cursor() as cur:
+                cur.execute("DELETE FROM tgdown_tasks WHERE status = 'skipped'")
+                count = cur.rowcount
+            conn.commit()
+            return int(count)
+
+        return self._exec_with_retry(_op, retry_once=False)
+
+    def force_download_skipped(self, identifier: str) -> Optional[TaskRecord]:
+        """Atomically transition a force_downloadable skipped task back to pending with bypass_dedupe=True."""
+        def _op(conn: Any) -> Optional[TaskRecord]:
+            try:
+                with conn.cursor() as cur:
+                    ids = self._resolve_matching_ids(cur, identifier, allowed_statuses=("skipped",))
+                    if not ids:
+                        return None
+                    cur.execute(
+                        """
+                        WITH target AS (
+                            SELECT id FROM tgdown_tasks
+                            WHERE id = ANY(%s::bigint[]) AND status = 'skipped'
+                              AND chat_id <> 0 AND message_id IS NOT NULL AND message_id > 0
+                              AND COALESCE((extra_data->'dedupe_meta'->>'force_downloadable')::boolean, TRUE) = TRUE
+                            ORDER BY skipped_at DESC NULLS LAST, id DESC
+                            LIMIT 1
+                            FOR UPDATE
+                        )
+                        UPDATE tgdown_tasks t
+                        SET status = 'pending',
+                            is_paused = FALSE,
+                            paused_at = NULL,
+                            skip_reason = '',
+                            skipped_at = NULL,
+                            extra_data = (
+                                CASE
+                                    WHEN jsonb_typeof(t.extra_data) = 'object' THEN t.extra_data
+                                    ELSE '{}'::jsonb
+                                END
+                            ) || '{"bypass_dedupe": true, "force_download": true}'::jsonb,
+                            created_at = NOW(),
+                            updated_at = NOW()
+                        FROM target
+                        WHERE t.id = target.id
+                        RETURNING t.*
+                        """,
+                        (ids,),
+                    )
+                    row = cur.fetchone()
+                conn.commit()
+                return self._row_to_record(row) if row else None
+            except self._UniqueViolation:
+                conn.rollback()
+                logger.warning(
+                    f"force_download_skipped refused for {identifier}: same (chat_id, message_id) already active"
+                )
+                return None
+
+        return self._exec_with_retry(_op, retry_once=False)
+
     def recover_interrupted_tasks(self) -> int:
+        """S-02 + S-03 crash recovery for PostgreSQL.
+        - Remove leftover 'config' tasks
+        - Leave transient 'retry' placeholders untouched
+        - Mark batch/forward (or legacy range 'download' without msg_id) as 'interrupted'
+        - Reset single-message fetching/downloading tasks to 'pending'
+        Returns count of single-message tasks reset to 'pending'.
+        """
         def _op(conn: Any) -> int:
             with conn.cursor() as cur:
                 # 1. Remove leftover config tasks

@@ -488,6 +488,117 @@ class StorageContractMixin:
         self.assertIsNotNone(retried)
         self.assertEqual(retried.extra_data.get("reply_message_id"), 5001)
         self.assertEqual(retried.extra_data.get("reply_chat_id"), 9001)
+        self.assertTrue(retried.extra_data.get("bypass_dedupe"))
+
+    def test_14_skipped_audit_clear_isolation_and_force_download(self):
+        # 1. Create active task, mark skipped -> complete_bot_task MUST NOT delete skipped audit
+        rec = self.backend.create_task(TaskRecord(
+            task_id=self.backend.next_task_id(),
+            display_id="1206-801",
+            task_type="direct",
+            status="pending",
+            chat_id=-100801,
+            message_id=101,
+            chat_title="Source Alpha",
+            extra_data={"reply_message_id": 5001, "reply_chat_id": 9001, "file_unique_id": "AgAD_SKIP_1"},
+        ))
+        self.assertIsNotNone(rec)
+        skipped_rec = self.backend.mark_skipped(
+            rec.effective_task_id,
+            chat_id=-100801,
+            msg_id=101,
+            display_id="1206-801",
+            file_name="/downloads/dup_movie.mp4",
+            total_size=50_000_000,
+            chat_title="Source Alpha",
+            source_link="https://t.me/c/801/101",
+            from_user_id=9001,
+            skip_reason="duplicate_file",
+            dedupe_meta={
+                "action": "skip",
+                "reason": "duplicate_file",
+                "force_downloadable": True,
+                "current": {"file_unique_id": "AgAD_SKIP_1", "chat_title": "Source Alpha"},
+                "matched": {"chat_title": "Archive Beta", "display_id": "1205-12"},
+            },
+            reply_message_id=5001,
+            reply_chat_id=9001,
+        )
+        self.assertIsNotNone(skipped_rec)
+        self.assertEqual(skipped_rec.status, "skipped")
+        self.assertEqual(skipped_rec.skip_reason, "duplicate_file")
+
+        # complete_bot_task must NOT physically delete skipped audit record
+        self.backend.complete_bot_task(rec.effective_task_id)
+        self.assertEqual(self.backend.count_skipped(), 1)
+        self.assertEqual(self.backend.count_completed(), 0)
+        failed_rows, _ = self.backend.list_failed()
+        self.assertEqual(len(failed_rows), 0)
+
+        # 2. Add a non-forceable skipped item (duplicate_inflight) + completed item
+        self.backend.mark_skipped(
+            None,
+            chat_id=-100801,
+            msg_id=102,
+            display_id="1206-802",
+            file_name="/downloads/inflight_vid.mp4",
+            total_size=20_000_000,
+            chat_title="Source Alpha",
+            skip_reason="duplicate_inflight",
+            dedupe_meta={
+                "action": "skip",
+                "reason": "duplicate_inflight",
+                "force_downloadable": False,
+            },
+        )
+        self.backend.mark_completed(
+            None,
+            chat_id=-100801,
+            msg_id=103,
+            display_id="1206-803",
+            file_name="/downloads/ok_vid.mp4",
+            total_size=10_000_000,
+            chat_title="Source Alpha",
+        )
+
+        # Filtering by reason and search
+        self.assertEqual(self.backend.count_skipped(), 2)
+        self.assertEqual(self.backend.count_skipped(reason="duplicate_file"), 1)
+        dup_rows, dup_total = self.backend.list_skipped(reason="duplicate_file", search="Archive Beta")
+        self.assertEqual(dup_total, 1)
+        self.assertEqual(dup_rows[0].display_id, "1206-801")
+
+        # clear_completed must NOT clear skipped
+        cleared_comp = self.backend.clear_completed()
+        self.assertEqual(cleared_comp, 1)
+        self.assertEqual(self.backend.count_skipped(), 2)
+
+        # Restart persistence: reload same store and verify skipped + force_download survive
+        reloaded = self._new_backend_same_store()
+        try:
+            self.assertEqual(reloaded.count_skipped(), 2)
+            # Non-forceable item MUST be rejected
+            self.assertIsNone(reloaded.force_download_skipped("1206-802"))
+            # Forceable item transitions to pending with bypass_dedupe=True & preserves card info
+            forced = reloaded.force_download_skipped("1206-801")
+            self.assertIsNotNone(forced)
+            self.assertEqual(forced.status, "pending")
+            self.assertTrue(forced.extra_data.get("bypass_dedupe"))
+            self.assertTrue(forced.extra_data.get("force_download"))
+            self.assertEqual(forced.extra_data.get("reply_message_id"), 5001)
+            self.assertEqual(forced.extra_data.get("reply_chat_id"), 9001)
+            # Second force-download on same item is rejected (already moved out of skipped)
+            self.assertIsNone(reloaded.force_download_skipped("1206-801"))
+            self.assertEqual(reloaded.count_skipped(), 1)
+
+            # clear_skipped deletes ONLY remaining skipped audit, leaving pending untouched
+            cleared_skip = reloaded.clear_skipped()
+            self.assertEqual(cleared_skip, 1)
+            self.assertEqual(reloaded.count_skipped(), 0)
+            pending_rows, pending_total = reloaded.list_pending()
+            self.assertGreaterEqual(pending_total, 1)
+        finally:
+            reloaded.close()
 
 
 class TestFileBackend(StorageContractMixin, unittest.TestCase):
@@ -530,6 +641,7 @@ class TestFileBackend(StorageContractMixin, unittest.TestCase):
             hist = json.load(f)
         self.assertIn("completed", hist)
         self.assertIn("failed", hist)
+        self.assertIn("skipped", hist)
         self.assertIn("chat_titles", hist)
 
         with open(os.path.join(self.data_dir, "task_counter.json"), "r", encoding="utf-8") as f:

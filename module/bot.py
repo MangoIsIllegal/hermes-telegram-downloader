@@ -18,6 +18,7 @@ import utils
 from module.app import (
     Application,
     ChatDownloadConfig,
+    DownloadStatus,
     ForwardStatus,
     QueryHandler,
     QueryHandlerStr,
@@ -25,6 +26,7 @@ from module.app import (
     TaskType,
     UploadStatus,
 )
+from module.dedupe import extract_media_candidate, get_dedupe_service
 from module.download_stat import (
     add_failed_download,
     clear_cancelled_task,
@@ -581,6 +583,44 @@ class DownloadBot:
 
                 # 创建临时 TaskNode 下载这条消息
                 try:
+                    if not getattr(chat_config, "upload_telegram_chat_id", None):
+                        try:
+                            _cand = extract_media_candidate(
+                                message,
+                                app=self.app,
+                                chat_id=chat_id,
+                                chat_title=getattr(getattr(message, "chat", None), "title", "") or "",
+                                display_id=f"config-{chat_id}-{message.id}",
+                            )
+                            if _cand is not None:
+                                _dres = get_dedupe_service().precheck(
+                                    _cand,
+                                    bypass_dedupe=False,
+                                    is_protected_forward=False,
+                                )
+                                if _dres.should_skip:
+                                    logger.info(
+                                        f"Config chat {chat_id}: new message {message.id} "
+                                        f"dedupe skipped ({_dres.reason})"
+                                    )
+                                    get_storage().mark_skipped(
+                                        None,
+                                        chat_id=chat_id,
+                                        msg_id=message.id,
+                                        display_id=f"config-{chat_id}-{message.id}",
+                                        file_name=_cand.raw_file_name or _cand.derived_title or "",
+                                        save_path=_cand.rel_path or _cand.raw_file_name or "",
+                                        total_size=_cand.file_size,
+                                        chat_title=_cand.chat_title or str(chat_id),
+                                        source_link=build_source_link(chat_id, message.id),
+                                        from_user_id=0,
+                                        skip_reason=_dres.reason,
+                                        dedupe_meta=_dres.to_meta_dict(),
+                                    )
+                                    return
+                        except Exception as dedupe_err:
+                            logger.warning(f"Config chat {chat_id} dedupe precheck error (fail-open): {dedupe_err}")
+
                     node = TaskNode(
                         chat_id=chat_id,
                         from_user_id=0,
@@ -1218,6 +1258,85 @@ async def direct_download(
     node.source_message_id = source_message_id or getattr(download_message, "id", 0)
     node.reply_chat_id = message.from_user.id
 
+    # Phase 1 dedupe precheck at direct_download entry (fail-open; extracts & persists file_unique_id)
+    dedupe_cand = None
+    dedupe_res = None
+    try:
+        dedupe_cand = extract_media_candidate(
+            download_message,
+            app=download_bot.app,
+            chat_id=chat_id,
+            chat_title=resolved_title,
+            task_id=node.task_id if isinstance(node.task_id, int) else None,
+            display_id=node.task_id_display,
+        )
+        if dedupe_cand is not None:
+            node.dedupe_candidate = dedupe_cand
+            if dedupe_cand.raw_file_name or dedupe_cand.derived_title:
+                node.current_file_name = dedupe_cand.raw_file_name or dedupe_cand.derived_title
+            dedupe_res = get_dedupe_service().precheck(
+                dedupe_cand,
+                bypass_dedupe=False,
+                is_protected_forward=False,
+                exclude_task_id=node.task_id,
+            )
+    except Exception as pre_err:
+        logger.warning(f"direct_download dedupe precheck error (fail-open) chat={chat_id} msg={download_message.id}: {pre_err}")
+        dedupe_res = None
+
+    if dedupe_res is not None and dedupe_res.should_skip:
+        node.skip_reason = dedupe_res.reason
+        node.dedupe_meta = dedupe_res.to_meta_dict()
+        node.download_status[download_message.id] = DownloadStatus.SkipDownload
+        node.total_task = 1
+        node.stat(DownloadStatus.SkipDownload)
+        from module.notify import TaskStats
+        skip_stats = TaskStats(
+            total=1,
+            skipped=1,
+            done=1,
+            completed_file_name=node.current_file_name,
+        )
+        await task_notifier.send_initial_card(
+            download_bot.bot,
+            message.from_user.id,
+            node,
+            TaskPhase.SKIPPED,
+            reply_to_message_id=message.id,
+            stats=skip_stats,
+        )
+        node.final_notified = True
+        src_username = getattr(getattr(download_message, "chat", None), "username", "") or ""
+        src_link = build_source_link(
+            node.source_chat_id or chat_id,
+            node.source_message_id or download_message.id,
+            username=src_username,
+        )
+        try:
+            get_storage().mark_skipped(
+                node.task_id,
+                chat_id=int(chat_id),
+                msg_id=int(download_message.id),
+                display_id=node.task_id_display,
+                file_name=node.current_file_name or "",
+                save_path=dedupe_cand.rel_path if dedupe_cand else "",
+                total_size=dedupe_cand.file_size if dedupe_cand else 0,
+                chat_title=resolved_title,
+                source_link=src_link,
+                from_user_id=message.from_user.id,
+                skip_reason=dedupe_res.reason,
+                dedupe_meta=node.dedupe_meta,
+                reply_message_id=node.reply_message_id,
+                reply_chat_id=node.reply_chat_id,
+            )
+        except Exception as ms_err:
+            logger.warning(f"direct_download mark_skipped failed: {ms_err}")
+        return
+
+    if dedupe_res is not None and (dedupe_res.shadow_hit or dedupe_res.reason == "upgrade_candidate"):
+        node.dedupe_meta = dedupe_res.to_meta_dict()
+        node.dedupe_upgrade_of = dedupe_res.upgrade_of
+
     last_reply_message = await task_notifier.send_initial_card(
         download_bot.bot,
         message.from_user.id,
@@ -1234,6 +1353,10 @@ async def direct_download(
         "reply_message_id": node.reply_message_id,
         "reply_chat_id": node.reply_chat_id,
     }
+    if dedupe_cand is not None and dedupe_cand.file_unique_id:
+        extra_data["file_unique_id"] = dedupe_cand.file_unique_id
+    if node.dedupe_meta:
+        extra_data["dedupe_meta"] = dict(node.dedupe_meta)
     if source_chat_id and source_message_id:
         extra_data["source_chat_id"] = source_chat_id
         extra_data["source_message_id"] = source_message_id
@@ -2340,12 +2463,19 @@ async def _consume_one_pending():
                 or extra.get("chat_title", "")
                 or ""
             )
+            node.bypass_dedupe = bool(extra.get("bypass_dedupe") or extra.get("force_download"))
+            if isinstance(extra.get("dedupe_meta"), dict):
+                node.dedupe_meta = dict(extra["dedupe_meta"])
             _bot.add_task_node(node)
         else:
             if not node.reply_message_id and saved_reply_msg_id:
                 node.reply_message_id = saved_reply_msg_id
             if not node.reply_chat_id and saved_reply_chat_id:
                 node.reply_chat_id = saved_reply_chat_id
+            if extra.get("bypass_dedupe") or extra.get("force_download"):
+                node.bypass_dedupe = True
+            if isinstance(extra.get("dedupe_meta"), dict) and not node.dedupe_meta:
+                node.dedupe_meta = dict(extra["dedupe_meta"])
             if not node.source_chat_title:
                 node.source_chat_title = (
                     getattr(getattr(msg, "chat", None), "title", "")
@@ -2763,8 +2893,8 @@ async def sync_task_card_for_webui(action: str, identifier, *, fallback_rec=None
 
         fallback_reply_mid = 0
         fallback_reply_cid: Any = 0
-        if node is not None and action == "retry_queued" and _is_node_terminal(node):
-            # PG 重试会原地复用同一 task_id；若旧终态节点仍在内存，必须先取消其终态补偿并移除，
+        if node is not None and action in ("retry_queued", "force_queued") and _is_node_terminal(node):
+            # PG 重试/强制下载会原地复用同一 task_id；若旧终态节点仍在内存，必须先取消其终态补偿并移除，
             # 再基于 fallback_rec 重建全新轻量节点，避免 update_reply_message 误判 is_finish() 删除新 pending 任务。
             fallback_reply_mid = int(getattr(node, "reply_message_id", 0) or 0)
             fallback_reply_cid = getattr(node, "reply_chat_id", 0) or getattr(node, "from_user_id", 0)
@@ -2803,6 +2933,14 @@ async def sync_task_card_for_webui(action: str, identifier, *, fallback_rec=None
             )
         elif action == "retry_queued":
             task_notifier.reset_for_retry(node)
+            node.bypass_dedupe = True
+            await task_notifier.refresh_task_card(
+                node, force=True, force_phase=TaskPhase.QUEUED, bot=_bot.bot
+            )
+        elif action == "force_queued":
+            task_notifier.reset_for_retry(node)
+            node.is_retry = False
+            node.bypass_dedupe = True
             await task_notifier.refresh_task_card(
                 node, force=True, force_phase=TaskPhase.QUEUED, bot=_bot.bot
             )
@@ -2934,10 +3072,137 @@ async def _handle_card_retry_callback(
     node.source_chat_title = retried.chat_title or ""
     node.current_file_name = retried.file_name or ""
     task_notifier.reset_for_retry(node)
+    node.bypass_dedupe = True
     node.is_running = True
     _bot.add_task_node(node)
 
     await _safe_answer_query(query, notify_text("toast_retry_queued"))
+    await task_notifier.refresh_task_card(
+        node, force=True, force_phase=TaskPhase.QUEUED, bot=_bot.bot or client
+    )
+
+
+async def _handle_card_force_callback(
+    client: pyrogram.Client, query: pyrogram.types.CallbackQuery, tid_str: str
+):
+    """处理跳过卡上的 [⬇️ 强制下载] 按钮：写排除记录、原子转入 pending、复用原卡并防连点。"""
+    msg = getattr(query, "message", None)
+    card_msg_id = getattr(msg, "id", 0) if msg else 0
+    card_chat_id = getattr(getattr(msg, "chat", None), "id", 0) if msg else 0
+    from_uid = getattr(getattr(query, "from_user", None), "id", 0) or card_chat_id
+
+    storage = get_storage()
+    candidates = [tid_str]
+    existing_node = _bot.find_task_node(tid_str)
+    if existing_node is not None:
+        if getattr(existing_node, "task_id_display", ""):
+            candidates.append(str(existing_node.task_id_display))
+        if getattr(existing_node, "chat_id", 0) and getattr(existing_node, "source_message_id", 0):
+            candidates.append(f"{existing_node.chat_id}_{existing_node.source_message_id}")
+
+    # Pre-read skipped record to capture file_unique_id / chat_id / message_id for exclusion
+    skipped_rec = None
+    for cand in candidates:
+        skipped_rec = await asyncio.to_thread(
+            storage.find_task, cand, allowed_statuses=("skipped",)
+        )
+        if skipped_rec is not None:
+            break
+
+    forced = None
+    for cand in candidates:
+        forced = await asyncio.to_thread(storage.force_download_skipped, cand)
+        if forced is not None:
+            break
+
+    if forced is None:
+        await _safe_answer_query(query, notify_text("toast_force_unavailable"))
+        has_active_bound = bool(card_msg_id) and any(
+            getattr(n, "reply_message_id", 0) == card_msg_id
+            and not getattr(n, "final_notified", False)
+            and not getattr(n, "is_stop_transmission", False)
+            for n in list(_bot.task_node.values())
+        )
+        if not has_active_bound:
+            await _clear_query_keyboard(client, query)
+        return
+
+    # Write dedupe exclusion (PG with JSON fallback) so future runs do not re-block this item
+    try:
+        rec_extra = dict(getattr(forced, "extra_data", None) or {})
+        dm = rec_extra.get("dedupe_meta") if isinstance(rec_extra.get("dedupe_meta"), dict) else {}
+        fuid = (
+            str(rec_extra.get("file_unique_id") or "")
+            or str((dm.get("current") or {}).get("file_unique_id") or "")
+            or (
+                str((getattr(skipped_rec, "extra_data", None) or {}).get("file_unique_id") or "")
+                if skipped_rec is not None
+                else ""
+            )
+        )
+        await asyncio.to_thread(
+            get_dedupe_service().record_force_exclusion,
+            file_unique_id=fuid,
+            chat_id=forced.chat_id,
+            message_id=forced.message_id,
+            reason="force_download",
+            created_by=f"tg:{from_uid}",
+            task_id=forced.id if isinstance(forced.id, int) else None,
+        )
+    except Exception as exc:
+        logger.warning(f"Failed to record force_download exclusion for {tid_str}: {exc}")
+
+    new_tid = forced.effective_task_id
+    new_did = forced.display_id or str(new_tid)
+    if existing_node is not None:
+        task_notifier.cancel_pending_final(existing_node.task_id)
+        _bot.remove_task_node(existing_node.task_id)
+
+    if card_msg_id and card_chat_id:
+        upd_extra = getattr(storage, "update_extra_data", None)
+        if callable(upd_extra):
+            try:
+                await asyncio.to_thread(
+                    upd_extra,
+                    new_tid,
+                    {
+                        "reply_message_id": card_msg_id,
+                        "reply_chat_id": card_chat_id,
+                        "bypass_dedupe": True,
+                        "force_download": True,
+                    },
+                )
+            except Exception:
+                pass
+
+    clear_cancelled_task(
+        forced.composite_key,
+        str(new_tid),
+        str(new_did),
+        tid_str,
+    )
+
+    node = TaskNode(
+        chat_id=forced.chat_id,
+        from_user_id=forced.from_user_id or card_chat_id,
+        reply_message_id=card_msg_id,
+        limit=1,
+        bot=_bot.bot or client,
+        task_id=new_tid,
+        task_id_display=new_did,
+    )
+    node.reply_chat_id = card_chat_id or forced.from_user_id or 0
+    node.source_chat_id = forced.source_chat_id or forced.chat_id
+    node.source_message_id = forced.source_message_id or forced.message_id or 0
+    node.source_chat_title = forced.chat_title or ""
+    node.current_file_name = forced.file_name or ""
+    task_notifier.reset_for_retry(node)
+    node.is_retry = False
+    node.bypass_dedupe = True
+    node.is_running = True
+    _bot.add_task_node(node)
+
+    await _safe_answer_query(query, notify_text("toast_force_queued"))
     await task_notifier.refresh_task_card(
         node, force=True, force_phase=TaskPhase.QUEUED, bot=_bot.bot or client
     )
@@ -2962,6 +3227,10 @@ async def on_query_handler(
 
         if action == "retry":
             await _handle_card_retry_callback(client, query, tid_str)
+            return
+
+        if action == "force":
+            await _handle_card_force_callback(client, query, tid_str)
             return
 
         node = _bot.find_task_node(tid_str)

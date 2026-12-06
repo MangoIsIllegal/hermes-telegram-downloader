@@ -61,6 +61,7 @@ class FileStorageBackend:
         self._bot_tasks: List[Dict[str, Any]] = []
         self._completed: Dict[Tuple[str, str], Dict[str, Any]] = {}  # (cid_str, mid_str) -> legacy dict
         self._failed: List[Dict[str, Any]] = []
+        self._skipped: List[Dict[str, Any]] = []
         self._chat_titles: Dict[str, str] = {}
         self._paused: Set[str] = set()
         self._counter: Dict[str, Any] = {"date": "", "seq": 0, "last_task_id": 0}
@@ -119,6 +120,11 @@ class FileStorageBackend:
             if isinstance(item, dict):
                 failed_list.append(dict(item))
 
+        skipped_list: List[Dict[str, Any]] = []
+        for item in history.get("skipped", []) or []:
+            if isinstance(item, dict):
+                skipped_list.append(dict(item))
+
         titles = history.get("chat_titles", {})
         chat_titles = {str(k): str(v) for k, v in titles.items()} if isinstance(titles, dict) else {}
 
@@ -126,6 +132,7 @@ class FileStorageBackend:
             self._bot_tasks = [dict(t) for t in bot_tasks if isinstance(t, dict)]
             self._completed = completed_map
             self._failed = failed_list
+            self._skipped = skipped_list
             self._chat_titles = chat_titles
             self._paused = {str(x) for x in paused if x is not None and str(x) != ""}
             last_tid = safe_int(counter.get("last_task_id"), 0) or 0
@@ -164,6 +171,7 @@ class FileStorageBackend:
                 "bot_tasks": len(self._bot_tasks),
                 "completed": len(self._completed),
                 "failed": len(self._failed),
+                "skipped": len(self._skipped),
                 "paused": len(self._paused),
             }
         return {
@@ -236,11 +244,13 @@ class FileStorageBackend:
                 with self._lock:
                     completed_list = [dict(v) for v in self._completed.values()]
                     failed_list = [dict(f) for f in self._failed]
+                    skipped_list = [dict(s) for s in self._skipped]
                     chat_titles = dict(self._chat_titles)
                     self._history_dirty = False
                 payload = {
                     "completed": completed_list,
                     "failed": failed_list,
+                    "skipped": skipped_list,
                     "chat_titles": chat_titles,
                 }
                 self._atomic_write_json_unlocked(self.history_file, payload, indent=2)
@@ -393,6 +403,56 @@ class FileStorageBackend:
             updated_at=ts,
         )
 
+    def _skipped_dict_to_record(self, item: Dict[str, Any]) -> TaskRecord:
+        cid = safe_int(item.get("chat_id"), 0) or 0
+        mid = safe_int(item.get("msg_id"))
+        tid_raw = str(item.get("task_id") or "")
+        internal_tid = safe_int(item.get("internal_task_id"))
+        if internal_tid is None:
+            internal_tid = safe_int(item.get("db_id"))
+        fname = str(item.get("file_name") or "")
+        ts = float(item.get("skipped_at") or item.get("timestamp") or 0)
+        chat_title = str(item.get("chat_title") or self._chat_titles.get(str(cid), str(cid)))
+        skip_reason = str(item.get("skip_reason") or "")
+        dedupe_meta = item.get("dedupe_meta")
+        extra_data: Dict[str, Any] = {}
+        if isinstance(dedupe_meta, dict):
+            extra_data["dedupe_meta"] = dict(dedupe_meta)
+        if item.get("file_unique_id"):
+            extra_data["file_unique_id"] = str(item["file_unique_id"])
+        if "force_downloadable" in item:
+            dm = extra_data.setdefault("dedupe_meta", {})
+            if isinstance(dm, dict) and "force_downloadable" not in dm:
+                dm["force_downloadable"] = bool(item["force_downloadable"])
+        reply_mid = safe_int(item.get("reply_message_id"))
+        if reply_mid and reply_mid > 0:
+            extra_data["reply_message_id"] = reply_mid
+        reply_cid = item.get("reply_chat_id")
+        if reply_cid not in (None, "", 0):
+            parsed_rcid = safe_int(reply_cid)
+            extra_data["reply_chat_id"] = parsed_rcid if parsed_rcid is not None else reply_cid
+        return TaskRecord(
+            id=internal_tid if internal_tid is not None else safe_int(tid_raw),
+            task_id=internal_tid if internal_tid is not None else tid_raw,
+            display_id=tid_raw or (str(internal_tid) if internal_tid is not None else f"{cid}_{mid}"),
+            task_type="direct",
+            status="skipped",
+            is_paused=False,
+            chat_id=cid,
+            message_id=mid,
+            chat_title=chat_title,
+            source_link=str(item.get("source_link") or ""),
+            from_user_id=safe_int(item.get("from_user_id")),
+            file_name=fname,
+            save_path=fname,
+            total_size=int(item.get("total_size") or 0),
+            skip_reason=skip_reason,
+            extra_data=extra_data,
+            created_at=ts,
+            skipped_at=ts or None,
+            updated_at=ts,
+        )
+
     # ------------------------------------------------------------------
     # Display ID Counter
     # ------------------------------------------------------------------
@@ -443,6 +503,11 @@ class FileStorageBackend:
                 tid = safe_int(f.get("task_id"))
                 if tid is not None and tid > max_id:
                     max_id = tid
+            for s in self._skipped:
+                for k in ("internal_task_id", "db_id", "task_id"):
+                    tid = safe_int(s.get(k))
+                    if tid is not None and tid > max_id:
+                        max_id = tid
             return max_id
 
     def _allocate_next_task_id_unlocked(self) -> int:
@@ -1013,6 +1078,7 @@ class FileStorageBackend:
             extra: Dict[str, Any] = {
                 "message_id": mid,
                 "task_id_display": display_id or str(new_tid),
+                "bypass_dedupe": True,
             }
             if file_name:
                 extra["filename"] = file_name
@@ -1061,6 +1127,346 @@ class FileStorageBackend:
             rec.error_message = ""
             rec.failed_at = None
             rec.retry_count += 1
+
+        self._flush_history()
+        self._flush_bot_tasks()
+        self._flush_counter()
+        if paused_changed:
+            self._flush_paused()
+        return rec
+
+    def mark_skipped(
+        self,
+        task_id: Optional[Any],
+        *,
+        chat_id: int,
+        msg_id: Optional[int] = None,
+        display_id: str = "",
+        file_name: str = "",
+        save_path: str = "",
+        total_size: int = 0,
+        chat_title: str = "",
+        source_link: str = "",
+        from_user_id: Any = 0,
+        skip_reason: str = "",
+        dedupe_meta: Optional[Dict[str, Any]] = None,
+        reply_message_id: int = 0,
+        reply_chat_id: Any = 0,
+    ) -> Optional[TaskRecord]:
+        now = time.time()
+        ckey = f"{chat_id}_{msg_id}" if msg_id is not None else ""
+        fpath = save_path or file_name or ""
+        meta = dict(dedupe_meta) if isinstance(dedupe_meta, dict) else {}
+        reason = str(skip_reason or meta.get("reason") or "file_exists").strip()
+        if "reason" not in meta or not meta["reason"]:
+            meta["reason"] = reason
+        force_dl = meta.get("force_downloadable")
+        if force_dl is None:
+            force_dl = reason in ("duplicate_file", "duplicate_version", "file_exists")
+            meta["force_downloadable"] = bool(force_dl)
+
+        bot_changed = False
+        paused_changed = False
+        counter_changed = False
+
+        with self._lock:
+            reply_mid = 0
+            reply_cid: Any = 0
+            file_uid = str((meta.get("current") or {}).get("file_unique_id") or "")
+            is_batch_task = False
+            resolved_title = chat_title or ""
+            resolved_display = display_id or ""
+            resolved_tid = safe_int(task_id)
+
+            if task_id is not None and str(task_id) != "":
+                tid_str = str(task_id)
+                for t in self._bot_tasks:
+                    if t.get("task_id") == task_id or str(t.get("task_id", "")) == tid_str:
+                        if t.get("task_type") in ("batch_download", "forward"):
+                            is_batch_task = True
+                            break
+                        ex = t.get("extra_data")
+                        if isinstance(ex, dict):
+                            rm = safe_int(ex.get("reply_message_id"))
+                            if rm and rm > 0:
+                                reply_mid = rm
+                            rc = ex.get("reply_chat_id")
+                            if rc not in (None, "", 0):
+                                reply_cid = rc
+                            if not resolved_display:
+                                resolved_display = str(ex.get("task_id_display") or "")
+                            if not resolved_title:
+                                resolved_title = str(ex.get("source_chat_title") or ex.get("chat_title") or "")
+                            if not file_uid and ex.get("file_unique_id"):
+                                file_uid = str(ex["file_unique_id"])
+                        break
+
+            if not reply_mid and reply_message_id:
+                rm = safe_int(reply_message_id)
+                if rm and rm > 0:
+                    reply_mid = rm
+            if reply_cid in (None, "", 0) and reply_chat_id not in (None, "", 0):
+                reply_cid = reply_chat_id
+
+            if resolved_tid is None or is_batch_task:
+                resolved_tid = self._allocate_next_task_id_unlocked()
+                counter_changed = True
+            if not resolved_display:
+                resolved_display = str(display_id or resolved_tid)
+            if not resolved_title:
+                resolved_title = self._chat_titles.get(str(chat_id), str(chat_id))
+
+            if ckey:
+                self._skipped = [
+                    s for s in self._skipped
+                    if f"{s.get('chat_id', '')}_{s.get('msg_id', '')}" != ckey
+                ]
+
+            skipped_entry: Dict[str, Any] = {
+                "task_id": resolved_display,
+                "internal_task_id": str(resolved_tid),
+                "db_id": resolved_tid,
+                "chat_id": int(chat_id),
+                "msg_id": int(msg_id) if msg_id is not None else 0,
+                "chat_title": resolved_title,
+                "file_name": fpath,
+                "total_size": int(total_size or 0),
+                "source_link": source_link or "",
+                "from_user_id": str(from_user_id) if from_user_id not in (None, "", 0) else "",
+                "skip_reason": reason,
+                "skipped_at": now,
+                "force_downloadable": bool(force_dl),
+                "dedupe_meta": meta,
+            }
+            if file_uid:
+                skipped_entry["file_unique_id"] = file_uid
+            if reply_mid and reply_mid > 0:
+                skipped_entry["reply_message_id"] = int(reply_mid)
+            if reply_cid not in (None, "", 0):
+                parsed_rc = safe_int(reply_cid)
+                skipped_entry["reply_chat_id"] = parsed_rc if parsed_rc is not None else reply_cid
+
+            self._skipped.append(skipped_entry)
+            self._history_dirty = True
+
+            # Remove matching single-message task from active bot_tasks (never remove batch/forward parent)
+            if not is_batch_task and task_id is not None and str(task_id) != "":
+                tid_str = str(task_id)
+                before = len(self._bot_tasks)
+                self._bot_tasks = [
+                    t for t in self._bot_tasks
+                    if not (
+                        (t.get("task_id") == task_id or str(t.get("task_id", "")) == tid_str)
+                        and t.get("task_type") not in ("batch_download", "forward")
+                    )
+                ]
+                bot_changed = len(self._bot_tasks) < before
+
+            before_p = len(self._paused)
+            if ckey:
+                self._paused.discard(ckey)
+            if not is_batch_task:
+                if resolved_display:
+                    self._paused.discard(resolved_display)
+                if task_id is not None and str(task_id) != "":
+                    self._paused.discard(str(task_id))
+            paused_changed = len(self._paused) < before_p
+            if paused_changed:
+                self._paused_dirty = True
+
+            rec = self._skipped_dict_to_record(skipped_entry)
+
+        self._flush_history()
+        if bot_changed:
+            self._flush_bot_tasks()
+        if counter_changed:
+            self._flush_counter()
+        if paused_changed:
+            self._flush_paused()
+        return rec
+
+    def list_skipped(
+        self,
+        offset: int = 0,
+        limit: int = 100,
+        search: str = "",
+        reason: str = "",
+    ) -> Tuple[List[TaskRecord], int]:
+        offset = max(0, int(offset))
+        q = (search or "").strip().lower()
+        r_filter = (reason or "").strip().lower()
+        with self._lock:
+            records = [self._skipped_dict_to_record(item) for item in self._skipped]
+
+        if r_filter:
+            records = [r for r in records if (r.skip_reason or "").lower() == r_filter]
+
+        if q:
+            filtered: List[TaskRecord] = []
+            for rec in records:
+                bname = os.path.basename(rec.file_name or rec.save_path or "")
+                dm = (rec.extra_data or {}).get("dedupe_meta") or {}
+                matched = dm.get("matched") if isinstance(dm, dict) else {}
+                matched_title = str((matched or {}).get("chat_title") or "")
+                matched_file = str((matched or {}).get("file_name") or "")
+                searchable = (
+                    f"{rec.composite_key} {rec.display_id} {bname} {rec.chat_title} "
+                    f"{rec.skip_reason} {matched_title} {matched_file}"
+                ).lower()
+                if q in searchable:
+                    filtered.append(rec)
+            records = filtered
+
+        records.sort(key=lambda r: (r.skipped_at or r.updated_at or 0.0, r.id or 0), reverse=True)
+        total = len(records)
+        if limit and limit > 0:
+            return records[offset: offset + limit], total
+        return records[offset:], total
+
+    def count_skipped(self, reason: str = "") -> int:
+        r_filter = (reason or "").strip().lower()
+        with self._lock:
+            if not r_filter:
+                return len(self._skipped)
+            return sum(1 for s in self._skipped if str(s.get("skip_reason") or "").lower() == r_filter)
+
+    def clear_skipped(self) -> int:
+        """Clear ONLY skipped audit records; never touches completed/failed/active or dedupe index."""
+        with self._lock:
+            count = len(self._skipped)
+            if count == 0:
+                return 0
+            self._skipped.clear()
+            self._history_dirty = True
+        self._flush_history()
+        return count
+
+    def force_download_skipped(self, identifier: str) -> Optional[TaskRecord]:
+        """Atomically transition a force_downloadable skipped task back to pending with bypass_dedupe=True."""
+        ident = str(identifier).strip()
+        if not ident:
+            return None
+        parsed_ckey = parse_composite_key(ident)
+        rec: Optional[TaskRecord] = None
+        paused_changed = False
+
+        with self._lock:
+            match_idx: Optional[int] = None
+            for idx, item in enumerate(self._skipped):
+                item_tid = str(item.get("task_id", ""))
+                item_internal = str(item.get("internal_task_id", "") or "")
+                item_db_id = str(item.get("db_id", "") or "")
+                item_ckey = f"{item.get('chat_id', '')}_{item.get('msg_id', '')}"
+                matched = (
+                    item_tid == ident
+                    or (bool(item_internal) and item_internal == ident)
+                    or (bool(item_db_id) and item_db_id == ident)
+                    or item_ckey == ident
+                )
+                if not matched and parsed_ckey is not None:
+                    if safe_int(item.get("chat_id")) == parsed_ckey[0] and safe_int(item.get("msg_id")) == parsed_ckey[1]:
+                        matched = True
+                if matched:
+                    match_idx = idx
+                    break
+
+            if match_idx is None:
+                return None
+
+            item = self._skipped[match_idx]
+            meta = item.get("dedupe_meta") if isinstance(item.get("dedupe_meta"), dict) else {}
+            force_dl = item.get("force_downloadable")
+            if force_dl is None:
+                force_dl = meta.get("force_downloadable", True)
+            if not bool(force_dl):
+                return None
+
+            cid = safe_int(item.get("chat_id"), 0) or 0
+            mid = safe_int(item.get("msg_id"))
+            if not cid or mid is None or mid <= 0:
+                return None
+
+            # Refuse if same (chat_id, msg_id) is already active
+            for t in self._bot_tasks:
+                if (
+                    t.get("status", "running") == "running"
+                    and t.get("download_state") in ("pending", "fetching", "downloading")
+                    and safe_int(t.get("chat_id")) == cid
+                    and safe_int((t.get("extra_data") or {}).get("message_id")) == mid
+                ):
+                    logger.warning(
+                        f"force_download_skipped refused for {identifier}: ({cid}, {mid}) already active"
+                    )
+                    return None
+
+            target = self._skipped.pop(match_idx)
+            self._history_dirty = True
+
+            new_tid = self._allocate_next_task_id_unlocked()
+            display_id = str(target.get("task_id") or "") or str(new_tid)
+            source_link = str(target.get("source_link") or "")
+            from_user_id = target.get("from_user_id", "")
+            file_name = str(target.get("file_name") or "")
+            total_size = int(target.get("total_size") or 0)
+            chat_title = str(target.get("chat_title") or self._chat_titles.get(str(cid), ""))
+            now = time.time()
+
+            extra: Dict[str, Any] = {
+                "message_id": mid,
+                "task_id_display": display_id,
+                "bypass_dedupe": True,
+                "force_download": True,
+            }
+            if target.get("file_unique_id"):
+                extra["file_unique_id"] = str(target["file_unique_id"])
+            if isinstance(target.get("dedupe_meta"), dict):
+                dm_copy = dict(target["dedupe_meta"])
+                dm_copy["forced"] = True
+                extra["dedupe_meta"] = dm_copy
+            if file_name:
+                extra["filename"] = file_name
+            if total_size > 0:
+                extra["total_size"] = total_size
+            if chat_title:
+                extra["chat_title"] = chat_title
+                extra["source_chat_title"] = chat_title
+            reply_mid = safe_int(target.get("reply_message_id"))
+            if reply_mid and reply_mid > 0:
+                extra["reply_message_id"] = reply_mid
+            reply_cid = target.get("reply_chat_id")
+            if reply_cid not in (None, "", 0):
+                parsed_rc = safe_int(reply_cid)
+                extra["reply_chat_id"] = parsed_rc if parsed_rc is not None else reply_cid
+
+            ckey = f"{cid}_{mid}"
+            before_p = len(self._paused)
+            self._paused.discard(ckey)
+            self._paused.discard(str(new_tid))
+            if display_id:
+                self._paused.discard(display_id)
+            paused_changed = len(self._paused) < before_p
+            if paused_changed:
+                self._paused_dirty = True
+
+            entry: Dict[str, Any] = {
+                "task_id": new_tid,
+                "chat_id": cid,
+                "url": source_link,
+                "start_offset_id": 0,
+                "end_offset_id": 0,
+                "limit": 1,
+                "download_filter": None,
+                "from_user_id": from_user_id if from_user_id not in (None, "", 0) else "",
+                "task_type": "direct",
+                "extra_data": extra,
+                "status": "running",
+                "download_state": "pending",
+                "last_message_id": 0,
+                "created_at": now,
+                "updated_at": now,
+            }
+            self._bot_tasks.append(entry)
+            rec = self._bot_dict_to_record(entry)
 
         self._flush_history()
         self._flush_bot_tasks()
@@ -1359,6 +1765,23 @@ class FileStorageBackend:
                     if parsed_ckey is not None:
                         if safe_int(f.get("chat_id")) == parsed_ckey[0] and safe_int(f.get("msg_id")) == parsed_ckey[1]:
                             return self._failed_dict_to_record(f)
+
+            # 4. Check skipped
+            if allowed is None or "skipped" in allowed:
+                for s in self._skipped:
+                    s_ckey = f"{s.get('chat_id', '')}_{s.get('msg_id', '')}"
+                    s_internal = str(s.get("internal_task_id", "") or "")
+                    s_db_id = str(s.get("db_id", "") or "")
+                    if (
+                        str(s.get("task_id", "")) == ident
+                        or (bool(s_internal) and s_internal == ident)
+                        or (bool(s_db_id) and s_db_id == ident)
+                        or s_ckey == ident
+                    ):
+                        return self._skipped_dict_to_record(s)
+                    if parsed_ckey is not None:
+                        if safe_int(s.get("chat_id")) == parsed_ckey[0] and safe_int(s.get("msg_id")) == parsed_ckey[1]:
+                            return self._skipped_dict_to_record(s)
         return None
 
     # ------------------------------------------------------------------
@@ -1532,6 +1955,29 @@ class FileStorageBackend:
                     else:
                         kept_failed.append(f)
                 self._failed = kept_failed
+
+            # 3b. Remove from skipped
+            if allowed is None or "skipped" in allowed:
+                kept_skipped: List[Dict[str, Any]] = []
+                for s in self._skipped:
+                    s_ckey = f"{s.get('chat_id', '')}_{s.get('msg_id', '')}"
+                    s_internal = str(s.get("internal_task_id", "") or "")
+                    s_db_id = str(s.get("db_id", "") or "")
+                    matched = (
+                        str(s.get("task_id", "")) in id_set
+                        or (bool(s_internal) and s_internal in id_set)
+                        or (bool(s_db_id) and s_db_id in id_set)
+                        or s_ckey in id_set
+                    )
+                    if not matched and ckey_set:
+                        if (safe_int(s.get("chat_id")), safe_int(s.get("msg_id"))) in ckey_set:
+                            matched = True
+                    if matched:
+                        deleted.append(self._skipped_dict_to_record(s))
+                        history_changed = True
+                    else:
+                        kept_skipped.append(s)
+                self._skipped = kept_skipped
 
             # 4. Clean matching pause markers ONLY when active/pending tasks were deleted (or unrestricted)
             if allowed is None or bool(allowed & {"pending", "fetching", "downloading", "interrupted"}):
