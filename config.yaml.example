@@ -78,3 +78,19 @@ storage:
     #                   | "fallback_file"（应急回退本地 JSON，有双写脑裂风险，不推荐常态使用）
     on_startup_failure: fail_fast
 
+# 坏文件名自动命名配置（缺省本段时默认 enabled: true，仅对命中坏名规则的媒体文件生效）
+# naming:
+#   enabled: true                  # 全局开关（默认 true）
+#   max_len: 80                    # 派生标题最大字符长度（默认 80）
+#   bad_name_patterns:             # 在内置 8 类坏名规则之外追加的正则列表（大小写不敏感）
+#     - "^#"
+#   strip_tags:                    # 在内置黑名单之外追加的通用 #tag 黑名单（大小写不敏感）
+#     - "频道通用标签"
+#   per_chat:                      # 按频道覆盖（match 支持 chat_id 字符串或频道标题子串）
+#     - match: "-1001234567890"
+#       enabled: false
+#     - match: "保留原名频道"
+#       enabled: false
+#       max_len: 60
+
+

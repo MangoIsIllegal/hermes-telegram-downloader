@@ -57,6 +57,7 @@ WHITELIST_MODULE_FILES: Sequence[str] = (
     "module/filter.py",
     "module/get_chat_history_v2.py",
     "module/language.py",
+    "module/naming.py",
     "module/notify.py",
     "module/pyrogram_extension.py",
     "module/runtime.py",
@@ -74,9 +75,12 @@ WHITELIST_DIRS: Sequence[str] = (
     "utils",
 )
 
-# Explicit operational scripts allowed to sync (migration tooling)
+# Explicit operational scripts allowed to sync (migration & naming tooling)
 WHITELIST_SCRIPT_FILES: Sequence[str] = (
+    "scripts/dump_channel.py",
     "scripts/migrate_json_to_pg.py",
+    "scripts/rename_bad_names.py",
+    "scripts/test_naming.py",
 )
 
 # Critical files asserted to exist in the resolved deploy set (S3 guard)

@@ -22,6 +22,7 @@ from ruamel import yaml
 from module.cloud_drive import CloudDrive, CloudDriveConfig
 from module.filter import Filter
 from module.language import Language, set_language
+from module.naming import NamingConfig
 from utils.format import replace_date_time, validate_title
 from utils.meta_data import MetaData
 
@@ -432,6 +433,8 @@ class Application:
         self.hide_file_name = False
         self._max_caption_cache: int = 10000
         self.caption_name_dict: OrderedDict = OrderedDict()
+        self.raw_caption_name_dict: OrderedDict = OrderedDict()
+        self.naming: NamingConfig = NamingConfig()
         self.max_concurrent_transmissions: int = 1
         self.web_host: str = "0.0.0.0"
         self.web_port: int = 5000
@@ -499,6 +502,9 @@ class Application:
             self.storage_config = dict(_config["storage"])
         else:
             self.storage_config = {}
+        self.naming = NamingConfig.from_dict(
+            _config.get("naming") if isinstance(_config.get("naming"), dict) else None
+        )
         if _config.get("restart_program"):
             self.restart_program = _config["restart_program"]
         if _config.get("file_path_prefix"):
@@ -1089,6 +1095,33 @@ class Application:
 
         self.caption_name_dict.move_to_end(key)
         return str(self.caption_name_dict[key])
+
+    def set_raw_caption_name(
+        self, chat_id: Union[int, str], media_group_id: Optional[str], caption: str
+    ):
+        """Cache raw (un-sanitized) media_group caption for bad-filename naming."""
+        if not media_group_id or not caption:
+            return
+
+        key = (chat_id, media_group_id)
+        self.raw_caption_name_dict[key] = str(caption)
+        self.raw_caption_name_dict.move_to_end(key)
+        while len(self.raw_caption_name_dict) > self._max_caption_cache:
+            self.raw_caption_name_dict.popitem(last=False)
+
+    def get_raw_caption_name(
+        self, chat_id: Union[int, str], media_group_id: Optional[str]
+    ) -> Optional[str]:
+        """Retrieve raw media_group caption from bounded LRU cache."""
+        if not media_group_id:
+            return None
+
+        key = (chat_id, media_group_id)
+        if key not in self.raw_caption_name_dict:
+            return None
+
+        self.raw_caption_name_dict.move_to_end(key)
+        return str(self.raw_caption_name_dict[key])
 
     def set_download_id(
         self, node: TaskNode, message_id: int, download_status: DownloadStatus

@@ -31,6 +31,7 @@ from module.download_stat import (
 from module.task_store import update_task_progress, update_download_state
 from module.get_chat_history_v2 import get_chat_history_v2
 from module.language import _t
+from module.naming import derive_display_name, is_bad_name, resolve_chat_config
 from module.patches.pyrogram_patches import HookClient, apply_pyrogram_patches
 from module.pyrogram_extension import (
     _unified_flood_wait,
@@ -503,7 +504,8 @@ async def _get_media_meta(
         file_name = os.path.join(file_save_path, file_name)
     else:
         file_name = getattr(media_obj, "file_name", None)
-        caption = getattr(message, "caption", None)
+        raw_caption = getattr(message, "caption", None)
+        caption = raw_caption
 
         file_name_suffix = ".unknown"
         if not file_name:
@@ -519,6 +521,7 @@ async def _get_media_meta(
                 )
 
         if caption:
+            app.set_raw_caption_name(chat_id, message.media_group_id, raw_caption)
             caption = validate_title(caption)
             app.set_caption_name(chat_id, message.media_group_id, caption)
         else:
@@ -526,6 +529,34 @@ async def _get_media_meta(
 
         if not file_name and message.photo:
             file_name = f"{message.photo.file_unique_id}"
+
+        naming_cfg = getattr(app, "naming", None)
+        if naming_cfg is not None and _type != "photo":
+            chat_title = (
+                message.chat.title
+                if getattr(message, "chat", None) and getattr(message.chat, "title", None)
+                else ""
+            )
+            eff_naming_cfg = resolve_chat_config(
+                naming_cfg, chat_id=chat_id, chat_title=chat_title
+            )
+            if eff_naming_cfg.enabled and (
+                (file_name and is_bad_name(file_name, eff_naming_cfg))
+                or not file_name
+            ):
+                mgid = getattr(message, "media_group_id", None)
+                group_cap = (
+                    app.get_raw_caption_name(chat_id, mgid)
+                    or app.get_caption_name(chat_id, mgid)
+                )
+                derived = derive_display_name(
+                    file_name,
+                    raw_caption,
+                    group_cap,
+                    eff_naming_cfg,
+                )
+                if derived:
+                    file_name = derived
 
         gen_file_name = (
             app.get_file_name(message.id, file_name, caption) + file_name_suffix
@@ -1852,6 +1883,7 @@ async def download_chat_task(
         meta_data = MetaData()
         caption = message.caption
         if caption:
+            app.set_raw_caption_name(node.chat_id, message.media_group_id, caption)
             caption = validate_title(caption)
             app.set_caption_name(node.chat_id, message.media_group_id, caption)
         else:
