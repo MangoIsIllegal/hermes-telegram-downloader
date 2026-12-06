@@ -47,6 +47,7 @@ from module.download_stat import (
 from module.filter import Filter
 from module.notify import (
     TaskPhase,
+    _is_message_deleted_error,
     build_source_link,
     build_stop_panel,
     edit_html,
@@ -66,6 +67,7 @@ from module.notify import (
     render_error_msg_unavailable,
     render_error_no_media,
     render_error_range_invalid,
+    render_forward_ack,
     render_get_info,
     render_help_menu,
     render_language_updated,
@@ -1222,6 +1224,10 @@ async def remove_replace_advertisement_filter(
         return
 
 
+# 转发媒体后台单次源解析硬超时（秒）；严禁走 retry() 3x15s 或二段 link retry
+FORWARD_SOURCE_FETCH_TIMEOUT: float = 12.0
+
+
 async def direct_download(
     download_bot: DownloadBot,
     chat_id: Union[str, int],
@@ -1231,8 +1237,28 @@ async def direct_download(
     source_chat_id: int = 0,
     source_message_id: int = 0,
     source_chat_title: str = "",
+    *,
+    existing_reply_message: Any = None,
+    effective_message_id: int = 0,
+    cache_download_message: bool = True,
+    source_link: str = "",
+    use_bot_client: bool = False,
+    prechecked_dedupe: Optional[tuple] = None,
 ):
-    """单文件直下入口：创建唯一 HTML 任务卡并持久化 reply_message_id/reply_chat_id。"""
+    """单文件直下入口：创建/复用唯一 HTML 任务卡并持久化 reply_message_id/reply_chat_id。
+
+    客户端归属不变量：
+    - User Client 视角 (use_bot_client=False): chat_id=source_chat_id, eff_msg_id=source_message_id,
+      node.client=download_bot.client，仅当 download_message 为 User Client 视角源消息时才缓存；
+    - Bot Client 视角 (use_bot_client=True): chat_id=message.chat.id, eff_msg_id=message.id,
+      node.client=download_bot.bot，缓存 Bot 收到的 message，同时在 node.source_* / extra_data 保留源频道信息。
+    """
+    eff_msg_id = (
+        int(effective_message_id)
+        if effective_message_id
+        else int(getattr(download_message, "id", 0) or 0)
+    )
+
     resolved_title = source_chat_title
     if not resolved_title and getattr(download_message, "chat", None):
         resolved_title = (
@@ -1255,39 +1281,65 @@ async def direct_download(
     node.source_chat_id = source_chat_id or (
         getattr(download_message.chat, "id", 0) if getattr(download_message, "chat", None) else 0
     )
-    node.source_message_id = source_message_id or getattr(download_message, "id", 0)
+    node.source_message_id = source_message_id or eff_msg_id
     node.reply_chat_id = message.from_user.id
+    node.client = (download_bot.bot or client) if use_bot_client else download_bot.client
+
+    eff_source_link = str(source_link or "").strip()
+    if not eff_source_link and node.source_chat_id and node.source_message_id:
+        src_username = (
+            getattr(getattr(message, "forward_from_chat", None), "username", "")
+            or getattr(getattr(download_message, "chat", None), "username", "")
+            or ""
+        )
+        eff_source_link = build_source_link(
+            node.source_chat_id,
+            node.source_message_id,
+            username=src_username,
+        )
 
     # Phase 1 dedupe precheck at direct_download entry (fail-open; extracts & persists file_unique_id)
     dedupe_cand = None
     dedupe_res = None
-    try:
-        dedupe_cand = extract_media_candidate(
-            download_message,
-            app=download_bot.app,
-            chat_id=chat_id,
-            chat_title=resolved_title,
-            task_id=node.task_id if isinstance(node.task_id, int) else None,
-            display_id=node.task_id_display,
-        )
+    if prechecked_dedupe is not None:
+        dedupe_cand, dedupe_res = prechecked_dedupe
         if dedupe_cand is not None:
+            dedupe_cand.message_id = eff_msg_id
+            dedupe_cand.task_id = node.task_id if isinstance(node.task_id, int) else None
+            dedupe_cand.display_id = node.task_id_display
             node.dedupe_candidate = dedupe_cand
             if dedupe_cand.raw_file_name or dedupe_cand.derived_title:
                 node.current_file_name = dedupe_cand.raw_file_name or dedupe_cand.derived_title
-            dedupe_res = get_dedupe_service().precheck(
-                dedupe_cand,
-                bypass_dedupe=False,
-                is_protected_forward=False,
-                exclude_task_id=node.task_id,
+    else:
+        try:
+            dedupe_cand = extract_media_candidate(
+                download_message,
+                app=download_bot.app,
+                chat_id=chat_id,
+                chat_title=resolved_title,
+                task_id=node.task_id if isinstance(node.task_id, int) else None,
+                display_id=node.task_id_display,
+                source_link=eff_source_link,
             )
-    except Exception as pre_err:
-        logger.warning(f"direct_download dedupe precheck error (fail-open) chat={chat_id} msg={download_message.id}: {pre_err}")
-        dedupe_res = None
+            if dedupe_cand is not None:
+                dedupe_cand.message_id = eff_msg_id
+                node.dedupe_candidate = dedupe_cand
+                if dedupe_cand.raw_file_name or dedupe_cand.derived_title:
+                    node.current_file_name = dedupe_cand.raw_file_name or dedupe_cand.derived_title
+                dedupe_res = get_dedupe_service().precheck(
+                    dedupe_cand,
+                    bypass_dedupe=False,
+                    is_protected_forward=False,
+                    exclude_task_id=node.task_id,
+                )
+        except Exception as pre_err:
+            logger.warning(f"direct_download dedupe precheck error (fail-open) chat={chat_id} msg={eff_msg_id}: {pre_err}")
+            dedupe_res = None
 
     if dedupe_res is not None and dedupe_res.should_skip:
         node.skip_reason = dedupe_res.reason
         node.dedupe_meta = dedupe_res.to_meta_dict()
-        node.download_status[download_message.id] = DownloadStatus.SkipDownload
+        node.download_status[eff_msg_id] = DownloadStatus.SkipDownload
         node.total_task = 1
         node.stat(DownloadStatus.SkipDownload)
         from module.notify import TaskStats
@@ -1304,19 +1356,24 @@ async def direct_download(
             TaskPhase.SKIPPED,
             reply_to_message_id=message.id,
             stats=skip_stats,
+            existing_message=existing_reply_message,
         )
         node.final_notified = True
-        src_username = getattr(getattr(download_message, "chat", None), "username", "") or ""
-        src_link = build_source_link(
+        src_username = (
+            getattr(getattr(message, "forward_from_chat", None), "username", "")
+            or getattr(getattr(download_message, "chat", None), "username", "")
+            or ""
+        )
+        src_link = eff_source_link or build_source_link(
             node.source_chat_id or chat_id,
-            node.source_message_id or download_message.id,
+            node.source_message_id or eff_msg_id,
             username=src_username,
         )
         try:
             get_storage().mark_skipped(
                 node.task_id,
                 chat_id=int(chat_id),
-                msg_id=int(download_message.id),
+                msg_id=int(eff_msg_id),
                 display_id=node.task_id_display,
                 file_name=node.current_file_name or "",
                 save_path=dedupe_cand.rel_path if dedupe_cand else "",
@@ -1343,23 +1400,33 @@ async def direct_download(
         node,
         TaskPhase.QUEUED,
         reply_to_message_id=message.id,
+        existing_message=existing_reply_message,
     )
 
     _bot.add_task_node(node)
 
     extra_data = {
-        "message_id": download_message.id,
+        "message_id": eff_msg_id,
         "task_id_display": node.task_id_display,
         "reply_message_id": node.reply_message_id,
         "reply_chat_id": node.reply_chat_id,
     }
-    if dedupe_cand is not None and dedupe_cand.file_unique_id:
-        extra_data["file_unique_id"] = dedupe_cand.file_unique_id
+    if use_bot_client:
+        extra_data["use_bot_client"] = True
+    if node.current_file_name:
+        extra_data["filename"] = node.current_file_name
+    if dedupe_cand is not None:
+        if dedupe_cand.file_size:
+            extra_data["total_size"] = int(dedupe_cand.file_size)
+        if dedupe_cand.file_unique_id:
+            extra_data["file_unique_id"] = dedupe_cand.file_unique_id
     if node.dedupe_meta:
         extra_data["dedupe_meta"] = dict(node.dedupe_meta)
     if source_chat_id and source_message_id:
         extra_data["source_chat_id"] = source_chat_id
         extra_data["source_message_id"] = source_message_id
+    elif source_chat_id:
+        extra_data["source_chat_id"] = source_chat_id
     if resolved_title:
         extra_data["source_chat_title"] = resolved_title
 
@@ -1368,7 +1435,7 @@ async def direct_download(
         saved_ok = save_task(
             task_id=node.task_id,
             chat_id=chat_id,
-            url="",
+            url=eff_source_link,
             start_offset_id=0,
             end_offset_id=0,
             limit=1,
@@ -1379,7 +1446,7 @@ async def direct_download(
         )
     except Exception as save_err:
         logger.error(
-            f"direct_download: save_task raised for chat={chat_id} msg={download_message.id} "
+            f"direct_download: save_task raised for chat={chat_id} msg={eff_msg_id} "
             f"task={node.task_id}: {save_err}"
         )
         _bot.remove_task_node(node.task_id)
@@ -1399,13 +1466,13 @@ async def direct_download(
     if not saved_ok:
         logger.warning(
             f"direct_download: save_task returned False (duplicate active task) "
-            f"chat={chat_id} msg={download_message.id} task={node.task_id}"
+            f"chat={chat_id} msg={eff_msg_id} task={node.task_id}"
         )
         _bot.remove_task_node(node.task_id)
         existing_did = ""
         try:
             existing_rec = get_storage().find_task(
-                f"{chat_id}_{download_message.id}",
+                f"{chat_id}_{eff_msg_id}",
                 allowed_statuses=("pending", "fetching", "downloading"),
             )
             if existing_rec:
@@ -1426,11 +1493,12 @@ async def direct_download(
         return
 
     # Clear any stale cancelled flag before enqueuing (L-04(3))
-    clear_cancelled_task(f"{chat_id}_{download_message.id}", str(node.task_id))
+    clear_cancelled_task(f"{chat_id}_{eff_msg_id}", str(node.task_id))
 
-    # Cache the message in bounded LRU so consumer can skip get_messages (L-04(4)).
-    # Do NOT queue directly — consumer controls when to feed workers.
-    _bot.cache_message(node.task_id, download_message)
+    # Cache the message ONLY when it matches the task's client & (chat_id, eff_msg_id) perspective.
+    # For delayed User Client fetch (Branch 2A), cache_download_message=False so consumer fetches fresh source_msg.
+    if cache_download_message:
+        _bot.cache_message(node.task_id, download_message)
     node.is_running = True
 
     # Do NOT trigger _consume_one_pending directly — let the periodic
@@ -1438,74 +1506,363 @@ async def direct_download(
     # concurrency guard is always respected.
 
 
+async def _fetch_forward_source_fast(
+    source_chat_id: int,
+    source_message_id: int,
+    *,
+    fwd_username: str = "",
+    timeout: Optional[float] = None,
+) -> tuple:
+    """转发频道消息的单次有界源拉取（绝不走 retry 3x15s，绝不做二段 link retry）。
+
+    返回值：
+    - ("ok", source_msg): User Client 成功拉到带媒体的源消息
+    - ("network_error", None): User Client 未连接、超时或瞬态网络/限速异常
+    - ("unavailable", None): 无权访问频道、源消息已删/空/无媒体等不可用状态
+    """
+    eff_timeout = FORWARD_SOURCE_FETCH_TIMEOUT if timeout is None else float(timeout)
+    user_client = _bot.client
+    if user_client is None or not getattr(user_client, "is_connected", False):
+        logger.info(
+            f"Forward fast source fetch skipped (user client disconnected) "
+            f"chat={source_chat_id} msg={source_message_id}"
+        )
+        return "network_error", None
+
+    try:
+        src_msg = await asyncio.wait_for(
+            user_client.get_messages(source_chat_id, source_message_id),
+            timeout=eff_timeout,
+        )
+        if src_msg and not getattr(src_msg, "empty", False) and getattr(src_msg, "media", None):
+            return "ok", src_msg
+        return "unavailable", None
+    except (
+        asyncio.TimeoutError,
+        TimeoutError,
+        ConnectionError,
+        OSError,
+        pyrogram.errors.exceptions.flood_420.FloodWait,
+        pyrogram.errors.FloodPremiumWait,
+    ) as net_err:
+        logger.warning(
+            f"Forward fast source fetch transient error ({type(net_err).__name__}) "
+            f"chat={source_chat_id} msg={source_message_id}: {net_err}"
+        )
+        return "network_error", None
+    except Exception as err:
+        err_name = type(err).__name__
+        err_upper = f"{err_name} {err}".upper()
+        if any(
+            tok in err_upper
+            for tok in (
+                "CLIENT HAS NOT BEEN STARTED",
+                "CONNECTION LOST",
+                "CONNECTION",
+                "TIMEOUT",
+                "TIMED OUT",
+                "FLOOD_WAIT",
+                "FLOODWAIT",
+            )
+        ):
+            logger.warning(
+                f"Forward fast source fetch transient error ({err_name}) "
+                f"chat={source_chat_id} msg={source_message_id}: {err}"
+            )
+            return "network_error", None
+
+        # 仅公开频道冷 peer 缓存（PEER_ID_INVALID / CHANNEL_INVALID）允许单次 username 兜底，网络错严禁重试
+        if fwd_username and any(k in err_upper for k in ("PEER_ID_INVALID", "CHANNEL_INVALID")):
+            try:
+                src_msg = await asyncio.wait_for(
+                    user_client.get_messages(fwd_username, source_message_id),
+                    timeout=min(eff_timeout, 8.0),
+                )
+                if src_msg and not getattr(src_msg, "empty", False) and getattr(src_msg, "media", None):
+                    return "ok", src_msg
+            except (
+                asyncio.TimeoutError,
+                TimeoutError,
+                ConnectionError,
+                OSError,
+                pyrogram.errors.exceptions.flood_420.FloodWait,
+                pyrogram.errors.FloodPremiumWait,
+            ) as u_net_err:
+                logger.warning(
+                    f"Forward fast username fetch transient error ({type(u_net_err).__name__}) "
+                    f"user={fwd_username} msg={source_message_id}: {u_net_err}"
+                )
+                return "network_error", None
+            except Exception:
+                pass
+
+        logger.info(
+            f"Forward fast source fetch unavailable ({err_name}) "
+            f"chat={source_chat_id} msg={source_message_id}: {err}"
+        )
+        return "unavailable", None
+
+
+async def _finish_forward_media(
+    *,
+    client: pyrogram.Client,
+    message: pyrogram.types.Message,
+    ack_message: Any,
+    source_chat_id: int,
+    source_message_id: int,
+    source_chat_title: str,
+    fwd_username: str = "",
+    source_link: str = "",
+) -> None:
+    """后台解析转发来源并原地更新 Ack 卡入队；异常时改为明确错误，不留死卡。"""
+    ack_bot = _bot.bot or client
+    try:
+        status, source_msg = await _fetch_forward_source_fast(
+            source_chat_id,
+            source_message_id,
+            fwd_username=fwd_username,
+        )
+
+        if status == "ok" and source_msg is not None:
+            # 分支 1：User Client 视角，缓存新鲜源消息
+            eff_chat_id = (
+                getattr(getattr(source_msg, "chat", None), "id", None)
+                or source_chat_id
+            )
+            eff_msg_id = getattr(source_msg, "id", 0) or source_message_id
+            await direct_download(
+                _bot,
+                eff_chat_id,
+                message,
+                source_msg,
+                _bot.client,
+                source_chat_id=source_chat_id,
+                source_message_id=source_message_id,
+                source_chat_title=source_chat_title,
+                existing_reply_message=ack_message,
+                effective_message_id=eff_msg_id,
+                cache_download_message=True,
+                source_link=source_link,
+                use_bot_client=False,
+            )
+            return
+
+        if status == "network_error":
+            # 分支 2A：User Client 断连/超时 -> User Client 视角延迟拉取入队（不缓存 Bot PM message）
+            await direct_download(
+                _bot,
+                source_chat_id,
+                message,
+                message,
+                _bot.client,
+                source_chat_id=source_chat_id,
+                source_message_id=source_message_id,
+                source_chat_title=source_chat_title,
+                existing_reply_message=ack_message,
+                effective_message_id=source_message_id,
+                cache_download_message=False,
+                source_link=source_link,
+                use_bot_client=False,
+            )
+            return
+
+        # 分支 3 (unavailable)：Bot Client 视角下载转发消息，保留源频道元信息
+        bot_pm_chat_id = (
+            getattr(getattr(message, "chat", None), "id", None)
+            or message.from_user.id
+        )
+        await direct_download(
+            _bot,
+            bot_pm_chat_id,
+            message,
+            message,
+            ack_bot,
+            source_chat_id=source_chat_id,
+            source_message_id=source_message_id,
+            source_chat_title=source_chat_title,
+            existing_reply_message=ack_message,
+            effective_message_id=message.id,
+            cache_download_message=True,
+            source_link=source_link,
+            use_bot_client=True,
+        )
+    except Exception as exc:
+        logger.exception(
+            f"Forward background enqueue failed for chat={source_chat_id} msg={source_message_id}: {exc}"
+        )
+        err_text = render_storage_error(exc)
+        if ack_message is not None and getattr(ack_message, "id", 0):
+            ack_chat_id = (
+                getattr(getattr(ack_message, "chat", None), "id", None)
+                or message.from_user.id
+            )
+            try:
+                await edit_html(
+                    ack_bot,
+                    ack_chat_id,
+                    int(ack_message.id),
+                    err_text,
+                    reply_markup=None,
+                )
+                return
+            except Exception as edit_err:
+                logger.warning(f"Forward error card edit failed: {edit_err}")
+                if _is_message_deleted_error(edit_err):
+                    try:
+                        await send_html(
+                            ack_bot,
+                            message.from_user.id,
+                            err_text,
+                            reply_to_message_id=message.id,
+                        )
+                    except Exception:
+                        pass
+        else:
+            try:
+                await send_html(
+                    ack_bot,
+                    message.from_user.id,
+                    err_text,
+                    reply_to_message_id=message.id,
+                )
+            except Exception:
+                pass
+
+
 async def download_forward_media(
     client: pyrogram.Client, message: pyrogram.types.Message
 ):
-    """处理转发给机器人的媒体消息（含带网页预览 t.me 链接的兜底分流）。"""
+    """处理转发给机器人的媒体消息（含带网页预览 t.me 链接的兜底分流）。
+
+    时序保证：
+    1. 不在发 Ack 前 await 任何 User Client 网络请求；
+    2. 本地 dedupe 命中重复时直接秒发 SKIPPED 卡（无需 Ack 与 source fetch）；
+    3. 否则立刻用 Bot Client 发轻量 Ack 卡，交给 _spawn_bg_task 后台解析并立即 return。
+    """
     if message.text and message.text.strip().startswith(("https://t.me", "http://t.me")):
         await download_from_link(client, message)
         return
 
     if message.media and getattr(message, message.media.value, None):
-        # If forwarded from a channel/group, download from source
+        bot_pm_chat_id = (
+            getattr(getattr(message, "chat", None), "id", None)
+            or message.from_user.id
+        )
+        # If forwarded from a channel/group, resolve source asynchronously after immediate Ack
         if message.forward_from_chat:
-            source_chat_id = message.forward_from_chat.id
+            fwd_chat = message.forward_from_chat
+            source_chat_id = fwd_chat.id
             source_message_id = message.forward_from_message_id or 0
-            source_chat_title = message.forward_from_chat.title or ""
+            source_chat_title = getattr(fwd_chat, "title", None) or ""
+            fwd_username = getattr(fwd_chat, "username", None) or ""
 
-            download_message = None
-            if source_message_id:
-                source_msg = await retry(
-                    _bot.client.get_messages,
-                    args=(source_chat_id, source_message_id),
+            if not source_message_id:
+                await direct_download(
+                    _bot,
+                    bot_pm_chat_id,
+                    message,
+                    message,
+                    client,
+                    source_chat_id=source_chat_id,
+                    source_message_id=0,
+                    source_chat_title=source_chat_title,
+                    use_bot_client=True,
                 )
-                if source_msg and source_msg.media:
-                    await direct_download(
-                        _bot, source_chat_id, message, source_msg, client,
-                        source_chat_id=source_chat_id,
-                        source_message_id=source_message_id,
-                        source_chat_title=source_chat_title,
+                return
+
+            source_link = build_source_link(
+                source_chat_id,
+                source_message_id,
+                username=fwd_username,
+            )
+
+            # 1. 本地零网络元数据提取 + Dedupe 快速预检（<100ms, fail-open）
+            local_cand = None
+            local_dedupe_res = None
+            local_file_name = ""
+            try:
+                local_cand = extract_media_candidate(
+                    message,
+                    app=_bot.app,
+                    chat_id=source_chat_id,
+                    chat_title=source_chat_title,
+                    source_link=source_link,
+                )
+                if local_cand is not None:
+                    local_cand.message_id = int(source_message_id)
+                    local_file_name = local_cand.raw_file_name or local_cand.derived_title or ""
+                    local_dedupe_res = get_dedupe_service().precheck(
+                        local_cand,
+                        bypass_dedupe=False,
+                        is_protected_forward=False,
                     )
-                    return
-                logger.info(
-                    f"Forward: source msg {source_message_id} has no media, "
-                    f"trying link-based fetch"
+            except Exception as pre_err:
+                logger.warning(
+                    f"Forward local dedupe precheck error (fail-open) "
+                    f"chat={source_chat_id} msg={source_message_id}: {pre_err}"
                 )
-                try:
-                    fwd_chat = message.forward_from_chat
-                    if fwd_chat.username:
-                        link_str = f"https://t.me/{fwd_chat.username}/{source_message_id}"
-                    else:
-                        link_id = str(source_chat_id)
-                        if link_id.startswith("-100"):
-                            link_id = link_id[4:]
-                        link_str = f"https://t.me/c/{link_id}/{source_message_id}"
-                    link_chat_id, link_msg_id, _ = await parse_link(_bot.client, link_str)
-                    if link_chat_id and link_msg_id:
-                        download_message = await retry(
-                            _bot.client.get_messages,
-                            args=(link_chat_id, link_msg_id),
-                        )
-                        if download_message and download_message.media:
-                            logger.info(
-                                f"Forward: link-based fetch succeeded for "
-                                f"{link_chat_id}/{link_msg_id}"
-                            )
-                            await direct_download(
-                                _bot, link_chat_id, message, download_message, client,
-                                source_chat_id=source_chat_id,
-                                source_message_id=source_message_id,
-                                source_chat_title=source_chat_title,
-                            )
-                            return
-                except Exception as e:
-                    logger.warning(f"Forward: link-based fetch failed: {e}")
+                local_dedupe_res = None
 
-            await direct_download(_bot, message.from_user.id, message, message, client)
+            if local_dedupe_res is not None and local_dedupe_res.should_skip:
+                await direct_download(
+                    _bot,
+                    source_chat_id,
+                    message,
+                    message,
+                    _bot.client,
+                    source_chat_id=source_chat_id,
+                    source_message_id=source_message_id,
+                    source_chat_title=source_chat_title,
+                    effective_message_id=source_message_id,
+                    cache_download_message=False,
+                    source_link=source_link,
+                    use_bot_client=False,
+                    prechecked_dedupe=(local_cand, local_dedupe_res),
+                )
+                return
+
+            # 2. 立即发轻量 Ack 占位卡（仅走 Bot Client，绝不阻塞在 User Client）
+            ack_bot = _bot.bot or client
+            ack_msg = None
+            try:
+                ack_msg = await send_html(
+                    ack_bot,
+                    message.from_user.id,
+                    render_forward_ack(
+                        source_title=source_chat_title,
+                        file_name=local_file_name,
+                    ),
+                    reply_to_message_id=message.id,
+                )
+            except Exception as ack_err:
+                logger.warning(
+                    f"Forward: failed to send Ack card chat={source_chat_id} msg={source_message_id}: {ack_err}"
+                )
+
+            # 3. 后台协程单次短超时解析来源并原地更新 Ack 卡；handler 立刻返回释放 worker
+            _spawn_bg_task(
+                _finish_forward_media(
+                    client=client,
+                    message=message,
+                    ack_message=ack_msg,
+                    source_chat_id=source_chat_id,
+                    source_message_id=source_message_id,
+                    source_chat_title=source_chat_title,
+                    fwd_username=fwd_username,
+                    source_link=source_link,
+                )
+            )
             return
 
-        # Direct upload or forward from user (no source channel info)
-        await direct_download(_bot, message.from_user.id, message, message, client)
+        # Direct upload or forward from user (no source channel info) -> Bot Client perspective
+        await direct_download(
+            _bot,
+            bot_pm_chat_id,
+            message,
+            message,
+            client,
+            use_bot_client=True,
+        )
         return
 
     await send_html(client, message.from_user.id, render_error_no_media())
@@ -2223,6 +2580,9 @@ async def _consume_one_pending():
         except (ValueError, TypeError):
             cid = chat_id
 
+        use_bot_client = bool(extra.get("use_bot_client"))
+        fetch_client = (_bot.bot or client) if use_bot_client else client
+
         try:
             # Use cached message from direct_download if available (skip get_messages)
             cached_msg = _bot._cached_messages.pop(task_id, None)
@@ -2233,15 +2593,17 @@ async def _consume_one_pending():
                     msg = None
                     # S4: When source_link is present (e.g. PG retry of a forwarded/linked message),
                     # resolve via parse_link first to obtain a fresh message reference.
-                    source_link_val = (claimed.source_link or "").strip()
+                    # For Bot Client perspective tasks (use_bot_client=True), fetch (cid, msg_id)
+                    # directly from Bot Client instead of re-resolving an inaccessible source channel link.
+                    source_link_val = "" if use_bot_client else (claimed.source_link or "").strip()
                     if source_link_val:
                         try:
                             link_chat_id, link_msg_id, _ = await asyncio.wait_for(
-                                parse_link(client, source_link_val), timeout=60
+                                parse_link(fetch_client, source_link_val), timeout=60
                             )
                             if link_chat_id and link_msg_id:
                                 link_msg = await asyncio.wait_for(
-                                    client.get_messages(link_chat_id, int(link_msg_id)),
+                                    fetch_client.get_messages(link_chat_id, int(link_msg_id)),
                                     timeout=300,
                                 )
                                 if link_msg and not link_msg.empty:
@@ -2261,7 +2623,7 @@ async def _consume_one_pending():
                                 f"trying direct get_messages({cid}, {msg_id})"
                             )
                     if msg is None:
-                        msg = await asyncio.wait_for(client.get_messages(cid, int(msg_id)), timeout=300)
+                        msg = await asyncio.wait_for(fetch_client.get_messages(cid, int(msg_id)), timeout=300)
                 except asyncio.TimeoutError:
                     _pending_timeout_counts[task_id] = _pending_timeout_counts.get(task_id, 0) + 1
                     consecutive = _pending_timeout_counts[task_id]
@@ -2461,13 +2823,24 @@ async def _consume_one_pending():
             node.reply_chat_id = saved_reply_chat_id
             node.source_chat_id = claimed.source_chat_id or extra.get("source_chat_id", 0) or cid
             node.source_message_id = claimed.source_message_id or extra.get("source_message_id", 0) or int(msg_id)
-            node.source_chat_title = (
-                getattr(getattr(msg, "chat", None), "title", "")
-                or claimed.chat_title
-                or extra.get("source_chat_title", "")
-                or extra.get("chat_title", "")
-                or ""
-            )
+            if use_bot_client:
+                node.source_chat_title = (
+                    claimed.chat_title
+                    or extra.get("source_chat_title", "")
+                    or extra.get("chat_title", "")
+                    or getattr(getattr(msg, "chat", None), "title", "")
+                    or ""
+                )
+                node.client = _bot.bot or client
+            else:
+                node.source_chat_title = (
+                    getattr(getattr(msg, "chat", None), "title", "")
+                    or claimed.chat_title
+                    or extra.get("source_chat_title", "")
+                    or extra.get("chat_title", "")
+                    or ""
+                )
+                node.client = _bot.client or client
             node.bypass_dedupe = bool(extra.get("bypass_dedupe") or extra.get("force_download"))
             if isinstance(extra.get("dedupe_meta"), dict):
                 node.dedupe_meta = dict(extra["dedupe_meta"])
@@ -2477,6 +2850,10 @@ async def _consume_one_pending():
                 node.reply_message_id = saved_reply_msg_id
             if not node.reply_chat_id and saved_reply_chat_id:
                 node.reply_chat_id = saved_reply_chat_id
+            if use_bot_client:
+                node.client = _bot.bot or client
+            elif node.client is None:
+                node.client = _bot.client or client
             if extra.get("bypass_dedupe") or extra.get("force_download"):
                 node.bypass_dedupe = True
             if isinstance(extra.get("dedupe_meta"), dict) and not node.dedupe_meta:
@@ -2629,9 +3006,9 @@ async def _consume_one_pending():
             msg_id=int(msg_id),
             task_id=task_id,
             task_id_display=getattr(node, "task_id_display", str(task_id)),
-            source_chat_title=getattr(msg.chat, "title", "") or claimed.chat_title or extra.get("source_chat_title", ""),
-            source_chat_id=cid,
-            source_message_id=int(msg_id),
+            source_chat_title=node.source_chat_title or getattr(msg.chat, "title", "") or claimed.chat_title or extra.get("source_chat_title", ""),
+            source_chat_id=node.source_chat_id or cid,
+            source_message_id=node.source_message_id or int(msg_id),
         ):
             logger.info(f"Placeholder created in _download_result for task {task_id} (chat {cid} msg {msg_id})")
 
@@ -3076,6 +3453,8 @@ async def _handle_card_retry_callback(
     node.source_message_id = retried.source_message_id or retried.message_id or 0
     node.source_chat_title = retried.chat_title or ""
     node.current_file_name = retried.file_name or ""
+    retried_extra = getattr(retried, "extra_data", None) or {}
+    node.client = (_bot.bot or client) if bool(retried_extra.get("use_bot_client")) else _bot.client
     task_notifier.reset_for_retry(node)
     node.bypass_dedupe = True
     node.is_running = True
@@ -3201,6 +3580,8 @@ async def _handle_card_force_callback(
     node.source_message_id = forced.source_message_id or forced.message_id or 0
     node.source_chat_title = forced.chat_title or ""
     node.current_file_name = forced.file_name or ""
+    forced_extra = getattr(forced, "extra_data", None) or {}
+    node.client = (_bot.bot or client) if bool(forced_extra.get("use_bot_client")) else _bot.client
     task_notifier.reset_for_retry(node)
     node.is_retry = False
     node.bypass_dedupe = True

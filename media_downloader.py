@@ -531,6 +531,7 @@ async def _get_media_meta(
     message: pyrogram.types.Message,
     media_obj: Union[Audio, Document, Photo, Video, VideoNote, Voice],
     _type: str,
+    source_chat_title: str = "",
 ) -> Tuple[str, str, Optional[str]]:
     """Extract file name and file id from media object."""
     mime_type: str = getattr(media_obj, "mime_type", None) or ""
@@ -544,6 +545,10 @@ async def _get_media_meta(
     dirname = validate_title(f"{chat_id}")
     if message.chat and message.chat.title:
         dirname = validate_title(f"{message.chat.title}")
+    elif source_chat_title:
+        dirname = validate_title(f"{source_chat_title}")
+    elif getattr(getattr(message, "forward_from_chat", None), "title", None):
+        dirname = validate_title(f"{message.forward_from_chat.title}")
 
     if message.date:
         datetime_dir_name = message.date.strftime(app.date_format)
@@ -591,9 +596,12 @@ async def _get_media_meta(
         naming_cfg = getattr(app, "naming", None)
         if naming_cfg is not None and _type != "photo":
             chat_title = (
-                message.chat.title
-                if getattr(message, "chat", None) and getattr(message.chat, "title", None)
-                else ""
+                (message.chat.title if getattr(message, "chat", None) and getattr(message.chat, "title", None) else "")
+                or source_chat_title
+                or (
+                    getattr(getattr(message, "forward_from_chat", None), "title", None)
+                    or ""
+                )
             )
             eff_naming_cfg = resolve_chat_config(
                 naming_cfg, chat_id=chat_id, chat_title=chat_title
@@ -1193,9 +1201,20 @@ async def _download_media_impl(
             if _media is None:
                 continue
             _matched_media_type = _type
-            file_name, temp_file_name, file_format = await _get_media_meta(
-                node.chat_id, message, _media, _type
-            )
+            _src_title = getattr(node, "source_chat_title", "") or ""
+            if _src_title and not getattr(getattr(message, "chat", None), "title", None):
+                try:
+                    file_name, temp_file_name, file_format = await _get_media_meta(
+                        node.chat_id, message, _media, _type, source_chat_title=_src_title
+                    )
+                except TypeError:
+                    file_name, temp_file_name, file_format = await _get_media_meta(
+                        node.chat_id, message, _media, _type
+                    )
+            else:
+                file_name, temp_file_name, file_format = await _get_media_meta(
+                    node.chat_id, message, _media, _type
+                )
             media_size = getattr(_media, "file_size", 0)
             ui_file_name = file_name
             if app.hide_file_name:

@@ -1513,6 +1513,27 @@ def render_storage_error(err: Any, lang: Optional[Language] = None) -> str:
     return f"❌ <b>创建任务失败</b>\n原因：{esc(short)}"
 
 
+def render_forward_ack(
+    source_title: str = "",
+    file_name: str = "",
+    lang: Optional[Language] = None,
+) -> str:
+    """转发媒体即时占位卡（<0.5s 发送，后续由正式任务卡原地编辑复用）。"""
+    is_en = _resolve_lang(lang) is Language.EN
+    if is_en:
+        lines = ["⏳ <b>Forward Received</b>", "Resolving source and adding to queue..."]
+    else:
+        lines = ["⏳ <b>已收到转发</b>", "正在解析来源并加入队列…"]
+    short_name = format_display_filename(file_name, max_width=36, fallback="") if file_name else ""
+    if short_name:
+        lines.append(esc(short_name))
+    clean_src = str(source_title or "").strip()
+    if clean_src:
+        sep = ": " if is_en else "："
+        lines.append(f"{esc(_S('source', lang))}{sep}{esc(clean_src)}")
+    return "\n".join(lines)
+
+
 def render_error_download_usage(lang: Optional[Language] = None) -> str:
     if _resolve_lang(lang) is Language.EN:
         return (
@@ -2012,6 +2033,16 @@ def _extract_flood_wait_seconds(exc: BaseException) -> Optional[int]:
     return None
 
 
+def _is_message_deleted_error(exc: BaseException) -> bool:
+    if _is_exception_named(exc, ("MessageIdInvalid", "MessageDeleteForbidden", "MessageNotFound")):
+        return True
+    msg_upper = str(exc).upper()
+    return any(
+        tok in msg_upper
+        for tok in ("MESSAGE_ID_INVALID", "MESSAGE_TO_EDIT_NOT_FOUND", "MESSAGE_DELETE_FORBIDDEN")
+    )
+
+
 def _is_html_parse_error(exc: BaseException) -> bool:
     msg = str(exc).lower()
     return "can't parse entities" in msg or "parse entities" in msg or "unsupported start tag" in msg
@@ -2224,22 +2255,60 @@ class TaskNotifier:
         reply_to_message_id: Optional[int] = None,
         stats: Optional[TaskStats] = None,
         lang: Optional[Language] = None,
+        existing_message: Any = None,
     ) -> Any:
-        """发送初始任务卡并记录 reply_message_id / reply_chat_id / 状态签名。"""
+        """发送初始任务卡并记录 reply_message_id / reply_chat_id / 状态签名。
+
+        若传入 existing_message（如转发 Ack 占位卡），优先原地 edit_html 复用原卡以保证一任务一卡；
+        仅当原卡被用户删除/不可编辑时降级 send_html 补发。
+        """
         eff_stats = stats if stats is not None else TaskStats()
         text = render_task_card(node, phase, eff_stats, lang=lang, now=self._clock())
         markup = build_task_keyboard(node, phase, lang=lang)
-        sent = await send_html(
-            bot,
-            chat_id,
-            text,
-            reply_to_message_id=reply_to_message_id,
-            reply_markup=markup,
-        )
+
+        existing_msg_id = getattr(existing_message, "id", 0) if existing_message is not None else 0
+        existing_chat_obj = getattr(existing_message, "chat", None) if existing_message is not None else None
+        existing_chat_id = getattr(existing_chat_obj, "id", None) or chat_id
+
+        if existing_msg_id:
+            try:
+                edited = await edit_html(
+                    bot,
+                    existing_chat_id,
+                    int(existing_msg_id),
+                    text,
+                    reply_markup=markup,
+                )
+                sent = edited if (edited is not None and getattr(edited, "id", 0)) else existing_message
+            except Exception as exc:
+                if _is_exception_named(exc, ("MessageNotModified",)):
+                    sent = existing_message
+                elif _is_message_deleted_error(exc):
+                    logger.info(
+                        f"send_initial_card: existing card {existing_msg_id} unavailable ({exc}), falling back to send_html"
+                    )
+                    sent = await send_html(
+                        bot,
+                        chat_id,
+                        text,
+                        reply_to_message_id=reply_to_message_id,
+                        reply_markup=markup,
+                    )
+                else:
+                    raise
+        else:
+            sent = await send_html(
+                bot,
+                chat_id,
+                text,
+                reply_to_message_id=reply_to_message_id,
+                reply_markup=markup,
+            )
+
         if sent is not None:
             node.reply_message_id = getattr(sent, "id", 0) or 0
             sent_chat = getattr(sent, "chat", None)
-            node.reply_chat_id = getattr(sent_chat, "id", None) or chat_id
+            node.reply_chat_id = getattr(sent_chat, "id", None) or existing_chat_id or chat_id
             node.phase = phase.value
             node.last_edit_msg = text
             node.last_keyboard_sig = keyboard_signature(markup)

@@ -1277,7 +1277,13 @@ async def fetch_message(client: pyrogram.Client, message: pyrogram.types.Message
     )
 
 
-async def retry(func: Callable, args: tuple = (), max_attempts=3, wait_second=15):
+async def retry(
+    func: Callable,
+    args: tuple = (),
+    max_attempts: int = 3,
+    wait_second: int = 15,
+    timeout: Optional[float] = None,
+):
     """
     Asynchronously retries the provided function
     a specified number of times with a specified wait time between retries.
@@ -1288,22 +1294,28 @@ async def retry(func: Callable, args: tuple = (), max_attempts=3, wait_second=15
         Defaults to 3.
     :param wait_second: The wait time in seconds between each retry attempt.
         Defaults to 15.
+    :param timeout: Optional per-attempt timeout in seconds.
 
     :return: The result of the function
     if it succeeds within the maximum number of attempts, otherwise None.
     """
-
-    for _ in range(1, max_attempts + 1):
+    attempts = max(1, int(max_attempts))
+    for attempt in range(1, attempts + 1):
         try:
-            return await func(*args)
+            coro = func(*args)
+            if timeout is not None and timeout > 0:
+                return await asyncio.wait_for(coro, timeout=timeout)
+            return await coro
         except pyrogram.errors.exceptions.flood_420.FloodWait as wait_err:
             logger.warning("bad call retry: FlowWait {}", wait_err.value)
-            await asyncio.sleep(wait_err.value)
+            if attempt < attempts:
+                await asyncio.sleep(wait_err.value)
         except Exception as e:
             logger.exception("Error: {}", e)
-            await asyncio.sleep(wait_second)
+            if attempt < attempts:
+                await asyncio.sleep(wait_second)
 
-    logger.error("Failed after {} attempts", max_attempts)
+    logger.error("Failed after {} attempts", attempts)
     return None
 
 
