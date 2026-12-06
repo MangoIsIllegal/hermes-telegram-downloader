@@ -133,6 +133,27 @@ def clear_cancelled_task(*keys):
                 _cancelled_tasks.pop(str(key), None)
 
 
+def prune_stale_cancelled(since_ts, *keys):
+    """Drop cancellation markers older than since_ts for the given keys.
+
+    A successfully claimed task proves these keys refer to a live instance;
+    markers stamped before the claim belong to a previous (already deleted)
+    instance — e.g. the message was cancelled long ago and is now being
+    re-downloaded as a new task. Keeping them would abort the fresh task at
+    handoff or kill it mid-download (update_download_status cancel check).
+    Markers created *after* since_ts (real delete during fetch) survive.
+    """
+    if not since_ts:
+        return
+    with _sync_lock:
+        for key in keys:
+            if key is None or str(key) == "":
+                continue
+            ts = _cancelled_tasks.get(str(key))
+            if ts is not None and ts < since_ts:
+                _cancelled_tasks.pop(str(key), None)
+
+
 def has_active_download() -> bool:
     """是否存在真实在跑的下载任务（非暂停/非取消，0<已下<总量）。"""
     try:

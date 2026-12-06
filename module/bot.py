@@ -36,6 +36,7 @@ from module.download_stat import (
     is_task_cancelled,
     mark_task_cancelled,
     pause_task as _pause_download_task,
+    prune_stale_cancelled,
     resume_task as _resume_download_task,
     set_chat_title,
     snapshot_download_result,
@@ -2019,6 +2020,7 @@ async def _consume_one_pending():
 
             exclude_ids = set(getattr(_bot, '_in_queue', set())) | set(getattr(_bot, '_consuming', set()))
             # M11: Run blocking storage I/O off the asyncio event loop thread
+            claim_ts = time.time()
             claimed = await asyncio.to_thread(storage.claim_next_pending, exclude_task_ids=exclude_ids)
             if claimed is None:
                 return
@@ -2032,6 +2034,13 @@ async def _consume_one_pending():
             display_id = claimed.display_id or extra.get("task_id_display") or str(task_id)
 
             if chat_id and msg_id:
+                # 认领成功 = 该任务此刻确实在队列中：剪掉早于本次认领的陈旧
+                # 取消标记（消息被删过又重新下载的场景），否则新任务会在
+                # handoff 或下载中被误判为"已取消"而报废。fetch 期间产生的
+                # 实时删除标记时间戳更新，不会被剪掉（F-05 保护保留）。
+                prune_stale_cancelled(
+                    claim_ts, str(task_id), display_id, f"{chat_id}_{msg_id}"
+                )
                 # Mark as consuming BEFORE releasing claim lock so concurrent
                 # _consume_one_pending() calls cannot bypass max_download_task.
                 if not hasattr(_bot, '_consuming'):
