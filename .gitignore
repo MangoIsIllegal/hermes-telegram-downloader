@@ -111,3 +111,4 @@ docs/*_personal*.md
 docs/*_nas*.md
 docs/local/
 
+.hermes/
