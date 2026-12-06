@@ -1890,10 +1890,10 @@ html[data-theme="dark"] .snackbar.info .sn-ico { color: #0B57D0; }
           </div>
           <div class="banner-body">
             <div class="banner-title">
-              TG 静默限速中
+              全局下载进入静默限速
               <span class="banner-tag">下载照常进行</span>
             </div>
-            <div class="banner-sub">下载速度持续低于 200 KB/s，已被 Telegram 限制。保持下载即可，无需干预。</div>
+            <div class="banner-sub" id="throttleSub">全局下载速率持续偏低，任务继续运行中，稳定恢复后自动解除。</div>
           </div>
           <div class="banner-metric">
             <div class="banner-metric-label">累计时长</div>
@@ -2314,7 +2314,18 @@ const state = {
   maxWorkers: null,
   savingWorkers: false,
   floodWait: { active: false, remaining: 0, total: 0, reason: '' },
-  throttle: { active: false, elapsed: 0 },
+  throttle: {
+    active: false,
+    elapsed: 0,
+    avgKbps: 0,
+    windowBytes: 0,
+    windowSec: 120,
+    noProgressSec: 0,
+    activeTasks: 0,
+    triggerReason: '',
+    thresholdKbps: 80,
+    exitThresholdKbps: 200
+  },
   activeTasks: [],
   pendingTasks: [],
   completedTasks: [],
@@ -2465,17 +2476,23 @@ function renderTelemetry() {
   });
   const tag = $('#railStateTag');
   if (isFlood) {
-    tag.textContent = '限速等待';
+    tag.textContent = 'TG 限速等待';
     tag.className = 'tele-state-tag flood';
+    tag.title = state.floodWait.reason || 'Telegram 官方 FloodWait 420 冷却中';
   } else if (!state.isDownloading) {
     tag.textContent = '已全部暂停';
     tag.className = 'tele-state-tag paused';
+    tag.title = '';
   } else if (state.throttle.active) {
     tag.textContent = '静默限速';
     tag.className = 'tele-state-tag paused';
+    tag.title = state.throttle.triggerReason === 'no_progress'
+      ? `连续 ${state.throttle.noProgressSec}s 无新增字节`
+      : `近 ${Math.max(1, Math.round((state.throttle.windowSec || 120) / 60))} 分钟均速 ${Number(state.throttle.avgKbps || 0).toFixed(1)} KB/s (阈值 ${state.throttle.thresholdKbps || 80} KB/s)`;
   } else {
     tag.textContent = activeWorkers > 0 ? '下载中' : '队列空闲';
     tag.className = 'tele-state-tag';
+    tag.title = '';
   }
 
   // Worker slots (only update DOM when signature changes)
@@ -2530,12 +2547,26 @@ function renderBanners() {
   const fl = $('#floodBanner');
   const stack = $('#bannersStack');
 
-  const showThrottle = !!state.throttle.active;
   const showFlood = !!(state.floodWait.active && state.floodWait.remaining > 0);
+  // 权威 FloodWait 420 横幅优先：激活时自动隐藏静默限速横幅
+  const showThrottle = !!state.throttle.active && !showFlood;
 
   th.hidden = !showThrottle;
   if (showThrottle) {
     $('#throttleElapsed').textContent = fmtThrottle(state.throttle.elapsed);
+    const subEl = $('#throttleSub');
+    if (subEl) {
+      const t = state.throttle;
+      const tasksText = t.activeTasks > 0 ? `，活跃任务 ${t.activeTasks} 个` : '';
+      if (t.triggerReason === 'no_progress') {
+        subEl.textContent = `全局已连续 ${Math.max(0, Math.round(t.noProgressSec || 0))} 秒无新增下载字节${tasksText}。任务继续运行中，稳定恢复后自动解除。`;
+      } else {
+        const winMin = Math.max(1, Math.round((t.windowSec || 120) / 60));
+        const avgStr = Number(t.avgKbps || 0).toFixed(1);
+        const thrStr = Number(t.thresholdKbps || 80).toFixed(0);
+        subEl.textContent = `近 ${winMin} 分钟全局均速 ${avgStr} KB/s（低于阈值 ${thrStr} KB/s${tasksText}），任务继续运行中，稳定恢复后自动解除。`;
+      }
+    }
   }
 
   fl.hidden = !showFlood;
@@ -2701,6 +2732,14 @@ async function fetchFloodWait() {
     if (d.throttle) {
       state.throttle.active = !!d.throttle.active;
       state.throttle.elapsed = d.throttle.active ? Math.max(0, Number(d.throttle.elapsed) || 0) : 0;
+      state.throttle.avgKbps = Number(d.throttle.avg_kbps) || 0;
+      state.throttle.windowBytes = Number(d.throttle.window_bytes) || 0;
+      state.throttle.windowSec = Number(d.throttle.window_sec) || 120;
+      state.throttle.noProgressSec = Number(d.throttle.no_progress_sec) || 0;
+      state.throttle.activeTasks = Number(d.throttle.active_tasks) || 0;
+      state.throttle.triggerReason = d.throttle.trigger_reason || '';
+      state.throttle.thresholdKbps = Number(d.throttle.threshold_kbps) || 80;
+      state.throttle.exitThresholdKbps = Number(d.throttle.exit_threshold_kbps) || 200;
     }
     renderBanners();
     renderTelemetry();

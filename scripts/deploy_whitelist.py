@@ -63,6 +63,7 @@ WHITELIST_MODULE_FILES: Sequence[str] = (
     "module/runtime.py",
     "module/send_media_group_v2.py",
     "module/task_store.py",
+    "module/throttle.py",
     "module/web.py",
 )
 
@@ -91,6 +92,7 @@ REQUIRED_CRITICAL_FILES: Sequence[str] = (
     "requirements.txt",
     "module/notify.py",
     "module/runtime.py",
+    "module/throttle.py",
     "module/patches/pyrogram_patches.py",
     "module/storage/__init__.py",
     "module/storage/base.py",

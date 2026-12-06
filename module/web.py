@@ -29,7 +29,6 @@ from module.download_stat import (
     get_failed_downloads,
     get_throttle_snapshot,
     get_total_download_speed,
-    has_active_download,
     is_task_paused,
     pause_task,
     remove_failed_download,
@@ -503,22 +502,30 @@ def get_download_speed():
 
 @_flask_app.route("/get_flood_wait")
 def get_flood_wait():
-    """Get unified FloodWait cooldown status for WebUI display."""
-    from module.pyrogram_extension import is_flood_wait_active, get_flood_wait_remaining, _unified_flood_wait
-    import time as _now
-    now = _now.time()
-    throttle_snap = get_throttle_snapshot()
-    # throttle active = notified 且当前确有任务在真实下载（10-25）
-    throttle_active = throttle_snap["notified"] and has_active_download()
-    throttle_elapsed = int(now - throttle_snap["since"]) if throttle_snap["since"] > 0 else 0
+    """Get authoritative FloodWait 420 and V2 global silent-throttle status for WebUI."""
+    from module.pyrogram_extension import (
+        is_flood_wait_active,
+        get_flood_wait_remaining,
+        _unified_flood_wait,
+    )
+    snap = get_throttle_snapshot()
     return jsonify(
         active=is_flood_wait_active(),
         remaining=int(get_flood_wait_remaining()),
         reason=_unified_flood_wait.get("reason", ""),
         throttle={
-            "active": throttle_active,
-            "elapsed": throttle_elapsed,
-        }
+            "active": bool(snap.get("active", False)),
+            "elapsed": int(snap.get("elapsed", 0)),
+            "avg_kbps": float(snap.get("avg_kbps", 0.0)),
+            "window_bytes": int(snap.get("window_bytes", 0)),
+            "window_sec": int(snap.get("window_sec", 120)),
+            "no_progress_sec": int(snap.get("no_progress_sec", 0)),
+            "active_tasks": int(snap.get("active_tasks", 0)),
+            "trigger_reason": str(snap.get("trigger_reason", "")),
+            "threshold_kbps": float(snap.get("threshold_kbps", 80.0)),
+            "exit_threshold_kbps": float(snap.get("exit_threshold_kbps", 200.0)),
+            "shadow_mode": bool(snap.get("shadow_mode", False)),
+        },
     )
 
 

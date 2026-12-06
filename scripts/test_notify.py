@@ -942,45 +942,74 @@ class TestTaskNotifierAndThrottle(unittest.TestCase):
         async def _run():
             now = [5000.0]
             bot = _FakeBotClient()
-            tn = ThrottleNotifier(threshold_bps=200 * 1024, sustain_sec=120.0, clear_sustain_sec=15.0, clock=lambda: now[0])
+            tn = ThrottleNotifier(
+                threshold_bps=80 * 1024,
+                sustain_sec=120.0,
+                clear_sustain_sec=15.0,
+                flood_wait_notify_min_sec=30.0,
+                clock=lambda: now[0],
+            )
 
             # 未限速时高速样本绝不凭空发恢复
             res = await tn.on_speed_sample(bot, 9001, 5 * 1024 * 1024, True)
             self.assertIsNone(res)
             self.assertEqual(len(bot.sent), 0)
 
-            # 5 个并发 worker 同时触发 FloodWait / Timeout -> 全局只发 1 条告警
-            results = await asyncio.gather(
-                tn.notify_flood_wait(bot, 9001, 30, scope_hint="任务 #1"),
-                tn.notify_flood_wait(bot, 9001, 45, scope_hint="任务 #2"),
-                tn.notify_timeout(bot, 9001, 60, scope_hint="任务 #3"),
-                tn.notify_flood_wait(bot, 9001, 20, scope_hint="任务 #4"),
-                tn.notify_timeout(bot, 9001, 30, scope_hint="任务 #5"),
+            # V2: <=30s FloodWait 静默等待不发通知；多个并发 >30s FloodWait 全局只发 1 条权威通知
+            fw_results = await asyncio.gather(
+                tn.notify_flood_wait(bot, 9001, 20),
+                tn.notify_flood_wait(bot, 9001, 30),
+                tn.notify_flood_wait(bot, 9001, 45),
+                tn.notify_flood_wait(bot, 9001, 60),
             )
-            self.assertEqual(sum(1 for r in results if r), 1)
+            self.assertEqual(sum(1 for r in fw_results if r), 1)
             self.assertEqual(len(bot.sent), 1)
             _assert_clean_user_html(self, bot.sent[0]["text"])
 
-            # 冷却结束后测试恢复 15s 防抖
-            now[0] += 70.0
-            self.assertIsNone(await tn.on_speed_sample(bot, 9001, 3 * 1024 * 1024, True))
-            # 10s 后抖动掉回低速 -> 重置恢复计时，不发恢复
-            now[0] += 10.0
-            self.assertIsNone(await tn.on_speed_sample(bot, 9001, 50 * 1024, True))
+            # V2: 单次 Timeout 不通知，连续超时走独立网络异常通道且去重，不覆盖 FloodWait
+            self.assertFalse(await tn.notify_timeout(bot, 9001, 60, consecutive=1))
             self.assertEqual(len(bot.sent), 1)
+            to_results = await asyncio.gather(
+                tn.notify_timeout(bot, 9001, 60, consecutive=3),
+                tn.notify_timeout(bot, 9001, 120, consecutive=4),
+            )
+            self.assertEqual(sum(1 for r in to_results if r), 1)
+            self.assertEqual(len(bot.sent), 2)
+            self.assertIn("网络/代理连接异常", bot.sent[-1]["text"])
+            _assert_clean_user_html(self, bot.sent[-1]["text"])
+
+            # 权威 FloodWait 冷却结束后恢复通知只发 1 次
+            now[0] += 70.0
+            self.assertTrue(await tn.notify_flood_recovered_if_active(bot, 9001))
+            self.assertEqual(len(bot.sent), 3)
+            self.assertIn("限速已结束", bot.sent[-1]["text"])
+            self.assertFalse(await tn.notify_flood_recovered_if_active(bot, 9001))
+
+            # 静默限速通道 15s 恢复防抖（兼容壳验证）
+            now[0] += 100.0
+            self.assertIsNone(await tn.on_speed_sample(bot, 9001, 30 * 1024, True))
+            now[0] += 125.0
+            self.assertEqual(await tn.on_speed_sample(bot, 9001, 30 * 1024, True), "notified")
+            self.assertEqual(len(bot.sent), 4)
+            # 10s 后抖动掉回低速 -> 重置恢复计时，不发恢复
+            now[0] += 5.0
+            self.assertIsNone(await tn.on_speed_sample(bot, 9001, 3 * 1024 * 1024, True))
+            now[0] += 10.0
+            self.assertIsNone(await tn.on_speed_sample(bot, 9001, 30 * 1024, True))
+            self.assertEqual(len(bot.sent), 4)
 
             # 重新高速持续 15s -> 仅发 1 条恢复通知
             now[0] += 1.0
             self.assertIsNone(await tn.on_speed_sample(bot, 9001, 4 * 1024 * 1024, True))
             now[0] += 15.0
             self.assertEqual(await tn.on_speed_sample(bot, 9001, 4 * 1024 * 1024, True), "recovered")
-            self.assertEqual(len(bot.sent), 2)
+            self.assertEqual(len(bot.sent), 5)
             self.assertIn("限速已恢复", bot.sent[-1]["text"])
 
             # 再次高速不再重复发恢复
             now[0] += 20.0
             self.assertIsNone(await tn.on_speed_sample(bot, 9001, 4 * 1024 * 1024, True))
-            self.assertEqual(len(bot.sent), 2)
+            self.assertEqual(len(bot.sent), 5)
 
         asyncio.run(_run())
 
@@ -1797,29 +1826,35 @@ class TestBotCallbacksAndCardPersistence(unittest.TestCase):
                 self.assertIn("任务已取消", fake_bot.edited[-1]["text"])
                 self.assertIsNone(fake_bot.edited[-1]["reply_markup"])
 
-                # 4) P1-7: 暂停恢复后清空 ThrottleNotifier 速度计时器，恢复后首次低速不立即误报
-                now = [8000.0]
-                orig_clock = throttle_notifier._clock
-                throttle_notifier.reset()
-                throttle_notifier._clock = lambda: now[0]
+                # 4) P1-7 (V2): 暂停/恢复不清空全局 THROTTLED 状态，但恢复后重走 20s 预热不立即误报
+                from module.throttle import global_throttle_state
+                global_throttle_state.reset(now=8000.0, skip_startup_grace=True)
                 try:
-                    res0 = await throttle_notifier.on_speed_sample(fake_bot, 9001, 50 * 1024, True)
-                    self.assertIsNone(res0)
-                    self.assertGreater(throttle_notifier.slow_since, 0.0)
+                    global_throttle_state.register_active_task(
+                        "-100865_1",
+                        task_id="8651",
+                        total_size=50 * 1024 * 1024,
+                        now=8000.0,
+                        explicit_offset=True,
+                    )
+                    global_throttle_state.evaluate(8025.0)
+                    self.assertEqual(global_throttle_state.last_eval_active_tasks, 1)
 
                     ds.pause_task("-100865_1")
-                    self.assertEqual(throttle_notifier.slow_since, 0.0)
+                    self.assertTrue(global_throttle_state._active_tasks["-100865_1"].paused)
+                    global_throttle_state.evaluate(8030.0)
+                    self.assertEqual(global_throttle_state.last_eval_active_tasks, 0)
 
-                    now[0] += 180.0
                     ds.resume_task("-100865_1")
-                    self.assertEqual(throttle_notifier.slow_since, 0.0)
-
-                    res1 = await throttle_notifier.on_speed_sample(fake_bot, 9001, 50 * 1024, True)
-                    self.assertIsNone(res1, "First slow sample after resume MUST NOT trigger immediate throttle alert")
-                    self.assertEqual(throttle_notifier.slow_since, now[0])
+                    meta = global_throttle_state._active_tasks["-100865_1"]
+                    self.assertFalse(meta.paused)
+                    self.assertGreater(meta.resumed_at, 0.0)
+                    # 刚恢复处于 20s 预热期内，不得立即进入限速
+                    dec = global_throttle_state.evaluate(meta.resumed_at + 5.0)
+                    self.assertFalse(dec.throttled)
+                    self.assertEqual(dec.active_tasks, 0)
                 finally:
-                    throttle_notifier._clock = orig_clock
-                    throttle_notifier.reset()
+                    global_throttle_state.reset()
 
                 # 5) P2-2: 同频道重复 /listen_forward 刷新旧卡为"监听转发已停止"并清按钮
                 old_lnode = TaskNode(
@@ -2203,13 +2238,13 @@ class TestBotCallbacksAndCardPersistence(unittest.TestCase):
                 tn = ThrottleNotifier(threshold_bps=200 * 1024, sustain_sec=120.0, clear_sustain_sec=15.0, clock=lambda: now[0])
 
                 err_bot.send_side_effects.append(RuntimeError("net err 1"))
-                res_fw = await tn.notify_flood_wait(err_bot, 9001, 30)
+                res_fw = await tn.notify_flood_wait(err_bot, 9001, 45)
                 self.assertFalse(res_fw)
                 self.assertFalse(tn.active)
                 self.assertEqual(tn.kind, "")
 
                 err_bot.send_side_effects.append(RuntimeError("net err 2"))
-                res_to = await tn.notify_timeout(err_bot, 9001, 30)
+                res_to = await tn.notify_timeout(err_bot, 9001, 30, consecutive=3)
                 self.assertFalse(res_to)
                 self.assertFalse(tn.active)
                 self.assertEqual(tn.kind, "")
@@ -2222,6 +2257,7 @@ class TestBotCallbacksAndCardPersistence(unittest.TestCase):
                 self.assertIsNone(res_slow)
                 self.assertFalse(tn.active)
                 self.assertEqual(tn.kind, "")
+                self.assertEqual(len(err_bot.send_side_effects), 0)
 
                 # 后续调用 notify_recovered_if_active 不得凭空发恢复通知
                 rec_ok = await tn.notify_recovered_if_active(err_bot, 9001, current_speed_bps=5 * 1024 * 1024)
@@ -3039,7 +3075,7 @@ class TestBotCallbacksAndCardPersistence(unittest.TestCase):
             self.assertFalse(tn.tg_notified)
             self.assertEqual(fake_bot.sent, [], "Must NOT send recovery to user when no TG alert was ever sent")
 
-            # 同样验证 notify_recovered_if_active 在 tg_notified=False 时不发消息
+            # 同样验证单文件完成 notify_recovered_if_active 不误清静默限速，且 notify_silent_recovered 在 tg_notified=False 时不发消息
             now[0] += 10.0
             await tn.on_speed_sample(fake_bot, 0, 50 * 1024, True)
             now[0] += 125.0
@@ -3048,6 +3084,10 @@ class TestBotCallbacksAndCardPersistence(unittest.TestCase):
             self.assertFalse(tn.tg_notified)
             rec = await tn.notify_recovered_if_active(fake_bot, 9001, current_speed_bps=4 * 1024 * 1024)
             self.assertFalse(rec)
+            self.assertTrue(tn.silent_active, "Single-file completion MUST NOT clear silent throttle state")
+            self.assertEqual(fake_bot.sent, [])
+            rec_silent = await tn.notify_silent_recovered(fake_bot, 9001, avg_kbps=400.0)
+            self.assertFalse(rec_silent)
             self.assertFalse(tn.active)
             self.assertEqual(fake_bot.sent, [])
 

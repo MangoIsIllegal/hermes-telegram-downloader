@@ -2134,11 +2134,16 @@ async def _consume_one_pending():
                 logger.debug(f"Pending consumer: concurrency guard blocked (active={_active} in_queue={in_queue_count} consuming={consuming_count} max={max_tasks})")
                 return
 
-            # Check unified flood wait cooldown BEFORE claiming a pending task
+            # Check authoritative FloodWait 420 and transient network backoff BEFORE claiming a pending task
             if is_flood_wait_active():
                 from module.pyrogram_extension import get_flood_wait_remaining
                 remaining = int(get_flood_wait_remaining())
-                logger.debug(f"Pending consumer: unified FLOOD_WAIT cooldown, {remaining}s remaining")
+                logger.debug(f"Pending consumer: authoritative FLOOD_WAIT cooldown, {remaining}s remaining")
+                return
+            from module.pyrogram_extension import is_network_backoff_active, get_network_backoff_remaining
+            if is_network_backoff_active():
+                remaining = int(get_network_backoff_remaining())
+                logger.debug(f"Pending consumer: network backoff active, {remaining}s remaining")
                 return
 
             exclude_ids = set(getattr(_bot, '_in_queue', set())) | set(getattr(_bot, '_consuming', set()))
@@ -2260,10 +2265,10 @@ async def _consume_one_pending():
                 except asyncio.TimeoutError:
                     _pending_timeout_counts[task_id] = _pending_timeout_counts.get(task_id, 0) + 1
                     consecutive = _pending_timeout_counts[task_id]
-                    from module.pyrogram_extension import _unified_flood_wait
+                    from module.pyrogram_extension import set_network_backoff, record_timeout_error
                     backoff = min(60 * consecutive, 600)
-                    _unified_flood_wait["until"] = time.time() + backoff + 5
-                    _unified_flood_wait["reason"] = f"get_messages 超时疑似限速 chat {cid} msg {msg_id} (第{consecutive}次)"
+                    set_network_backoff(backoff + 5, f"get_messages 网络超时 chat {cid} msg {msg_id} (第{consecutive}次)")
+                    record_timeout_error(f"pending get_messages timeout chat {cid} msg {msg_id}")
                     if consecutive % 5 == 1:
                         logger.warning(
                             f"Pending consumer: get_messages TIMEOUT (300s) x{consecutive} for "
@@ -2276,9 +2281,9 @@ async def _consume_one_pending():
                     pyrogram.errors.FloodPremiumWait,
                 ) as e:
                     wait_val = getattr(e, "value", 60)
-                    from module.pyrogram_extension import _unified_flood_wait
-                    _unified_flood_wait["until"] = time.time() + wait_val + 5
-                    _unified_flood_wait["reason"] = f"FloodWait {wait_val}s on get_messages chat {cid} msg {msg_id}"
+                    from module.pyrogram_extension import set_flood_wait
+                    from module.throttle import global_throttle_state
+                    set_flood_wait(wait_val, f"FloodWait {wait_val}s on get_messages chat {cid} msg {msg_id}")
                     logger.warning(
                         f"Pending consumer: FLOOD_WAIT {wait_val}s on get_messages "
                         f"(chat {cid} msg {msg_id}), pausing consumer. Task stays pending."
@@ -2290,7 +2295,7 @@ async def _consume_one_pending():
                                 _bot.bot,
                                 target_uid,
                                 wait_val,
-                                scope_hint=f"任务 #{display_id}（等待队列）",
+                                min_notify_sec=global_throttle_state.config.flood_wait_notify_min_sec,
                             )
                         except Exception:
                             pass
@@ -2300,9 +2305,9 @@ async def _consume_one_pending():
                         _pending_timeout_counts[task_id] = _pending_timeout_counts.get(task_id, 0) + 1
                         consecutive = _pending_timeout_counts[task_id]
                         backoff = min(60 * consecutive, 600)
-                        from module.pyrogram_extension import _unified_flood_wait
-                        _unified_flood_wait["until"] = time.time() + backoff + 5
-                        _unified_flood_wait["reason"] = f"get_messages 连接超时疑似限速 chat {cid} msg {msg_id} (第{consecutive}次)"
+                        from module.pyrogram_extension import set_network_backoff, record_timeout_error
+                        set_network_backoff(backoff + 5, f"get_messages 连接超时 chat {cid} msg {msg_id} (第{consecutive}次)")
+                        record_timeout_error(f"pending get_messages TimeoutError chat {cid} msg {msg_id}")
                         if consecutive % 5 == 1:
                             logger.warning(
                                 f"Pending consumer: TimeoutError x{consecutive} for chat {cid} msg {msg_id}: {e}, "
@@ -2321,10 +2326,10 @@ async def _consume_one_pending():
                         _pending_timeout_counts[task_id] = _pending_timeout_counts.get(task_id, 0) + 1
                         consecutive = _pending_timeout_counts[task_id]
                         backoff = min(60 * consecutive, 180)
-                        from module.pyrogram_extension import _unified_flood_wait
-                        _unified_flood_wait["until"] = time.time() + backoff + 5
-                        _unified_flood_wait["reason"] = (
-                            f"get_messages 网络错误 chat {cid} msg {msg_id} (第{consecutive}次)"
+                        from module.pyrogram_extension import set_network_backoff
+                        set_network_backoff(
+                            backoff + 5,
+                            f"get_messages 网络错误 chat {cid} msg {msg_id} (第{consecutive}次)",
                         )
                         if consecutive % 5 == 1:
                             logger.warning(

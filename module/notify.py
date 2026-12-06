@@ -182,22 +182,42 @@ _TEXTS: Dict[str, Tuple[str, str]] = {
     "btn_close": ("关闭", "Close"),
     "btn_confirm_stop_all": ("确认全部停止", "Confirm Stop All"),
     "btn_back": ("返回", "Back"),
-    # 限速通知
-    "throttle_flood_title": ("Telegram 限速暂停", "Telegram Rate Limit"),
+    # 限速通知（V2：权威 FloodWait 420 / 全局静默限速 / 网络超时异常三通道隔离）
+    "throttle_flood_title": ("Telegram 官方限速暂停", "Telegram Official Rate Limit"),
     "throttle_flood_wait": ("需等待 {wait}，到期后自动继续", "Waiting {wait}, will resume automatically"),
+    "throttle_flood_recovered_title": ("Telegram 官方限速已结束", "Telegram Rate Limit Ended"),
+    "throttle_flood_recovered_body": ("队列已自动恢复下载", "Download queue resumed automatically"),
     "throttle_scope": ("影响：{scope}", "Scope: {scope}"),
-    "throttle_suspected_title": ("下载疑似被限速", "Possible Rate Limit"),
+    "throttle_suspected_title": ("全局下载进入静默限速", "Global Silent Rate Limit"),
     "throttle_suspected_body": (
-        "全局速率持续低于 {threshold}/s 已达 {sustain}，已尝试重连",
-        "Global speed stayed below {threshold}/s for {sustain}, reconnect attempted",
+        "近 {sustain} 全局均速低于 {threshold}/s",
+        "Global average speed stayed below {threshold}/s over {sustain}",
     ),
-    "throttle_suspected_hint": ("任务保持等待，恢复后将通知你", "Tasks remain queued; you will be notified on recovery"),
+    "throttle_suspected_hint": ("任务继续运行中，稳定恢复后将通知你", "Tasks remain running; you will be notified on recovery"),
+    "throttle_silent_low_body": (
+        "近 {window} 全局均速 {avg}（累计 {total}，活跃任务 {tasks} 个）",
+        "Global avg {avg} over {window} ({total}, {tasks} active tasks)",
+    ),
+    "throttle_silent_stall_body": (
+        "全局已连续 {stall} 无新增下载字节（活跃任务 {tasks} 个）",
+        "No global download progress for {stall} ({tasks} active tasks)",
+    ),
+    "throttle_timeout_title": ("网络/代理连接异常", "Network / Proxy Connection Issue"),
     "throttle_timeout_body": (
-        "连接多次超时，暂停 {wait} 后自动重试",
+        "连续出现连接超时，暂停 {wait} 后自动重试",
         "Repeated connection timeouts; pausing {wait} before retry",
     ),
-    "throttle_recovered_title": ("限速已恢复", "Rate Limit Recovered"),
-    "throttle_recovered_speed": ("下载速度恢复正常（当前 {speed}/s）", "Download speed back to normal ({speed}/s)"),
+    "throttle_timeout_body_count": (
+        "连续 {count} 次连接超时，暂停 {wait} 后自动重试",
+        "{count} consecutive connection timeouts; pausing {wait} before retry",
+    ),
+    "throttle_timeout_hint": (
+        "请检查代理节点或网络连通性",
+        "Please check proxy node or network connectivity",
+    ),
+    "throttle_recovered_title": ("全局限速已恢复", "Global Rate Limit Recovered"),
+    "throttle_recovered_speed": ("近 {window} 稳定均速 {speed}/s（累计 {total}），任务继续处理中", "Stable avg {speed}/s over {window} ({total}); tasks continuing"),
+    "throttle_recovered_speed_simple": ("下载速度恢复正常（当前 {speed}/s）", "Download speed back to normal ({speed}/s)"),
     "throttle_recovered_plain": ("限速冷却结束，继续处理中", "Rate-limit cooldown ended, resuming"),
     # 回调 toast 与 /stop 面板交互文案
     "toast_invalid_action": ("无效的操作", "Invalid action"),
@@ -1632,6 +1652,23 @@ def render_ad_result(action: str, detail: str = "", ok: bool = True, lang: Optio
     return f"{icon} <b>{esc(title)}</b>"
 
 
+def _format_window_bytes(num_bytes: int) -> str:
+    val = max(0, int(num_bytes or 0))
+    if val >= 1024 * 1024:
+        return f"{val / (1024 * 1024):.1f} MB"
+    if val >= 1024:
+        return f"{val / 1024:.0f} KB"
+    return f"{val} B"
+
+
+def _format_window_label(window_sec: int, is_en: bool) -> str:
+    sec = max(1, int(window_sec or 60))
+    if sec >= 60 and sec % 60 == 0:
+        mins = sec // 60
+        return f"{mins} min" if is_en else f"{mins} 分钟"
+    return f"{sec}s" if is_en else f"{sec} 秒"
+
+
 def render_throttle_flood(wait_seconds: float, scope_hint: str = "", lang: Optional[Language] = None) -> str:
     is_en = _resolve_lang(lang) is Language.EN
     wait_str = f"{int(max(1, round(wait_seconds)))}s" if is_en else format_duration_zh(max(1, wait_seconds))
@@ -1645,13 +1682,82 @@ def render_throttle_flood(wait_seconds: float, scope_hint: str = "", lang: Optio
     )
 
 
+def render_flood_recovered(lang: Optional[Language] = None) -> str:
+    return "\n".join(
+        [
+            f"✅ <b>{esc(_S('throttle_flood_recovered_title', lang))}</b>",
+            esc(_S("throttle_flood_recovered_body", lang)),
+        ]
+    )
+
+
+def render_silent_throttle_enter(
+    *,
+    trigger_reason: str = "low_throughput",
+    avg_kbps: float = 0.0,
+    window_bytes: int = 0,
+    window_sec: int = 120,
+    no_progress_sec: float = 0.0,
+    active_tasks: int = 0,
+    lang: Optional[Language] = None,
+) -> str:
+    """V2 全局静默限速进入文案（严格全局，不含单任务信息）。"""
+    is_en = _resolve_lang(lang) is Language.EN
+    tasks_n = max(1, int(active_tasks or 1))
+    if trigger_reason == "no_progress":
+        stall_sec = max(1, int(round(no_progress_sec)))
+        stall_str = f"{stall_sec}s" if is_en else format_duration_zh(stall_sec)
+        body = _S("throttle_silent_stall_body", lang, stall=stall_str, tasks=tasks_n)
+    else:
+        avg_str = _format_speed_rate(max(0.0, float(avg_kbps or 0.0)) * 1024.0)
+        avg_display = f"{avg_str}/s" if avg_str else "0 KB/s"
+        total_str = _format_window_bytes(window_bytes)
+        win_str = _format_window_label(window_sec, is_en)
+        body = _S(
+            "throttle_silent_low_body",
+            lang,
+            window=win_str,
+            avg=avg_display,
+            total=total_str,
+            tasks=tasks_n,
+        )
+    return "\n".join(
+        [
+            f"⚠️ <b>{esc(_S('throttle_suspected_title', lang))}</b>",
+            esc(body),
+            esc(_S("throttle_suspected_hint", lang)),
+        ]
+    )
+
+
+def render_silent_throttle_recovered(
+    *,
+    avg_kbps: float = 0.0,
+    window_bytes: int = 0,
+    window_sec: int = 60,
+    lang: Optional[Language] = None,
+) -> str:
+    """V2 全局静默限速恢复文案（严格全局，不含单任务信息）。"""
+    is_en = _resolve_lang(lang) is Language.EN
+    sp = _format_speed_rate(max(0.0, float(avg_kbps or 0.0)) * 1024.0)
+    if sp and window_bytes > 0:
+        win_str = _format_window_label(window_sec, is_en)
+        total_str = _format_window_bytes(window_bytes)
+        body = _S("throttle_recovered_speed", lang, window=win_str, speed=sp, total=total_str)
+    elif sp:
+        body = _S("throttle_recovered_speed_simple", lang, speed=sp)
+    else:
+        body = _S("throttle_recovered_plain", lang)
+    return f"✅ <b>{esc(_S('throttle_recovered_title', lang))}</b>\n{esc(body)}"
+
+
 def render_throttle_suspected(
-    threshold_bps: float = 200 * 1024,
+    threshold_bps: float = 80 * 1024,
     sustain_sec: float = 120,
     lang: Optional[Language] = None,
 ) -> str:
     is_en = _resolve_lang(lang) is Language.EN
-    threshold = _format_speed_rate(threshold_bps) or "200 KB"
+    threshold = _format_speed_rate(threshold_bps) or "80 KB"
     sustain = f"{int(max(1, round(sustain_sec / 60)))} min" if is_en else format_duration_zh(sustain_sec)
     return "\n".join(
         [
@@ -1662,17 +1768,29 @@ def render_throttle_suspected(
     )
 
 
-def render_throttle_timeout(backoff_seconds: float, scope_hint: str = "", lang: Optional[Language] = None) -> str:
+def render_throttle_timeout(
+    backoff_seconds: float,
+    scope_hint: str = "",
+    *,
+    consecutive: int = 0,
+    lang: Optional[Language] = None,
+) -> str:
+    """连续网络/代理超时异常文案（不与静默限速混文案）。"""
     is_en = _resolve_lang(lang) is Language.EN
     wait_str = f"{int(max(1, round(backoff_seconds)))}s" if is_en else format_duration_zh(max(1, backoff_seconds))
-    scope = scope_hint or ("Download queue (global cooldown)" if is_en else "下载队列（全局冷却保护中）")
-    return "\n".join(
-        [
-            f"⚠️ <b>{esc(_S('throttle_suspected_title', lang))}</b>",
-            esc(_S("throttle_timeout_body", lang, wait=wait_str)),
-            esc(_S("throttle_scope", lang, scope=scope)),
-        ]
-    )
+    if consecutive and consecutive >= 2:
+        body = _S("throttle_timeout_body_count", lang, count=int(consecutive), wait=wait_str)
+    else:
+        body = _S("throttle_timeout_body", lang, wait=wait_str)
+    lines = [
+        f"🌐 <b>{esc(_S('throttle_timeout_title', lang))}</b>",
+        esc(body),
+    ]
+    if scope_hint:
+        lines.append(esc(_S("throttle_scope", lang, scope=scope_hint)))
+    else:
+        lines.append(esc(_S("throttle_timeout_hint", lang)))
+    return "\n".join(lines)
 
 
 def render_throttle_recovered(
@@ -1681,7 +1799,7 @@ def render_throttle_recovered(
     lang: Optional[Language] = None,
 ) -> str:
     sp = _format_speed_rate(current_speed_bps)
-    body = _S("throttle_recovered_speed", lang, speed=sp) if sp else _S("throttle_recovered_plain", lang)
+    body = _S("throttle_recovered_speed_simple", lang, speed=sp) if sp else _S("throttle_recovered_plain", lang)
     return f"✅ <b>{esc(_S('throttle_recovered_title', lang))}</b>\n{esc(body)}"
 
 
@@ -2595,54 +2713,113 @@ class TaskNotifier:
 
 
 # =============================================================================
-# ThrottleNotifier（全局限速/恢复单通道去重）
+# ThrottleNotifier（V2 三通道隔离全局发信器：权威 FloodWait / 全局静默限速 / 网络超时异常）
 # =============================================================================
 
 class ThrottleNotifier:
-    """合并 FloodWait / 连接超时 / 静默低速为单一全局状态机，严格保证限速发一次、恢复发一次。"""
+    """全局限速与异常通知发信器（V2 通道隔离版）。
+
+    - 权威 FloodWait 420 通道（最高优先级，<=30s 静默等待，>30s 全局通知）
+    - 全局静默限速通道（由 GlobalThrottleState 5s tick 驱动，严格 1:1 进入/恢复）
+    - 连续网络/代理超时异常通道（单次不通知，连续超时才通知，不与静默限速混文案）
+    """
 
     def __init__(
         self,
         *,
-        threshold_bps: float = 200 * 1024,
+        threshold_bps: float = 80 * 1024,
         sustain_sec: float = 120.0,
-        clear_sustain_sec: float = 15.0,
+        clear_sustain_sec: float = 60.0,
+        flood_wait_notify_min_sec: float = 30.0,
+        timeout_notify_min_consecutive: int = 3,
+        recovery_merge_sec: float = 60.0,
         clock: Callable[[], float] = time.time,
     ):
         self.threshold_bps = float(threshold_bps)
         self.sustain_sec = float(sustain_sec)
         self.clear_sustain_sec = float(clear_sustain_sec)
+        self.flood_wait_notify_min_sec = float(flood_wait_notify_min_sec)
+        self.timeout_notify_min_consecutive = int(max(1, timeout_notify_min_consecutive))
+        self.recovery_merge_sec = float(recovery_merge_sec)
         self._clock = clock
 
-        self.active: bool = False
-        self.tg_notified: bool = False
-        self.kind: str = ""  # "flood_wait" | "timeout" | "slow_speed" | ""
-        self.notified_at: float = 0.0
-        self.cooldown_until: float = 0.0
+        # Channel 1: Authoritative FloodWait 420
+        self.flood_active: bool = False
+        self.flood_tg_notified: bool = False
+        self.flood_cooldown_until: float = 0.0
+        self.flood_notified_at: float = 0.0
+        self.flood_last_chat_id: Any = 0
+
+        # Channel 2: Global Silent Throttle (V2 primary, driven by 5s tick)
+        self.silent_active: bool = False
+        self.silent_tg_notified: bool = False
+        self.silent_notified_at: float = 0.0
+        self.silent_last_chat_id: Any = 0
+
+        # Channel 3: Consecutive Network / Proxy Timeout Anomaly
+        self.timeout_active: bool = False
+        self.timeout_notified_at: float = 0.0
+        self.timeout_cooldown_until: float = 0.0
+        self.timeout_last_chat_id: Any = 0
+
+        # Shared recovery merge & legacy compatibility fields
+        self.last_recovery_sent_at: float = 0.0
         self.slow_since: float = 0.0
         self.recovery_since: float = 0.0
+        self.notified_at: float = 0.0
         self.last_chat_id: Any = 0
         self.last_message_id: int = 0
 
+    @property
+    def active(self) -> bool:
+        return bool(self.flood_active or self.silent_active or self.timeout_active)
+
+    @property
+    def tg_notified(self) -> bool:
+        return bool(self.flood_tg_notified or self.silent_tg_notified)
+
+    @property
+    def kind(self) -> str:
+        if self.flood_active:
+            return "flood_wait"
+        if self.silent_active:
+            return "slow_speed"
+        if self.timeout_active:
+            return "timeout"
+        return ""
+
+    @property
+    def cooldown_until(self) -> float:
+        return max(self.flood_cooldown_until, self.timeout_cooldown_until)
+
     def reset(self) -> None:
-        self.active = False
-        self.tg_notified = False
-        self.kind = ""
-        self.notified_at = 0.0
-        self.cooldown_until = 0.0
+        self.flood_active = False
+        self.flood_tg_notified = False
+        self.flood_cooldown_until = 0.0
+        self.flood_notified_at = 0.0
+        self.flood_last_chat_id = 0
+
+        self.silent_active = False
+        self.silent_tg_notified = False
+        self.silent_notified_at = 0.0
+        self.silent_last_chat_id = 0
+
+        self.timeout_active = False
+        self.timeout_notified_at = 0.0
+        self.timeout_cooldown_until = 0.0
+        self.timeout_last_chat_id = 0
+
+        self.last_recovery_sent_at = 0.0
         self.slow_since = 0.0
         self.recovery_since = 0.0
+        self.notified_at = 0.0
         self.last_chat_id = 0
         self.last_message_id = 0
 
     def clear_speed_timers(self) -> None:
-        """同步清零静默低速/恢复计时器（在空闲、暂停或恢复时调用，防止恢复后首次低速立即误报）。"""
+        """同步清零旧兼容速度计时器（保留接口兼容，V2 暂停/恢复不再调用以清零全局 THROTTLED）。"""
         self.slow_since = 0.0
         self.recovery_since = 0.0
-        if self.active and self.kind == "slow_speed":
-            self.active = False
-            self.tg_notified = False
-            self.kind = ""
 
     def _get_lock(self) -> asyncio.Lock:
         loop_id = id(asyncio.get_running_loop())
@@ -2659,29 +2836,166 @@ class ThrottleNotifier:
         *,
         scope_hint: str = "",
         lang: Optional[Language] = None,
+        min_notify_sec: Optional[float] = None,
     ) -> bool:
-        """明确 FloodWait 限速告警（全局去重，活跃期间重复触发不刷屏）。"""
+        """权威 FloodWait 420 通知：<=30s 静默等待不通知，>30s 全局通知且不被静默限速遮挡。"""
         if bot is None or not chat_id:
             return False
         async with self._get_lock():
             now = self._clock()
-            self.cooldown_until = max(self.cooldown_until, now + max(1.0, float(wait_seconds)))
-            self.recovery_since = 0.0
-            if self.active:
+            wait_val = max(0.0, float(wait_seconds or 0.0))
+            min_sec = (
+                self.flood_wait_notify_min_sec
+                if min_notify_sec is None
+                else float(min_notify_sec)
+            )
+            self.flood_cooldown_until = max(
+                self.flood_cooldown_until, now + max(1.0, wait_val)
+            )
+            # <=30s 静默等待，不发通知
+            if wait_val <= min_sec:
                 return False
-            text = render_throttle_flood(wait_seconds, scope_hint=scope_hint, lang=lang)
+            if self.flood_active:
+                return False
+            text = render_throttle_flood(wait_val, scope_hint=scope_hint, lang=lang)
             try:
                 sent = await send_html(bot, chat_id, text)
             except Exception as exc:
                 logger.debug(f"ThrottleNotifier flood send failed: {exc}")
                 return False
-            self.active = True
-            self.tg_notified = True
-            self.kind = "flood_wait"
+            self.flood_active = True
+            self.flood_tg_notified = True
+            self.flood_notified_at = now
+            self.flood_last_chat_id = chat_id
             self.notified_at = now
             self.last_chat_id = chat_id
             self.last_message_id = getattr(sent, "id", 0) or 0
             return True
+
+    async def notify_flood_recovered_if_active(
+        self,
+        bot: Any,
+        chat_id: Any = 0,
+        *,
+        lang: Optional[Language] = None,
+    ) -> bool:
+        """权威 FloodWait 420 结束后的独立恢复通知（仅当此前确实发过 FloodWait 通知）。"""
+        async with self._get_lock():
+            if not self.flood_active:
+                return False
+            now = self._clock()
+            if self.flood_cooldown_until > 0 and now < self.flood_cooldown_until:
+                return False
+            target_chat = chat_id or self.flood_last_chat_id or self.last_chat_id
+            was_notified = self.flood_tg_notified
+            self.flood_active = False
+            self.flood_tg_notified = False
+            self.flood_cooldown_until = 0.0
+            if not was_notified or bot is None or not target_chat:
+                return False
+            if (
+                self.last_recovery_sent_at > 0
+                and (now - self.last_recovery_sent_at) < self.recovery_merge_sec
+            ):
+                return False
+            text = render_flood_recovered(lang=lang)
+            try:
+                await send_html(bot, target_chat, text)
+                self.last_recovery_sent_at = now
+                return True
+            except Exception as exc:
+                logger.debug(f"ThrottleNotifier flood recovery send failed: {exc}")
+                return False
+
+    async def notify_silent_enter(
+        self,
+        bot: Any,
+        chat_id: Any,
+        *,
+        trigger_reason: str = "low_throughput",
+        avg_kbps: float = 0.0,
+        window_bytes: int = 0,
+        window_sec: int = 120,
+        no_progress_sec: float = 0.0,
+        active_tasks: int = 0,
+        lang: Optional[Language] = None,
+    ) -> bool:
+        """V2 全局静默限速进入通知（严格全局 1 条，不含单任务信息，发送失败自动回滚）。"""
+        if bot is None or not chat_id:
+            return False
+        async with self._get_lock():
+            if self.silent_active:
+                return False
+            now = self._clock()
+            text = render_silent_throttle_enter(
+                trigger_reason=trigger_reason,
+                avg_kbps=avg_kbps,
+                window_bytes=window_bytes,
+                window_sec=window_sec,
+                no_progress_sec=no_progress_sec,
+                active_tasks=active_tasks,
+                lang=lang,
+            )
+            try:
+                sent = await send_html(bot, chat_id, text)
+            except Exception as exc:
+                logger.debug(f"ThrottleNotifier silent enter send failed: {exc}")
+                return False
+            self.silent_active = True
+            self.silent_tg_notified = True
+            self.silent_notified_at = now
+            self.silent_last_chat_id = chat_id
+            self.notified_at = now
+            self.last_chat_id = chat_id
+            self.last_message_id = getattr(sent, "id", 0) or 0
+            return True
+
+    async def notify_silent_recovered(
+        self,
+        bot: Any,
+        chat_id: Any = 0,
+        *,
+        avg_kbps: float = 0.0,
+        window_bytes: int = 0,
+        window_sec: int = 60,
+        lang: Optional[Language] = None,
+    ) -> bool:
+        """V2 全局静默限速恢复通知（仅在确实发过进入通知且从 THROTTLED 退出时发）。"""
+        async with self._get_lock():
+            now = self._clock()
+            was_notified = self.silent_tg_notified
+            target_chat = chat_id or self.silent_last_chat_id or self.last_chat_id
+            self.silent_active = False
+            self.silent_tg_notified = False
+            self.slow_since = 0.0
+            self.recovery_since = 0.0
+            if not was_notified or bot is None or not target_chat:
+                return False
+            if (
+                self.last_recovery_sent_at > 0
+                and (now - self.last_recovery_sent_at) < self.recovery_merge_sec
+            ):
+                return False
+            text = render_silent_throttle_recovered(
+                avg_kbps=avg_kbps,
+                window_bytes=window_bytes,
+                window_sec=window_sec,
+                lang=lang,
+            )
+            try:
+                await send_html(bot, target_chat, text)
+                self.last_recovery_sent_at = now
+                return True
+            except Exception as exc:
+                logger.debug(f"ThrottleNotifier silent recovery send failed: {exc}")
+                return False
+
+    def clear_silent_state(self) -> None:
+        """Sync clear of silent throttle notifier flags on silent idle reset (sends nothing)."""
+        self.silent_active = False
+        self.silent_tg_notified = False
+        self.slow_since = 0.0
+        self.recovery_since = 0.0
 
     async def notify_timeout(
         self,
@@ -2690,30 +3004,41 @@ class ThrottleNotifier:
         backoff_seconds: float,
         *,
         scope_hint: str = "",
+        consecutive: int = 3,
         lang: Optional[Language] = None,
     ) -> bool:
-        """连接超时疑似限速告警（与 FloodWait 共享去重通道）。"""
+        """连续连接超时网络/代理异常通知（单次超时不通知，不与静默限速/FloodWait 混通道）。"""
         if bot is None or not chat_id:
+            return False
+        if int(consecutive) < self.timeout_notify_min_consecutive:
             return False
         async with self._get_lock():
             now = self._clock()
-            self.cooldown_until = max(self.cooldown_until, now + max(1.0, float(backoff_seconds)))
-            self.recovery_since = 0.0
-            if self.active:
+            if self.timeout_active and now < self.timeout_cooldown_until:
                 return False
-            text = render_throttle_timeout(backoff_seconds, scope_hint=scope_hint, lang=lang)
+            text = render_throttle_timeout(
+                backoff_seconds,
+                scope_hint=scope_hint,
+                consecutive=int(consecutive),
+                lang=lang,
+            )
             try:
                 sent = await send_html(bot, chat_id, text)
             except Exception as exc:
                 logger.debug(f"ThrottleNotifier timeout send failed: {exc}")
                 return False
-            self.active = True
-            self.tg_notified = True
-            self.kind = "timeout"
-            self.notified_at = now
+            self.timeout_active = True
+            self.timeout_notified_at = now
+            self.timeout_cooldown_until = now + max(300.0, float(backoff_seconds or 60.0))
+            self.timeout_last_chat_id = chat_id
             self.last_chat_id = chat_id
             self.last_message_id = getattr(sent, "id", 0) or 0
             return True
+
+    def clear_timeout_state(self) -> None:
+        """Clear network timeout anomaly flag once downloads succeed."""
+        self.timeout_active = False
+        self.timeout_cooldown_until = 0.0
 
     async def on_speed_sample(
         self,
@@ -2724,22 +3049,12 @@ class ThrottleNotifier:
         *,
         lang: Optional[Language] = None,
     ) -> Optional[str]:
-        """基于全局总速判定静默限速与恢复。
-
-        返回:
-            "notified"  - 本次发出了静默限速告警
-            "recovered" - 本次发出了限速恢复通知
-            None        - 状态无外部通知变化
-        """
+        """兼容壳方法（V2 运行期由 GlobalThrottleState 5s tick 判定，进度回调不再调用本方法）。"""
         async with self._get_lock():
             now = self._clock()
             if not has_active:
                 self.slow_since = 0.0
                 self.recovery_since = 0.0
-                if self.active and self.kind == "slow_speed":
-                    self.active = False
-                    self.tg_notified = False
-                    self.kind = ""
                 return None
 
             speed = max(0.0, float(total_speed_bps or 0.0))
@@ -2747,8 +3062,8 @@ class ThrottleNotifier:
                 self.recovery_since = 0.0
                 if self.slow_since == 0.0:
                     self.slow_since = now
-                elif (now - self.slow_since) >= self.sustain_sec and not self.active:
-                    target_chat = chat_id or self.last_chat_id
+                elif (now - self.slow_since) >= self.sustain_sec and not self.silent_active:
+                    target_chat = chat_id or self.silent_last_chat_id or self.last_chat_id
                     sent_tg = False
                     if bot is not None and target_chat:
                         text = render_throttle_suspected(
@@ -2760,23 +3075,19 @@ class ThrottleNotifier:
                             logger.debug(f"ThrottleNotifier slow_speed send failed: {exc}")
                             return None
                         self.last_message_id = getattr(sent, "id", 0) or 0
+                        self.silent_last_chat_id = target_chat
                         self.last_chat_id = target_chat
                         sent_tg = True
-                    self.active = True
-                    self.tg_notified = sent_tg
-                    self.kind = "slow_speed"
+                    self.silent_active = True
+                    self.silent_tg_notified = sent_tg
+                    self.silent_notified_at = now
                     self.notified_at = now
                     return "notified"
                 return None
 
             # 速度 >= threshold
             self.slow_since = 0.0
-            if not self.active:
-                self.recovery_since = 0.0
-                return None
-
-            # FloodWait / timeout 冷却尚未结束前不误判恢复
-            if self.cooldown_until > 0 and now < self.cooldown_until:
+            if not self.silent_active:
                 self.recovery_since = 0.0
                 return None
 
@@ -2785,17 +3096,16 @@ class ThrottleNotifier:
                 return None
 
             if (now - self.recovery_since) >= self.clear_sustain_sec:
-                target_chat = chat_id or self.last_chat_id
-                was_tg_notified = self.tg_notified
-                self.active = False
-                self.tg_notified = False
-                self.kind = ""
-                self.cooldown_until = 0.0
+                target_chat = chat_id or self.silent_last_chat_id or self.last_chat_id
+                was_tg_notified = self.silent_tg_notified
+                self.silent_active = False
+                self.silent_tg_notified = False
                 self.recovery_since = 0.0
                 if was_tg_notified and bot is not None and target_chat:
                     text = render_throttle_recovered(current_speed_bps=speed, lang=lang)
                     try:
                         await send_html(bot, target_chat, text)
+                        self.last_recovery_sent_at = now
                     except Exception as exc:
                         logger.debug(f"ThrottleNotifier recovery send failed: {exc}")
                     return "recovered"
@@ -2810,30 +3120,9 @@ class ThrottleNotifier:
         current_speed_bps: float = 0.0,
         lang: Optional[Language] = None,
     ) -> bool:
-        """在冷却自然结束且确认恢复工作时发一次恢复通知（未发过告警则什么都不发）。"""
-        async with self._get_lock():
-            if not self.active:
-                return False
-            now = self._clock()
-            if self.cooldown_until > 0 and now < self.cooldown_until:
-                return False
-            target_chat = chat_id or self.last_chat_id
-            was_tg_notified = self.tg_notified
-            self.active = False
-            self.tg_notified = False
-            self.kind = ""
-            self.cooldown_until = 0.0
-            self.slow_since = 0.0
-            self.recovery_since = 0.0
-            if not was_tg_notified or bot is None or not target_chat:
-                return False
-            text = render_throttle_recovered(current_speed_bps=current_speed_bps, lang=lang)
-            try:
-                await send_html(bot, target_chat, text)
-                return True
-            except Exception as exc:
-                logger.debug(f"ThrottleNotifier explicit recovery send failed: {exc}")
-                return False
+        """仅在权威 FloodWait 420 冷却自然结束时发恢复通知；绝不对静默限速触发单文件完成误恢复。"""
+        self.clear_timeout_state()
+        return await self.notify_flood_recovered_if_active(bot, chat_id, lang=lang)
 
 
 # 全局单例，供 pyrogram_extension / download_stat / media_downloader / bot / web 共享

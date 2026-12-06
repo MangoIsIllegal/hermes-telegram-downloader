@@ -24,6 +24,7 @@ from module.dedupe.config import DedupeConfig
 from module.filter import Filter
 from module.language import Language, set_language
 from module.naming import NamingConfig
+from module.throttle import RateLimitConfig, global_throttle_state
 from utils.format import replace_date_time, validate_title
 from utils.meta_data import MetaData
 
@@ -443,6 +444,7 @@ class Application:
         self.raw_caption_name_dict: OrderedDict = OrderedDict()
         self.naming: NamingConfig = NamingConfig()
         self.dedupe: DedupeConfig = DedupeConfig()
+        self.rate_limit: RateLimitConfig = RateLimitConfig()
         self.max_concurrent_transmissions: int = 1
         self.web_host: str = "0.0.0.0"
         self.web_port: int = 5000
@@ -516,6 +518,10 @@ class Application:
         self.dedupe = DedupeConfig.from_dict(
             _config.get("dedupe") if isinstance(_config.get("dedupe"), dict) else None
         )
+        self.rate_limit = RateLimitConfig.from_dict(
+            _config.get("rate_limit") if isinstance(_config.get("rate_limit"), dict) else None
+        )
+        global_throttle_state.configure(self.rate_limit)
         if _config.get("restart_program"):
             self.restart_program = _config["restart_program"]
         if _config.get("file_path_prefix"):

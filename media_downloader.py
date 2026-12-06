@@ -22,8 +22,10 @@ from module.dedupe import (
     shutdown_dedupe,
 )
 from module.download_stat import (
+    DownloadState,
     add_failed_download as _add_failed_download,
     clear_cancelled_task,
+    get_download_state,
     has_active_download,
     is_task_cancelled,
     load_downloads,
@@ -35,6 +37,7 @@ from module.download_stat import (
     update_download_status,
 )
 from module.task_store import update_task_progress, update_download_state
+from module.throttle import global_throttle_state
 from module.get_chat_history_v2 import get_chat_history_v2
 from module.language import _t
 from module.naming import derive_display_name, is_bad_name, resolve_chat_config
@@ -43,9 +46,14 @@ from module.pyrogram_extension import (
     _unified_flood_wait,
     fetch_message,
     get_extension,
+    is_flood_wait_active,
     record_download_status,
+    record_timeout_error,
+    reset_timeout_errors,
+    set_flood_wait,
     set_max_concurrent_transmissions,
     set_meta_data,
+    set_network_backoff,
     update_cloud_upload_stat,
     upload_telegram_chat,
 )
@@ -388,6 +396,19 @@ async def _resume_download_from_temp(
     file_id_str = media if isinstance(media, str) else media.file_id
     file_id_obj = FileId.decode(file_id_str)
     real_size = getattr(media, "file_size", 0) or media_size
+
+    # V2: Align resume baseline offset before streaming so existing .temp bytes
+    # are never counted as a fake speed/recovery spike in GlobalThrottleState.
+    try:
+        global_throttle_state.register_active_task(
+            f"{node.chat_id}_{message.id}",
+            task_id=getattr(node, "task_id", ""),
+            total_size=real_size,
+            initial_offset=aligned,
+            explicit_offset=True,
+        )
+    except Exception:
+        pass
 
     with open(real_temp, "r+b") as f:
         f.seek(aligned)
@@ -917,12 +938,15 @@ async def download_task(client: pyrogram.Client, message: pyrogram.types.Message
                     )
             except Exception as idx_err:
                 logger.warning(f"Dedupe post-download indexing failed (ignored) msg={message_id}: {idx_err}")
+        # V2: Single-file completion clears consecutive timeout counter and only
+        # notifies authoritative FloodWait recovery (NEVER triggers silent-throttle recovery).
+        reset_timeout_errors()
         if node.bot:
             try:
                 from module.notify import throttle_notifier
                 target_uid = getattr(node, "reply_chat_id", 0) or getattr(node, "from_user_id", 0)
                 if target_uid:
-                    await throttle_notifier.notify_recovered_if_active(node.bot, target_uid)
+                    await throttle_notifier.notify_flood_recovered_if_active(node.bot, target_uid)
             except Exception:
                 pass
     elif download_status is DownloadStatus.SkipDownload:
@@ -992,6 +1016,41 @@ async def download_task(client: pyrogram.Client, message: pyrogram.types.Message
         await report_bot_status(node.bot, node)
 
 
+async def _handle_authoritative_flood_wait(
+    wait_seconds: float,
+    reason: str,
+    node: Optional[TaskNode] = None,
+) -> None:
+    """Centralized authoritative 420 FloodWait/FloodPremiumWait handler (V2).
+
+    - Writes ONLY official 420 waits to _unified_flood_wait via set_flood_wait().
+    - Notifies TG globally ONLY when wait_seconds > flood_wait_notify_min_sec (default 30s).
+    """
+    set_flood_wait(wait_seconds, reason)
+    bot_obj = getattr(node, "bot", None) if node is not None else None
+    target_uid = (
+        (getattr(node, "reply_chat_id", 0) or getattr(node, "from_user_id", 0))
+        if node is not None
+        else 0
+    )
+    if bot_obj is None or not target_uid:
+        fb_bot, fb_chat = global_throttle_state.resolve_notify_target(runtime)
+        bot_obj = bot_obj or fb_bot
+        target_uid = target_uid or fb_chat
+    if bot_obj is not None and target_uid:
+        try:
+            from module.notify import throttle_notifier
+
+            await throttle_notifier.notify_flood_wait(
+                bot_obj,
+                target_uid,
+                wait_seconds,
+                min_notify_sec=global_throttle_state.config.flood_wait_notify_min_sec,
+            )
+        except Exception:
+            pass
+
+
 async def _safe_fetch_message(
     client: pyrogram.client.Client,
     message: pyrogram.types.Message,
@@ -999,6 +1058,7 @@ async def _safe_fetch_message(
     composite_key: str = "",
     task_id=None,
     label: str = "",
+    node: Optional[TaskNode] = None,
 ):
     """Safely refresh a Telegram message reference without leaking FloodWait/network errors (M8).
 
@@ -1021,8 +1081,11 @@ async def _safe_fetch_message(
     ) as fw:
         wait_val = max(1, int(getattr(fw, "value", 60) or 60))
         capped = min(wait_val, 600)
-        _unified_flood_wait["until"] = time.time() + wait_val + 5
-        _unified_flood_wait["reason"] = f"fetch_message FloodWait {wait_val}s (msg {msg_id})"
+        await _handle_authoritative_flood_wait(
+            wait_val,
+            f"fetch_message FloodWait {wait_val}s (msg {msg_id})",
+            node=node,
+        )
         logger.warning(
             f"Message[{msg_id}] {label}: fetch_message FloodWait {wait_val}s, sleeping {capped}s"
         )
@@ -1371,9 +1434,10 @@ async def _download_media_impl(
                         f"Message[{message_id}] {ui_file_name}: "
                         f"resume FloodWait {_raw_fw}s (sleep {_fw}s) — no retry counted"
                     )
-                    _unified_flood_wait["until"] = time.time() + _raw_fw + 5
-                    _unified_flood_wait["reason"] = (
-                        f"续传 FloodWait {_raw_fw}s (msg {message_id})"
+                    await _handle_authoritative_flood_wait(
+                        _raw_fw,
+                        f"续传 FloodWait {_raw_fw}s (msg {message_id})",
+                        node=node,
                     )
                     await _heartbeat_sleep(_fw, composite_key, task_id=node.task_id)
                     retry -= 1
@@ -1420,9 +1484,10 @@ async def _download_media_impl(
                                 f"Message[{message_id}] {ui_file_name}: "
                                 f"resume FloodWait {_raw_fw}s (sleep {_fw}s) — no retry counted"
                             )
-                            _unified_flood_wait["until"] = time.time() + _raw_fw + 5
-                            _unified_flood_wait["reason"] = (
-                                f"续传 FloodWait {_raw_fw}s (msg {message_id})"
+                            await _handle_authoritative_flood_wait(
+                                _raw_fw,
+                                f"续传 FloodWait {_raw_fw}s (msg {message_id})",
+                                node=node,
                             )
                             await _heartbeat_sleep(_fw, composite_key, task_id=node.task_id)
                             retry -= 1
@@ -1566,9 +1631,10 @@ async def _download_media_impl(
                         f"Message[{message_id}] {ui_file_name}: "
                         f"BadRequest-inline resume FloodWait {_raw_fw}s (sleep {_fw}s) — no retry counted"
                     )
-                    _unified_flood_wait["until"] = time.time() + _raw_fw + 5
-                    _unified_flood_wait["reason"] = (
-                        f"续传 FloodWait {_raw_fw}s (msg {message_id})"
+                    await _handle_authoritative_flood_wait(
+                        _raw_fw,
+                        f"续传 FloodWait {_raw_fw}s (msg {message_id})",
+                        node=node,
                     )
                     await _heartbeat_sleep(_fw, composite_key, task_id=node.task_id)
                     retry -= 1
@@ -1615,21 +1681,11 @@ async def _download_media_impl(
                 )
                 error_message = f"频率限制总超时，累计等待{total_wait}秒"
                 break
-            _unified_flood_wait["until"] = time.time() + wait_err.value + 5
-            _unified_flood_wait["reason"] = f"download_media FloodWait {wait_err.value}s (msg {message_id})"
-            if node and node.bot:
-                target_uid = getattr(node, "reply_chat_id", 0) or getattr(node, "from_user_id", 0)
-                if target_uid:
-                    try:
-                        from module.notify import throttle_notifier
-                        await throttle_notifier.notify_flood_wait(
-                            node.bot,
-                            target_uid,
-                            wait_err.value,
-                            scope_hint=f"任务 #{getattr(node, 'task_id_display', node.task_id)}",
-                        )
-                    except Exception:
-                        pass
+            await _handle_authoritative_flood_wait(
+                wait_err.value,
+                f"download_media FloodWait {wait_err.value}s (msg {message_id})",
+                node=node,
+            )
             await _heartbeat_sleep(wait_err.value, composite_key, task_id=node.task_id)
             logger.info("Message[{}]: FlowWait {}s, waiting (total={}s)", message_id, wait_err.value, total_wait)
             error_message = f"频率限制，等待{wait_err.value}秒"
@@ -1652,12 +1708,13 @@ async def _download_media_impl(
         except TimeoutError as e:
             _cleanup_temp_file(temp_file_name)
             backoff = [60, 120, 300][min(retry, 2)]
-            _unified_flood_wait["until"] = time.time() + backoff + 5
-            _unified_flood_wait["reason"] = f"连接超时疑似限速 (msg {message_id})"
+            # V2: TimeoutError NEVER pollutes _unified_flood_wait; single timeout NEVER notifies.
+            set_network_backoff(backoff + 5, f"连接超时 (msg {message_id})")
+            consecutive_timeouts = record_timeout_error(f"download_media timeout (msg {message_id})")
             runtime.inc_conn_errors(1)
             if await _maybe_reconnect_client():
-                backoff = 5  # Short backoff after reconnect
-            if retry == 0 and node and node.bot:
+                backoff = 5  # Short backoff ONLY when an actual reconnect succeeded
+            if consecutive_timeouts >= 3 and node and node.bot:
                 target_uid = getattr(node, "reply_chat_id", 0) or getattr(node, "from_user_id", 0)
                 if target_uid:
                     try:
@@ -1666,32 +1723,46 @@ async def _download_media_impl(
                             node.bot,
                             target_uid,
                             backoff,
-                            scope_hint=f"任务 #{getattr(node, 'task_id_display', node.task_id)}",
+                            consecutive=consecutive_timeouts,
                         )
                     except Exception:
                         pass
             await _heartbeat_sleep(backoff, composite_key, task_id=node.task_id)
             _refreshed, _msg_deleted = await _safe_fetch_message(
-                client, message, composite_key=composite_key, task_id=node.task_id, label=ui_file_name
+                client, message, composite_key=composite_key, task_id=node.task_id, label=ui_file_name, node=node
             )
             if _msg_deleted or _refreshed is None:
                 logger.error(f"Message[{message_id}] {ui_file_name}: fetch_message returned None after timeout, message may be deleted")
                 error_message = "消息不存在或已被删除（超时刷新）"
                 break
             message = _refreshed
-            error_message = f"连接超时疑似限速（等待{backoff}秒后重试）"
+            error_message = f"网络/代理连接超时（等待{backoff}秒后重试）"
         except OSError as e:
             _cleanup_temp_file(temp_file_name)
             err_str = str(e).lower()
             if "timed out" in err_str or "timeout" in err_str:
                 backoff = [60, 120, 300][min(retry, 2)]
-                _unified_flood_wait["until"] = time.time() + backoff + 5
-                _unified_flood_wait["reason"] = f"连接超时疑似限速 (msg {message_id})"
+                set_network_backoff(backoff + 5, f"连接超时 (msg {message_id})")
+                consecutive_timeouts = record_timeout_error(f"download_media os timeout (msg {message_id})")
             else:
                 backoff = [10, 60, 300][min(retry, 2)]
+                consecutive_timeouts = 0
             runtime.inc_conn_errors(1)
             if await _maybe_reconnect_client():
-                backoff = 5  # Short backoff after reconnect
+                backoff = 5  # Short backoff ONLY when an actual reconnect succeeded
+            if consecutive_timeouts >= 3 and node and node.bot:
+                target_uid = getattr(node, "reply_chat_id", 0) or getattr(node, "from_user_id", 0)
+                if target_uid:
+                    try:
+                        from module.notify import throttle_notifier
+                        await throttle_notifier.notify_timeout(
+                            node.bot,
+                            target_uid,
+                            backoff,
+                            consecutive=consecutive_timeouts,
+                        )
+                    except Exception:
+                        pass
             logger.warning(
                 f"Message[{message_id}] {ui_file_name}: connection error ({type(e).__name__}), "
                 f"retry {retry + 1}/3 after {backoff}s backoff"
@@ -1997,9 +2068,10 @@ async def worker(client: pyrogram.client.Client):
                 if _is_flood:
                     wait_val = max(1, int(getattr(e, "value", 60) or 60))
                     capped = min(wait_val, 600)
-                    _unified_flood_wait["until"] = time.time() + wait_val + 5
-                    _unified_flood_wait["reason"] = (
-                        f"Worker FloodWait {wait_val}s ({getattr(node, 'task_id_display', '?')})"
+                    await _handle_authoritative_flood_wait(
+                        wait_val,
+                        f"Worker FloodWait {wait_val}s ({getattr(node, 'task_id_display', '?')})",
+                        node=node,
                     )
                     logger.warning(
                         f"Worker: FloodWait {wait_val}s for {node.task_id_display}, "
@@ -2423,22 +2495,23 @@ def _force_release_session_lock(client):
 
 
 async def _maybe_reconnect_client(force=False) -> bool:
-    """Check if consecutive connection errors warrant a Single-Flight client reconnect (M-07)."""
+    """Check if consecutive connection errors warrant a Single-Flight client reconnect (M-07).
+
+    Returns True ONLY when a client reconnect actually succeeded; returns False when
+    the error threshold is not reached, cooldown suppressed reconnect, or reconnect failed.
+    """
     if _reconnect_inflight_task is not None and not _reconnect_inflight_task.done():
         logger.debug("Reconnect already in progress — sharing Single-Flight result")
         return await asyncio.shield(_reconnect_inflight_task)
 
     if runtime.client_conn_errors["count"] < _CLIENT_RECONNECT_THRESHOLD and not force:
-        return True
+        return False
 
     now = time.time()
     if not force and now - _client_last_reconnect["time"] < _CLIENT_RECONNECT_COOLDOWN:
         logger.debug(
             f"Reconnect cooldown active ({int(_CLIENT_RECONNECT_COOLDOWN - (now - _client_last_reconnect['time']))}s remaining), skipping"
         )
-        client = runtime.main_client
-        if client and getattr(client, "is_connected", False):
-            return True
         return False
 
     logger.warning(
@@ -2450,7 +2523,86 @@ async def _maybe_reconnect_client(force=False) -> bool:
     if not success:
         _client_last_reconnect["time"] = now - _CLIENT_RECONNECT_COOLDOWN + 60
         return False
+    global_throttle_state.on_grace_reset("reconnect")
     return True
+
+
+async def _run_global_throttle_tick(now: Optional[float] = None):
+    """Execute one global 5s rate-limit V2 evaluation & dispatch at most 1:1 global notice."""
+    from module.notify import throttle_notifier
+
+    ts_now = time.time() if now is None else float(now)
+    flood_active = is_flood_wait_active()
+    global_paused = get_download_state() == DownloadState.StopDownload
+
+    bot_obj, chat_id = global_throttle_state.resolve_notify_target(runtime)
+
+    # Authoritative FloodWait 420 ended -> send independent FloodWait recovery if notified
+    if not flood_active and throttle_notifier.flood_active:
+        try:
+            await throttle_notifier.notify_flood_recovered_if_active(bot_obj, chat_id)
+        except Exception as exc:
+            logger.debug(f"Global throttle tick flood recovery error: {exc}")
+
+    decision = global_throttle_state.evaluate(
+        ts_now,
+        flood_active=flood_active,
+        global_paused=global_paused,
+    )
+
+    if decision.action == "idle_reset":
+        throttle_notifier.clear_silent_state()
+        return decision
+
+    if decision.action == "enter" and decision.should_notify:
+        if bot_obj is not None and chat_id:
+            try:
+                sent = await throttle_notifier.notify_silent_enter(
+                    bot_obj,
+                    chat_id,
+                    trigger_reason=decision.trigger_reason,
+                    avg_kbps=decision.avg_kbps,
+                    window_bytes=decision.window_bytes,
+                    window_sec=decision.window_sec,
+                    no_progress_sec=decision.no_progress_sec,
+                    active_tasks=decision.active_tasks,
+                )
+                if sent:
+                    global_throttle_state.mark_enter_notified(now=ts_now)
+            except Exception as exc:
+                logger.debug(f"Global throttle tick enter notify error: {exc}")
+    elif decision.action == "exit" and decision.should_notify:
+        if bot_obj is not None and chat_id:
+            try:
+                await throttle_notifier.notify_silent_recovered(
+                    bot_obj,
+                    chat_id,
+                    avg_kbps=decision.avg_kbps,
+                    window_bytes=decision.window_bytes,
+                    window_sec=decision.window_sec,
+                )
+            except Exception as exc:
+                logger.debug(f"Global throttle tick exit notify error: {exc}")
+    elif decision.action == "exit":
+        throttle_notifier.clear_silent_state()
+
+    return decision
+
+
+async def _global_throttle_tick_loop():
+    """Single global 5s tick loop driving GlobalThrottleState (runs even without Bot for WebUI)."""
+    while app.is_running:
+        try:
+            interval = max(1.0, float(global_throttle_state.config.tick_interval_sec))
+            await asyncio.sleep(interval)
+            if not app.is_running:
+                break
+            await _run_global_throttle_tick()
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            logger.error(f"global_throttle_tick_loop error: {e}")
+            await asyncio.sleep(5)
 
 
 async def _throttle_restart_loop(client):
@@ -2530,6 +2682,10 @@ def main():
     runtime.main_client = client
     try:
         app.pre_run()
+        # Apply rate_limit V2 config (uses safe V2 defaults when omitted from config.yaml)
+        global_throttle_state.configure(app.rate_limit)
+        from module.notify import throttle_notifier as _tn_init
+        _tn_init.flood_wait_notify_min_sec = app.rate_limit.flood_wait_notify_min_sec
         _cleanup_stale_temp_files()
         init_web(app)
         set_max_concurrent_transmissions(client, app.max_concurrent_transmissions)
@@ -2552,6 +2708,8 @@ def main():
             tasks.append(app.loop.create_task(worker(client)))
         # 9-24 S1+ 静默限速重启器（方案改动 3）
         tasks.append(app.loop.create_task(_throttle_restart_loop(client)))
+        # V2 全局唯一 5s 限速判定 tick（无 Bot 模式下同样运行以更新 WebUI 状态）
+        tasks.append(app.loop.create_task(_global_throttle_tick_loop()))
         if app.bot_token:
             app.loop.run_until_complete(start_download_bot(app, client, add_download_task, download_chat_task))
         _exec_loop()

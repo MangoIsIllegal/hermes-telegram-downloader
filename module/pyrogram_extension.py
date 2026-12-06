@@ -345,8 +345,7 @@ async def upload_telegram_chat_message(
                 )
                 break
             except pyrogram.errors.exceptions.flood_420.FloodWait as wait_err:
-                _unified_flood_wait["until"] = time.time() + wait_err.value + 5
-                _unified_flood_wait["reason"] = f"upload FloodWait {wait_err.value}s (msg {message.id})"
+                set_flood_wait(wait_err.value, f"upload FloodWait {wait_err.value}s (msg {message.id})")
                 if node and node.bot:
                     target_uid = getattr(node, "reply_chat_id", 0) or getattr(node, "from_user_id", 0)
                     if target_uid:
@@ -354,7 +353,6 @@ async def upload_telegram_chat_message(
                             node.bot,
                             target_uid,
                             wait_err.value,
-                            scope_hint=f"任务 #{getattr(node, 'task_id_display', node.task_id)}",
                         )
                 await asyncio.sleep(wait_err.value * 2)
                 last_error = f"FloodWait {wait_err.value}s"
@@ -1078,19 +1076,82 @@ async def report_bot_forward_status(
     await report_bot_status(client, node)
 
 
-# Unified FloodWait cooldown shared across download_media, upload, and pending
-# consumer. Severe Bot-API FloodWait (>=30s) may also propagate via TaskNotifier.
+# Authoritative FloodWait 420 cooldown shared across download_media, upload, and pending
+# consumer. ONLY official Telegram 420 FloodWait/FloodPremiumWait may write to this dict.
 _unified_flood_wait = {"until": 0.0, "reason": ""}
+
+# Independent network/proxy backoff & consecutive timeout tracker (NEVER pollutes _unified_flood_wait)
+_network_backoff = {
+    "until": 0.0,
+    "reason": "",
+    "consecutive_timeouts": 0,
+    "last_timeout_at": 0.0,
+}
+
+
+def set_flood_wait(wait_seconds: float, reason: str = "") -> float:
+    """Record an authoritative Telegram 420 FloodWait/FloodPremiumWait cooldown."""
+    now = time.time()
+    new_until = now + max(1.0, float(wait_seconds)) + 5.0
+    if new_until >= _unified_flood_wait.get("until", 0.0):
+        _unified_flood_wait["until"] = new_until
+        if reason:
+            _unified_flood_wait["reason"] = reason
+    elif reason and not _unified_flood_wait.get("reason"):
+        _unified_flood_wait["reason"] = reason
+    return _unified_flood_wait["until"]
 
 
 def is_flood_wait_active() -> bool:
-    """Check if global FloodWait cooldown is active."""
+    """Check if authoritative global FloodWait 420 cooldown is active."""
     return time.time() < _unified_flood_wait["until"]
 
 
 def get_flood_wait_remaining() -> float:
-    """Get remaining seconds of FloodWait cooldown (0 if expired)."""
+    """Get remaining seconds of authoritative FloodWait 420 cooldown (0 if expired)."""
     return max(0.0, _unified_flood_wait["until"] - time.time())
+
+
+def set_network_backoff(backoff_seconds: float, reason: str = "") -> float:
+    """Record a transient network/proxy backoff without polluting _unified_flood_wait."""
+    now = time.time()
+    new_until = now + max(1.0, float(backoff_seconds))
+    if new_until >= _network_backoff.get("until", 0.0):
+        _network_backoff["until"] = new_until
+        if reason:
+            _network_backoff["reason"] = reason
+    return _network_backoff["until"]
+
+
+def is_network_backoff_active() -> bool:
+    """Check if transient network/proxy backoff is active."""
+    return time.time() < _network_backoff["until"]
+
+
+def get_network_backoff_remaining() -> float:
+    """Get remaining seconds of transient network/proxy backoff."""
+    return max(0.0, _network_backoff["until"] - time.time())
+
+
+def record_timeout_error(reason: str = "", *, window_sec: float = 180.0, now: Optional[float] = None) -> int:
+    """Track consecutive timeout errors within ``window_sec`` and return current count."""
+    ts_now = time.time() if now is None else float(now)
+    last_ts = float(_network_backoff.get("last_timeout_at", 0.0) or 0.0)
+    if last_ts > 0.0 and (ts_now - last_ts) <= window_sec:
+        count = int(_network_backoff.get("consecutive_timeouts", 0) or 0) + 1
+    else:
+        count = 1
+    _network_backoff["consecutive_timeouts"] = count
+    _network_backoff["last_timeout_at"] = ts_now
+    if reason:
+        _network_backoff["reason"] = reason
+    return count
+
+
+def reset_timeout_errors() -> None:
+    """Reset consecutive timeout counter once downloads succeed/recover."""
+    _network_backoff["consecutive_timeouts"] = 0
+    _network_backoff["last_timeout_at"] = 0.0
 
 
 async def report_bot_status(

@@ -102,3 +102,19 @@ dedupe:
   protected_forward_exempt: true               # 受保护转发任务（upload_telegram_chat_id 非空）全局豁免去重
   json_fallback_path: ./log/dedupe_index.json  # PG 不可用时的本地 JSON 索引路径（位于现有 ./log 挂载内，原子写，非数据库）
 
+# 全局限速检测 V2（单级全局直接判定 NORMAL <-> THROTTLED；缺省本段时代码默认按以下值生效）
+rate_limit:
+  enabled: true                       # 是否启用全局静默限速检测（官方 FloodWait 420 始终启用）
+  shadow_mode: false                  # false = 正式启用；true = 仅写日志不发通知不亮横幅（回退/观测开关）
+  min_active_tasks: 1                 # 最小合格活跃任务数（1=启用单任务严校验；2=仅多任务判定）
+  window_sec: 120                     # 全局滑动字节窗口（秒）
+  enter_avg_kbps: 80                  # 多任务进入阈值（KB/s，120s 累计 < 9.6MB）
+  single_task_enter_avg_kbps: 50      # 单任务严校验阈值（KB/s，120s 累计 < 6.0MB 且 10s 空桶率 >= 50%）
+  no_progress_sec: 90                 # 全局连续无新增字节直接进入阈值（秒）
+  exit_avg_kbps: 200                  # 恢复退出均速门槛（KB/s，60s 累计 >= 12MB）
+  exit_stable_sec: 60                 # 恢复门槛需连续稳定保持时长（秒）
+  idle_grace_sec: 300                 # 空闲/暂停状态保留宽限期（秒），超时静默归位不发恢复
+  cooldown_sec: 1800                  # 恢复/归位后通知冷却时长（秒，30 分钟）
+  flood_wait_notify_min_sec: 30       # 官方 FloodWait 420 超过该秒数才发通知（<=30s 静默等待）
+  startup_grace_sec: 20               # 启动/恢复后预热宽限期（秒）
+  min_file_size_mb: 5                 # 参与判定的最小文件体积（MB），忽略小文件/占位/排队
