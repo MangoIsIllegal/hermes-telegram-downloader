@@ -118,3 +118,7 @@ rate_limit:
   flood_wait_notify_min_sec: 30       # 官方 FloodWait 420 超过该秒数才发通知（<=30s 静默等待）
   startup_grace_sec: 20               # 启动/恢复后预热宽限期（秒）
   min_file_size_mb: 5                 # 参与判定的最小文件体积（MB），忽略小文件/占位/排队
+  # 限速置顶状态标记（仅在状态切换点发/改/撤置顶卡，无周期性 edit 刷新；仅对 Bot 私聊生效）
+  pin_status:
+    enabled: true                     # 是否启用限速置顶状态标记（默认 true；false=仅保留原普通消息）
+    keep_after_recover_sec: 60        # 恢复后保留「✅ 已恢复」置顶的秒数（默认 60；0=恢复立即撤顶并删除）

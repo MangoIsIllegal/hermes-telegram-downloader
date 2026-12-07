@@ -64,6 +64,39 @@ def _as_int(val: Any, default: int, *, minimum: Optional[int] = None) -> int:
 
 
 @dataclass
+class PinStatusConfig:
+    """Configuration for Bot DM pinned rate-limit status card.
+
+    Updates occur ONLY on state transitions (enter / upgrade / downgrade / recover / idle_reset),
+    with NO periodic edit refresh timer.
+    """
+
+    enabled: bool = True
+    keep_after_recover_sec: int = 60
+    delete_on_recover: bool = True
+    replace_enter_notify: bool = True
+    pin_service_msg_cleanup: bool = True
+
+    @classmethod
+    def from_dict(cls, data: Optional[dict]) -> "PinStatusConfig":
+        if not isinstance(data, dict):
+            return cls()
+        keep_raw = data.get("keep_after_recover_sec")
+        if keep_raw is None:
+            keep_raw = data.get("keep_after_recover")
+        keep_sec = _as_int(keep_raw, 60, minimum=0)
+        if keep_sec > 600:
+            keep_sec = 600
+        return cls(
+            enabled=_as_bool(data.get("enabled"), True),
+            keep_after_recover_sec=keep_sec,
+            delete_on_recover=_as_bool(data.get("delete_on_recover"), True),
+            replace_enter_notify=_as_bool(data.get("replace_enter_notify"), True),
+            pin_service_msg_cleanup=_as_bool(data.get("pin_service_msg_cleanup"), True),
+        )
+
+
+@dataclass
 class RateLimitConfig:
     """Configuration for Global Rate-Limit Detection V2.
 
@@ -93,6 +126,7 @@ class RateLimitConfig:
     min_file_size_mb: float = 5.0
     hard_cap_window_sec: float = 7200.0
     hard_cap_max_notifies: int = 2
+    pin_status: PinStatusConfig = field(default_factory=PinStatusConfig)
 
     @property
     def warmup_sec(self) -> float:
@@ -161,6 +195,9 @@ class RateLimitConfig:
             min_file_size_mb=_as_float(data.get("min_file_size_mb"), 5.0, minimum=0.0),
             hard_cap_window_sec=_as_float(data.get("hard_cap_window_sec"), 7200.0, minimum=60.0),
             hard_cap_max_notifies=_as_int(data.get("hard_cap_max_notifies"), 2, minimum=1),
+            pin_status=PinStatusConfig.from_dict(
+                data.get("pin_status") if isinstance(data.get("pin_status"), dict) else None
+            ),
         )
 
 
@@ -1066,15 +1103,43 @@ class GlobalThrottleState:
             if bot is None and rt_bot_wrap is not None:
                 bot = getattr(rt_bot_wrap, "bot", None)
             if not chat_id:
+                # Prefer numeric private user IDs already resolved by DownloadBot.start()
+                # (handles default config allowed_user_ids: ['me'] on cold start).
+                candidate_lists = []
+                if rt_bot_wrap is not None:
+                    bot_allowed = getattr(rt_bot_wrap, "allowed_user_ids", None)
+                    if bot_allowed:
+                        candidate_lists.append(bot_allowed)
                 app_obj = getattr(runtime_obj, "app", None)
-                allowed = getattr(app_obj, "allowed_user_ids", None) or []
-                for uid in allowed:
-                    if isinstance(uid, int) and uid != 0:
-                        chat_id = uid
+                app_allowed = getattr(app_obj, "allowed_user_ids", None) if app_obj is not None else None
+                if app_allowed:
+                    candidate_lists.append(app_allowed)
+                for allowed in candidate_lists:
+                    for uid in allowed:
+                        if isinstance(uid, int) and not isinstance(uid, bool) and uid > 0:
+                            chat_id = uid
+                            break
+                        if isinstance(uid, str) and uid.lstrip("-").isdigit():
+                            parsed = int(uid)
+                            if parsed > 0:
+                                chat_id = parsed
+                                break
+                    if chat_id:
                         break
-                    if isinstance(uid, str) and uid.lstrip("-").isdigit():
-                        chat_id = int(uid)
-                        break
+                # Secondary fallback: allow any non-zero numeric ID if no positive DM ID found
+                if not chat_id:
+                    for allowed in candidate_lists:
+                        for uid in allowed:
+                            if isinstance(uid, int) and not isinstance(uid, bool) and uid != 0:
+                                chat_id = uid
+                                break
+                            if isinstance(uid, str) and uid.lstrip("-").isdigit():
+                                parsed = int(uid)
+                                if parsed != 0:
+                                    chat_id = parsed
+                                    break
+                        if chat_id:
+                            break
         return bot, chat_id
 
     def get_snapshot(self, *, now: Optional[float] = None) -> dict:

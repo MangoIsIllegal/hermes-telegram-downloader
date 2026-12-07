@@ -349,11 +349,31 @@ async def upload_telegram_chat_message(
                 if node and node.bot:
                     target_uid = getattr(node, "reply_chat_id", 0) or getattr(node, "from_user_id", 0)
                     if target_uid:
-                        await throttle_notifier.notify_flood_wait(
-                            node.bot,
-                            target_uid,
-                            wait_err.value,
-                        )
+                        pin_handled = False
+                        try:
+                            from module.pin_status import throttle_pin_manager
+                            from module.throttle import global_throttle_state
+
+                            pin_act = await throttle_pin_manager.sync_state(
+                                node.bot,
+                                target_uid,
+                                flood_snapshot=get_flood_wait_snapshot(),
+                                throttle_snapshot=global_throttle_state.get_snapshot(),
+                                flood_min_notify_sec=global_throttle_state.config.flood_wait_notify_min_sec,
+                                notify_enabled=getattr(app, "notify_enabled", True),
+                            )
+                            pin_handled = (
+                                throttle_pin_manager.config.replace_enter_notify
+                                and pin_act in ("pinned", "edited", "degraded")
+                            )
+                        except Exception:
+                            pin_handled = False
+                        if not pin_handled and getattr(app, "notify_enabled", True):
+                            await throttle_notifier.notify_flood_wait(
+                                node.bot,
+                                target_uid,
+                                wait_err.value,
+                            )
                 await asyncio.sleep(wait_err.value * 2)
                 last_error = f"FloodWait {wait_err.value}s"
                 logger.warning(
@@ -1078,7 +1098,7 @@ async def report_bot_forward_status(
 
 # Authoritative FloodWait 420 cooldown shared across download_media, upload, and pending
 # consumer. ONLY official Telegram 420 FloodWait/FloodPremiumWait may write to this dict.
-_unified_flood_wait = {"until": 0.0, "reason": ""}
+_unified_flood_wait = {"until": 0.0, "reason": "", "started_at": 0.0, "wait_seconds": 0.0}
 
 # Independent network/proxy backoff & consecutive timeout tracker (NEVER pollutes _unified_flood_wait)
 _network_backoff = {
@@ -1092,7 +1112,16 @@ _network_backoff = {
 def set_flood_wait(wait_seconds: float, reason: str = "") -> float:
     """Record an authoritative Telegram 420 FloodWait/FloodPremiumWait cooldown."""
     now = time.time()
-    new_until = now + max(1.0, float(wait_seconds)) + 5.0
+    wait_val = max(1.0, float(wait_seconds))
+    was_active = now < float(_unified_flood_wait.get("until", 0.0) or 0.0)
+    new_until = now + wait_val + 5.0
+    if not was_active or float(_unified_flood_wait.get("started_at", 0.0) or 0.0) <= 0.0:
+        _unified_flood_wait["started_at"] = now
+        _unified_flood_wait["wait_seconds"] = wait_val
+    else:
+        _unified_flood_wait["wait_seconds"] = max(
+            float(_unified_flood_wait.get("wait_seconds", 0.0) or 0.0), wait_val
+        )
     if new_until >= _unified_flood_wait.get("until", 0.0):
         _unified_flood_wait["until"] = new_until
         if reason:
@@ -1110,6 +1139,21 @@ def is_flood_wait_active() -> bool:
 def get_flood_wait_remaining() -> float:
     """Get remaining seconds of authoritative FloodWait 420 cooldown (0 if expired)."""
     return max(0.0, _unified_flood_wait["until"] - time.time())
+
+
+def get_flood_wait_snapshot(now: Optional[float] = None) -> dict:
+    """Return read-only snapshot of authoritative FloodWait 420 state."""
+    ts_now = time.time() if now is None else float(now)
+    until = float(_unified_flood_wait.get("until", 0.0) or 0.0)
+    active = ts_now < until
+    remaining = max(0.0, until - ts_now) if active else 0.0
+    return {
+        "active": active,
+        "remaining": remaining,
+        "started_at": float(_unified_flood_wait.get("started_at", 0.0) or 0.0) if active else 0.0,
+        "wait_seconds": float(_unified_flood_wait.get("wait_seconds", 0.0) or 0.0) if active else 0.0,
+        "reason": str(_unified_flood_wait.get("reason", "") or "") if active else "",
+    }
 
 
 def set_network_backoff(backoff_seconds: float, reason: str = "") -> float:

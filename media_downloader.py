@@ -47,6 +47,7 @@ from module.pyrogram_extension import (
     _unified_flood_wait,
     fetch_message,
     get_extension,
+    get_flood_wait_snapshot,
     is_flood_wait_active,
     record_download_status,
     record_timeout_error,
@@ -953,9 +954,25 @@ async def download_task(client: pyrogram.Client, message: pyrogram.types.Message
         if node.bot:
             try:
                 from module.notify import throttle_notifier
+                from module.pin_status import throttle_pin_manager
+
                 target_uid = getattr(node, "reply_chat_id", 0) or getattr(node, "from_user_id", 0)
                 if target_uid:
-                    await throttle_notifier.notify_flood_recovered_if_active(node.bot, target_uid)
+                    pin_act = "noop"
+                    if not is_flood_wait_active():
+                        try:
+                            pin_act = await throttle_pin_manager.sync_state(
+                                node.bot,
+                                target_uid,
+                                flood_snapshot=get_flood_wait_snapshot(),
+                                throttle_snapshot=global_throttle_state.get_snapshot(),
+                                flood_min_notify_sec=global_throttle_state.config.flood_wait_notify_min_sec,
+                                notify_enabled=getattr(app, "notify_enabled", True),
+                            )
+                        except Exception:
+                            pin_act = "noop"
+                    if pin_act != "recovering" and getattr(app, "notify_enabled", True):
+                        await throttle_notifier.notify_flood_recovered_if_active(node.bot, target_uid)
             except Exception:
                 pass
     elif download_status is DownloadStatus.SkipDownload:
@@ -1047,17 +1064,43 @@ async def _handle_authoritative_flood_wait(
         bot_obj = bot_obj or fb_bot
         target_uid = target_uid or fb_chat
     if bot_obj is not None and target_uid:
+        notify_on = getattr(app, "notify_enabled", True)
+        pin_handled = False
         try:
-            from module.notify import throttle_notifier
+            from module.pin_status import throttle_pin_manager
 
-            await throttle_notifier.notify_flood_wait(
+            pin_act = await throttle_pin_manager.sync_state(
                 bot_obj,
                 target_uid,
-                wait_seconds,
-                min_notify_sec=global_throttle_state.config.flood_wait_notify_min_sec,
+                flood_snapshot=get_flood_wait_snapshot(),
+                throttle_snapshot=global_throttle_state.get_snapshot(),
+                flood_min_notify_sec=global_throttle_state.config.flood_wait_notify_min_sec,
+                notify_enabled=notify_on,
             )
+            pin_handled = (
+                throttle_pin_manager.config.replace_enter_notify
+                and pin_act in ("pinned", "edited", "degraded")
+            )
+            if pin_act == "degraded":
+                from module.notify import throttle_notifier
+
+                throttle_notifier.flood_active = True
+                throttle_notifier.flood_tg_notified = True
+                throttle_notifier.flood_last_chat_id = target_uid
         except Exception:
-            pass
+            pin_handled = False
+        if not pin_handled and notify_on:
+            try:
+                from module.notify import throttle_notifier
+
+                await throttle_notifier.notify_flood_wait(
+                    bot_obj,
+                    target_uid,
+                    wait_seconds,
+                    min_notify_sec=global_throttle_state.config.flood_wait_notify_min_sec,
+                )
+            except Exception:
+                pass
 
 
 async def _safe_fetch_message(
@@ -2550,19 +2593,14 @@ async def _maybe_reconnect_client(force=False) -> bool:
 async def _run_global_throttle_tick(now: Optional[float] = None):
     """Execute one global 5s rate-limit V2 evaluation & dispatch at most 1:1 global notice."""
     from module.notify import throttle_notifier
+    from module.pin_status import throttle_pin_manager
 
     ts_now = time.time() if now is None else float(now)
     flood_active = is_flood_wait_active()
     global_paused = get_download_state() == DownloadState.StopDownload
+    notify_on = getattr(app, "notify_enabled", True)
 
     bot_obj, chat_id = global_throttle_state.resolve_notify_target(runtime)
-
-    # Authoritative FloodWait 420 ended -> send independent FloodWait recovery if notified
-    if not flood_active and throttle_notifier.flood_active:
-        try:
-            await throttle_notifier.notify_flood_recovered_if_active(bot_obj, chat_id)
-        except Exception as exc:
-            logger.debug(f"Global throttle tick flood recovery error: {exc}")
 
     decision = global_throttle_state.evaluate(
         ts_now,
@@ -2570,12 +2608,51 @@ async def _run_global_throttle_tick(now: Optional[float] = None):
         global_paused=global_paused,
     )
 
+    # 旁路观察：仅在状态切换点发送/编辑/撤销置顶卡（稳态严格 no-op，不做周期性 edit）
+    pin_act = "noop"
+    if bot_obj is not None and chat_id:
+        try:
+            pin_act = await throttle_pin_manager.sync_state(
+                bot_obj,
+                chat_id,
+                flood_snapshot=get_flood_wait_snapshot(now=ts_now),
+                throttle_snapshot=global_throttle_state.get_snapshot(now=ts_now),
+                flood_min_notify_sec=global_throttle_state.config.flood_wait_notify_min_sec,
+                action_hint=decision.action,
+                exit_avg_kbps=decision.avg_kbps if decision.action == "exit" else 0.0,
+                notify_enabled=notify_on,
+            )
+        except Exception as exc:
+            logger.debug(f"Global throttle tick pin status sync error: {exc}")
+
+    # Authoritative FloodWait 420 ended -> send independent FloodWait recovery if notified
+    if not flood_active and throttle_notifier.flood_active:
+        if pin_act == "recovering" or not notify_on:
+            throttle_notifier.flood_active = False
+            throttle_notifier.flood_tg_notified = False
+            throttle_notifier.flood_cooldown_until = 0.0
+        else:
+            try:
+                await throttle_notifier.notify_flood_recovered_if_active(bot_obj, chat_id)
+            except Exception as exc:
+                logger.debug(f"Global throttle tick flood recovery error: {exc}")
+
     if decision.action == "idle_reset":
         throttle_notifier.clear_silent_state()
         return decision
 
     if decision.action == "enter" and decision.should_notify:
-        if bot_obj is not None and chat_id:
+        pin_replaced_enter = (
+            throttle_pin_manager.config.replace_enter_notify
+            and pin_act in ("pinned", "edited", "degraded")
+        )
+        if pin_replaced_enter:
+            global_throttle_state.mark_enter_notified(now=ts_now)
+            if pin_act == "degraded":
+                throttle_notifier.silent_active = True
+                throttle_notifier.silent_tg_notified = True
+                throttle_notifier.silent_last_chat_id = chat_id
+        elif notify_on and bot_obj is not None and chat_id:
             try:
                 sent = await throttle_notifier.notify_silent_enter(
                     bot_obj,
@@ -2592,7 +2669,9 @@ async def _run_global_throttle_tick(now: Optional[float] = None):
             except Exception as exc:
                 logger.debug(f"Global throttle tick enter notify error: {exc}")
     elif decision.action == "exit" and decision.should_notify:
-        if bot_obj is not None and chat_id:
+        if pin_act == "recovering" or not notify_on:
+            throttle_notifier.clear_silent_state()
+        elif bot_obj is not None and chat_id:
             try:
                 await throttle_notifier.notify_silent_recovered(
                     bot_obj,
@@ -2705,7 +2784,12 @@ def main():
         # Apply rate_limit V2 config (uses safe V2 defaults when omitted from config.yaml)
         global_throttle_state.configure(app.rate_limit)
         from module.notify import throttle_notifier as _tn_init
+        from module.pin_status import throttle_pin_manager as _pin_init
         _tn_init.flood_wait_notify_min_sec = app.rate_limit.flood_wait_notify_min_sec
+        _pin_init.configure(
+            app.rate_limit.pin_status,
+            notify_enabled=getattr(app, "notify_enabled", True),
+        )
         _cleanup_stale_temp_files()
         init_web(app)
         set_max_concurrent_transmissions(client, app.max_concurrent_transmissions)

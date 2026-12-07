@@ -445,6 +445,7 @@ class Application:
         self.naming: NamingConfig = NamingConfig()
         self.dedupe: DedupeConfig = DedupeConfig()
         self.rate_limit: RateLimitConfig = RateLimitConfig()
+        self.notify_enabled: bool = True
         self.max_concurrent_transmissions: int = 1
         self.web_host: str = "0.0.0.0"
         self.web_port: int = 5000
@@ -521,7 +522,27 @@ class Application:
         self.rate_limit = RateLimitConfig.from_dict(
             _config.get("rate_limit") if isinstance(_config.get("rate_limit"), dict) else None
         )
+        notify_cfg = _config.get("notify")
+        if isinstance(notify_cfg, dict) and "enabled" in notify_cfg:
+            raw_ne = notify_cfg.get("enabled")
+            if isinstance(raw_ne, bool):
+                self.notify_enabled = raw_ne
+            elif isinstance(raw_ne, str):
+                self.notify_enabled = raw_ne.strip().lower() not in ("false", "0", "no", "off")
+            else:
+                self.notify_enabled = bool(raw_ne)
+        else:
+            self.notify_enabled = True
         global_throttle_state.configure(self.rate_limit)
+        try:
+            from module.pin_status import throttle_pin_manager
+
+            throttle_pin_manager.configure(
+                self.rate_limit.pin_status,
+                notify_enabled=self.notify_enabled,
+            )
+        except Exception:
+            pass
         if _config.get("restart_program"):
             self.restart_program = _config["restart_program"]
         if _config.get("file_path_prefix"):

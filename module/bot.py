@@ -714,6 +714,26 @@ class DownloadBot:
 
         # 启动不再自动推送帮助菜单，避免容器重启刷屏；需要时用户自行发送 /start 或 /help
 
+        # 限速置顶状态卡启动对账（清除旧进程遗留幽灵置顶，异常绝不阻塞 Bot 启动）
+        try:
+            from module.pin_status import throttle_pin_manager
+
+            primary_chat_id = 0
+            for uid in self.allowed_user_ids:
+                if isinstance(uid, int) and not isinstance(uid, bool) and uid > 0:
+                    primary_chat_id = uid
+                    break
+            if primary_chat_id:
+                await throttle_pin_manager.reconcile_on_startup(
+                    self.bot,
+                    chat_id=primary_chat_id,
+                    bot_user_id=getattr(self.bot_info, "id", None),
+                    notify_enabled=getattr(self.app, "notify_enabled", True),
+                    timeout=10.0,
+                )
+        except Exception as e:
+            logger.warning(f"[THROTTLE_PIN] startup reconcile error (ignored): {e}")
+
         self.reply_task = _bot.app.loop.create_task(_bot.update_reply_message())
 
         # S-02: Synchronously complete local task state/ID/counter recovery first (zero sleep),
@@ -926,6 +946,12 @@ async def stop_download_bot():
     _bot.stop_task("all")
     try:
         await task_notifier.flush_pending_finals(timeout=5.0)
+    except Exception:
+        pass
+    try:
+        from module.pin_status import throttle_pin_manager
+
+        await throttle_pin_manager.shutdown(_bot.bot, timeout=3.0)
     except Exception:
         pass
     if _bot.bot:
@@ -2687,13 +2713,30 @@ async def _consume_one_pending():
                     )
                     if from_user_id and _bot and _bot.bot:
                         try:
+                            from module.pin_status import throttle_pin_manager
+                            from module.pyrogram_extension import get_flood_wait_snapshot
+
                             target_uid = extra.get("reply_chat_id") or int(from_user_id)
-                            await throttle_notifier.notify_flood_wait(
+                            notify_on = getattr(_bot.app, "notify_enabled", True) if _bot.app else True
+                            pin_act = await throttle_pin_manager.sync_state(
                                 _bot.bot,
                                 target_uid,
-                                wait_val,
-                                min_notify_sec=global_throttle_state.config.flood_wait_notify_min_sec,
+                                flood_snapshot=get_flood_wait_snapshot(),
+                                throttle_snapshot=global_throttle_state.get_snapshot(),
+                                flood_min_notify_sec=global_throttle_state.config.flood_wait_notify_min_sec,
+                                notify_enabled=notify_on,
                             )
+                            pin_handled = (
+                                throttle_pin_manager.config.replace_enter_notify
+                                and pin_act in ("pinned", "edited", "degraded")
+                            )
+                            if not pin_handled and notify_on:
+                                await throttle_notifier.notify_flood_wait(
+                                    _bot.bot,
+                                    target_uid,
+                                    wait_val,
+                                    min_notify_sec=global_throttle_state.config.flood_wait_notify_min_sec,
+                                )
                         except Exception:
                             pass
                     return

@@ -2056,6 +2056,7 @@ async def send_html(
     reply_to_message_id: Optional[int] = None,
     reply_markup: Any = None,
     disable_web_page_preview: bool = True,
+    disable_notification: bool = False,
     timeout: float = 30.0,
 ) -> Any:
     """发送 HTML 消息，若触发实体解析错误则自动剥离标签降级纯文本重试一次。"""
@@ -2066,6 +2067,8 @@ async def send_html(
         "parse_mode": get_html_parse_mode(),
         "disable_web_page_preview": disable_web_page_preview,
     }
+    if disable_notification:
+        kwargs["disable_notification"] = True
     if reply_to_message_id:
         kwargs["reply_to_message_id"] = reply_to_message_id
     if reply_markup is not None:
@@ -2073,9 +2076,13 @@ async def send_html(
     try:
         return await asyncio.wait_for(bot.send_message(target_chat, text, **kwargs), timeout=timeout)
     except TypeError:
-        # 兼容极简 mock / 旧签名不支持 disable_web_page_preview 或 reply_markup=None
+        # 兼容极简 mock / 旧签名不支持 disable_web_page_preview / disable_notification
         kwargs.pop("disable_web_page_preview", None)
-        return await asyncio.wait_for(bot.send_message(target_chat, text, **kwargs), timeout=timeout)
+        try:
+            return await asyncio.wait_for(bot.send_message(target_chat, text, **kwargs), timeout=timeout)
+        except TypeError:
+            kwargs.pop("disable_notification", None)
+            return await asyncio.wait_for(bot.send_message(target_chat, text, **kwargs), timeout=timeout)
     except Exception as exc:
         if _is_html_parse_error(exc):
             plain_kwargs = dict(kwargs)
@@ -2087,10 +2094,17 @@ async def send_html(
                 )
             except TypeError:
                 plain_kwargs.pop("disable_web_page_preview", None)
-                return await asyncio.wait_for(
-                    bot.send_message(target_chat, _strip_html_tags(text), **plain_kwargs),
-                    timeout=timeout,
-                )
+                try:
+                    return await asyncio.wait_for(
+                        bot.send_message(target_chat, _strip_html_tags(text), **plain_kwargs),
+                        timeout=timeout,
+                    )
+                except TypeError:
+                    plain_kwargs.pop("disable_notification", None)
+                    return await asyncio.wait_for(
+                        bot.send_message(target_chat, _strip_html_tags(text), **plain_kwargs),
+                        timeout=timeout,
+                    )
         raise
 
 
