@@ -1,14 +1,17 @@
-"""Global Rate-Limit / Silent-Throttle Detector V2 (Single-Level Global State Machine).
+"""Global Rate-Limit / Silent-Throttle Detector V3 (Single-Level Global State Machine).
 
-Design principles (RATE_LIMIT_REVIEW_V2):
+Design principles (RATE_LIMIT_V3):
 - Single-level global state: ``NORMAL`` <-> ``THROTTLED`` (no SUSPECTED intermediate state).
 - Authoritative 420 FloodWait/FloodPremiumWait is strictly isolated and highest priority.
 - Collection and evaluation are physically decoupled:
   - Worker progress callbacks only call O(1) ``record_bytes()`` (zero awaits, zero scans).
   - A single global 5s tick coroutine calls ``evaluate()`` and emits at most 1:1 global notices.
-- Absolute byte increments in a 120x1s ring buffer replace instantaneous ``download_speed``
-  and the old 3s zeroing logic, eliminating false positives on normal 120-250 KB/s proxy links
-  while accurately catching "1-2s burst + long zero stall" silent throttling.
+- Primary silent-throttle indicator (V3): trailing ``stall_window_sec`` (default 60s) sampled
+  in ``stall_bucket_sec`` (default 5s) buckets -> ``zero_bucket_ratio >= 0.60`` AND median
+  bucket speed ``p50_kbps < 5.0`` sustained for ``stall_enter_sustain_sec`` (default 30s).
+  Intermittent spikes (e.g. 1-2s @ 100-200 KB/s or 1-4 MiB bursts) do NOT reset the sustain
+  timer, catching ISP soft-throttling even when 120s average > 80 KB/s while avoiding false
+  positives on steady low-speed links (e.g. continuous 60 KB/s).
 """
 
 from __future__ import annotations
@@ -98,9 +101,9 @@ class PinStatusConfig:
 
 @dataclass
 class RateLimitConfig:
-    """Configuration for Global Rate-Limit Detection V2.
+    """Configuration for Global Rate-Limit Detection V3 (backward compatible with V2 configs).
 
-    Defaults take effect automatically when ``rate_limit:`` is omitted from config.yaml.
+    Defaults take effect automatically when ``rate_limit:`` or V3 keys are omitted from config.yaml.
     """
 
     enabled: bool = True
@@ -113,6 +116,14 @@ class RateLimitConfig:
     single_task_enter_avg_kbps: float = 50.0
     single_task_zero_bucket_ratio: float = 0.50
     no_progress_sec: float = 90.0
+    # V3 primary stall-pattern parameters (zero-bucket ratio + p50 bucket speed + spike-immune sustain)
+    stall_window_sec: int = 60
+    stall_bucket_sec: int = 5
+    stall_zero_bucket_ratio: float = 0.60
+    stall_p50_kbps: float = 5.0
+    stall_enter_sustain_sec: float = 30.0
+    stall_spike_grace_sec: float = 10.0
+    stall_reset_zero_bucket_ratio: float = 0.40
     exit_window_sec: int = 60
     exit_avg_kbps: float = 200.0
     exit_bytes_threshold: Optional[int] = None
@@ -161,6 +172,13 @@ class RateLimitConfig:
             startup_raw = data.get("warmup_sec")
         enter_bytes_raw = data.get("enter_bytes_threshold")
         exit_bytes_raw = data.get("exit_bytes_threshold")
+        stall_win = _as_int(data.get("stall_window_sec"), 60, minimum=10)
+        stall_bsec = min(stall_win, _as_int(data.get("stall_bucket_sec"), 5, minimum=1))
+        stall_zratio = min(1.0, _as_float(data.get("stall_zero_bucket_ratio"), 0.60, minimum=0.0))
+        stall_reset_zratio = min(
+            stall_zratio,
+            _as_float(data.get("stall_reset_zero_bucket_ratio"), 0.40, minimum=0.0),
+        )
         return cls(
             enabled=_as_bool(data.get("enabled"), True),
             shadow_mode=_as_bool(data.get("shadow_mode"), False),
@@ -178,6 +196,17 @@ class RateLimitConfig:
                 data.get("single_task_zero_bucket_ratio"), 0.50, minimum=0.0
             ),
             no_progress_sec=_as_float(data.get("no_progress_sec"), 90.0, minimum=5.0),
+            stall_window_sec=stall_win,
+            stall_bucket_sec=stall_bsec,
+            stall_zero_bucket_ratio=stall_zratio,
+            stall_p50_kbps=_as_float(data.get("stall_p50_kbps"), 5.0, minimum=0.0),
+            stall_enter_sustain_sec=_as_float(
+                data.get("stall_enter_sustain_sec"), 30.0, minimum=0.0
+            ),
+            stall_spike_grace_sec=_as_float(
+                data.get("stall_spike_grace_sec"), 10.0, minimum=0.0
+            ),
+            stall_reset_zero_bucket_ratio=stall_reset_zratio,
             exit_window_sec=_as_int(data.get("exit_window_sec"), 60, minimum=10),
             exit_avg_kbps=_as_float(data.get("exit_avg_kbps"), 200.0, minimum=1.0),
             exit_bytes_threshold=(
@@ -261,6 +290,8 @@ class ThrottleDecision:
     zero_bucket_ratio: float = 0.0
     active_tasks: int = 0
     shadow: bool = False
+    p50_kbps: float = 0.0
+    stall_sustain_sec: float = 0.0
 
 
 class GlobalThrottleState:
@@ -279,7 +310,12 @@ class GlobalThrottleState:
         self._lock = threading.RLock()
         self._clock = clock
         self.config: RateLimitConfig = config or RateLimitConfig()
-        self._ring_size: int = max(120, self.config.window_sec, self.config.exit_window_sec)
+        self._ring_size: int = max(
+            120,
+            self.config.window_sec,
+            self.config.exit_window_sec,
+            self.config.stall_window_sec,
+        )
         self._ring_bytes: List[int] = [0] * self._ring_size
         self._ring_ts: List[int] = [-1] * self._ring_size
         self._active_tasks: Dict[str, ActiveTaskMeta] = {}
@@ -295,6 +331,8 @@ class GlobalThrottleState:
         self.eligible_since: float = 0.0
         self.last_global_progress_at: float = 0.0
         self.no_progress_since: float = 0.0
+        self.stall_sustain_since: float = 0.0
+        self.stall_non_match_since: float = 0.0
         self.exit_stable_since: float = 0.0
         self.idle_since: float = 0.0
         self.cooldown_until: float = 0.0
@@ -309,6 +347,8 @@ class GlobalThrottleState:
         self.last_eval_exit_avg_kbps: float = 0.0
         self.last_eval_no_progress_sec: float = 0.0
         self.last_eval_zero_bucket_ratio: float = 0.0
+        self.last_eval_p50_kbps: float = 0.0
+        self.last_eval_stall_sustain_sec: float = 0.0
         self.last_eval_active_tasks: int = 0
         self.last_active_time: float = 0.0
 
@@ -333,7 +373,7 @@ class GlobalThrottleState:
             old_bytes = self._ring_bytes
             old_ts = self._ring_ts
             self.config = cfg
-            needed = max(120, cfg.window_sec, cfg.exit_window_sec)
+            needed = max(120, cfg.window_sec, cfg.exit_window_sec, cfg.stall_window_sec)
             if needed != old_size:
                 self._ring_size = needed
                 self._ring_bytes = [0] * needed
@@ -368,6 +408,8 @@ class GlobalThrottleState:
             self.eligible_since = 0.0
             self.last_global_progress_at = 0.0
             self.no_progress_since = 0.0
+            self.stall_sustain_since = 0.0
+            self.stall_non_match_since = 0.0
             self.exit_stable_since = 0.0
             self.idle_since = 0.0
             self.cooldown_until = 0.0
@@ -382,6 +424,8 @@ class GlobalThrottleState:
             self.last_eval_exit_avg_kbps = 0.0
             self.last_eval_no_progress_sec = 0.0
             self.last_eval_zero_bucket_ratio = 0.0
+            self.last_eval_p50_kbps = 0.0
+            self.last_eval_stall_sustain_sec = 0.0
             self.last_eval_active_tasks = 0
             self.last_active_time = 0.0
             self.notify_bot = None
@@ -414,20 +458,25 @@ class GlobalThrottleState:
                     total += ring_bytes[i]
         return total
 
-    def compute_zero_bucket_ratio(
+    def compute_bucket_stats(
         self,
         now: Optional[float] = None,
         window_sec: Optional[int] = None,
-        bucket_sec: int = 10,
-    ) -> float:
-        """Fraction of ``bucket_sec`` sub-buckets with 0 bytes in the trailing ``window_sec``."""
+        bucket_sec: Optional[int] = None,
+    ) -> Tuple[float, float, List[float]]:
+        """Compute bucketed speed statistics over the trailing ``window_sec``.
+
+        Returns ``(zero_bucket_ratio, p50_kbps, bucket_kbps_list)`` where each bucket spans
+        ``bucket_sec`` integer seconds (default: 60s / 5s = 12 buckets).
+        """
         ts_now = self._clock() if now is None else float(now)
-        win = self.config.window_sec if window_sec is None else max(1, int(window_sec))
-        bsec = max(1, int(bucket_sec))
+        win = self.config.stall_window_sec if window_sec is None else max(1, int(window_sec))
+        bsec = self.config.stall_bucket_sec if bucket_sec is None else max(1, int(bucket_sec))
         num_buckets = max(1, win // bsec)
+        effective_win = num_buckets * bsec
         cur_sec = int(ts_now)
-        cutoff = cur_sec - win
-        non_zero = [False] * num_buckets
+        cutoff = cur_sec - effective_win
+        bucket_bytes = [0] * num_buckets
         with self._lock:
             ring_ts = self._ring_ts
             ring_bytes = self._ring_bytes
@@ -437,9 +486,32 @@ class GlobalThrottleState:
                     age = cur_sec - ts
                     b_idx = age // bsec
                     if 0 <= b_idx < num_buckets:
-                        non_zero[b_idx] = True
-        zero_count = num_buckets - sum(1 for flag in non_zero if flag)
-        return zero_count / float(num_buckets)
+                        bucket_bytes[b_idx] += ring_bytes[i]
+        denom = 1024.0 * float(bsec)
+        bucket_kbps = [b / denom for b in bucket_bytes]
+        zero_count = sum(1 for b in bucket_bytes if b <= 0)
+        zero_ratio = zero_count / float(num_buckets)
+        sorted_kbps = sorted(bucket_kbps)
+        mid = num_buckets // 2
+        if num_buckets % 2 == 1:
+            p50_kbps = sorted_kbps[mid]
+        else:
+            p50_kbps = (sorted_kbps[mid - 1] + sorted_kbps[mid]) / 2.0
+        return zero_ratio, p50_kbps, bucket_kbps
+
+    def compute_zero_bucket_ratio(
+        self,
+        now: Optional[float] = None,
+        window_sec: Optional[int] = None,
+        bucket_sec: Optional[int] = None,
+    ) -> float:
+        """Fraction of ``bucket_sec`` sub-buckets with 0 bytes in the trailing ``window_sec``."""
+        zero_ratio, _, _ = self.compute_bucket_stats(
+            now=now,
+            window_sec=window_sec,
+            bucket_sec=bucket_sec,
+        )
+        return zero_ratio
 
     def register_active_task(
         self,
@@ -635,10 +707,13 @@ class GlobalThrottleState:
         self.eligible_since = 0.0
         self.last_global_progress_at = max(self.last_global_progress_at, ts_now)
         self.no_progress_since = 0.0
+        self.stall_sustain_since = 0.0
+        self.stall_non_match_since = 0.0
+        self.last_eval_stall_sustain_sec = 0.0
         self.exit_stable_since = 0.0
         if reason:
             logger.debug(
-                f"[THROTTLE_V2] grace_reset reason={reason} grace_sec={int(grace)}"
+                f"[THROTTLE_V3] grace_reset reason={reason} grace_sec={int(grace)}"
             )
 
     def on_grace_reset(self, reason: str = "", *, now: Optional[float] = None) -> None:
@@ -748,22 +823,28 @@ class GlobalThrottleState:
 
             enter_win = cfg.window_sec
             exit_win = cfg.exit_window_sec
+            stall_win = cfg.stall_window_sec
+            stall_bsec = cfg.stall_bucket_sec
             bytes_120 = self.sum_window_bytes(ts_now, enter_win)
             avg_kbps_120 = bytes_120 / 1024.0 / max(1, enter_win)
             bytes_60 = self.sum_window_bytes(ts_now, exit_win)
             avg_kbps_60 = bytes_60 / 1024.0 / max(1, exit_win)
-            zero_ratio = self.compute_zero_bucket_ratio(ts_now, enter_win, 10)
+            zero_ratio, p50_kbps, _ = self.compute_bucket_stats(ts_now, stall_win, stall_bsec)
 
             self.window_bytes = bytes_120
             self.last_eval_window_bytes = bytes_120
             self.last_eval_avg_kbps = avg_kbps_120
             self.last_eval_exit_avg_kbps = avg_kbps_60
             self.last_eval_zero_bucket_ratio = zero_ratio
+            self.last_eval_p50_kbps = p50_kbps
 
             # 1. Authoritative FloodWait 420 freeze & post-end grace reset
             if flood_active:
                 self.last_flood_active = True
                 self.exit_stable_since = 0.0
+                self.stall_sustain_since = 0.0
+                self.stall_non_match_since = 0.0
+                self.last_eval_stall_sustain_sec = 0.0
                 return ThrottleDecision(
                     action=None,
                     should_notify=False,
@@ -776,6 +857,8 @@ class GlobalThrottleState:
                     zero_bucket_ratio=zero_ratio,
                     active_tasks=self.last_eval_active_tasks,
                     shadow=cfg.shadow_mode,
+                    p50_kbps=p50_kbps,
+                    stall_sustain_sec=0.0,
                 )
 
             if self.last_flood_active:
@@ -835,19 +918,23 @@ class GlobalThrottleState:
                         avg_kbps_60=avg_kbps_60,
                         no_progress_sec=no_prog,
                         zero_ratio=zero_ratio,
+                        p50_kbps=p50_kbps,
                         eligible_count=eligible_count,
                     )
 
                 self.eligible_since = 0.0
                 self.exit_stable_since = 0.0
                 self.no_progress_since = 0.0
+                self.stall_sustain_since = 0.0
+                self.stall_non_match_since = 0.0
                 self.last_eval_no_progress_sec = 0.0
+                self.last_eval_stall_sustain_sec = 0.0
 
                 if self.throttled:
                     if self.idle_since == 0.0:
                         self.idle_since = ts_now
                     if (ts_now - self.idle_since) >= cfg.idle_grace_sec:
-                        tag = "[THROTTLE_V2][SHADOW]" if cfg.shadow_mode else "[THROTTLE_V2]"
+                        tag = "[THROTTLE_V3][SHADOW]" if cfg.shadow_mode else "[THROTTLE_V3]"
                         logger.info(
                             f"{tag} IDLE_RESET THROTTLED -> NORMAL "
                             f"(idle={int(ts_now - self.idle_since)}s >= {int(cfg.idle_grace_sec)}s, silent)"
@@ -858,6 +945,8 @@ class GlobalThrottleState:
                         self.tg_notified = False
                         self.idle_since = 0.0
                         self.exit_stable_since = 0.0
+                        self.stall_sustain_since = 0.0
+                        self.stall_non_match_since = 0.0
                         self.cooldown_until = max(self.cooldown_until, ts_now + cfg.cooldown_sec)
                         return ThrottleDecision(
                             action="idle_reset",
@@ -871,6 +960,8 @@ class GlobalThrottleState:
                             zero_bucket_ratio=zero_ratio,
                             active_tasks=0,
                             shadow=cfg.shadow_mode,
+                            p50_kbps=p50_kbps,
+                            stall_sustain_sec=0.0,
                         )
                 else:
                     self.idle_since = 0.0
@@ -887,6 +978,8 @@ class GlobalThrottleState:
                     zero_bucket_ratio=zero_ratio,
                     active_tasks=0,
                     shadow=cfg.shadow_mode,
+                    p50_kbps=p50_kbps,
+                    stall_sustain_sec=0.0,
                 )
 
             # 4. eligible_count >= 1
@@ -895,6 +988,8 @@ class GlobalThrottleState:
                 self.eligible_since = ts_now
             elif eligible_count < cfg.min_active_tasks:
                 self.eligible_since = 0.0
+                self.stall_sustain_since = 0.0
+                self.stall_non_match_since = 0.0
 
             stall_ref = max(self.last_global_progress_at, self.eligible_since, self.grace_until)
             no_progress_sec = max(0.0, ts_now - stall_ref) if stall_ref > 0 else 0.0
@@ -903,17 +998,22 @@ class GlobalThrottleState:
 
             # 5. If already THROTTLED -> evaluate exit path
             if self.throttled:
+                self.last_eval_stall_sustain_sec = 0.0
                 return self._evaluate_exit_locked(
                     ts_now,
                     bytes_60=bytes_60,
                     avg_kbps_60=avg_kbps_60,
                     no_progress_sec=no_progress_sec,
                     zero_ratio=zero_ratio,
+                    p50_kbps=p50_kbps,
                     eligible_count=eligible_count,
                 )
 
             # 6. Currently NORMAL -> evaluate direct entry into THROTTLED
             if ts_now < self.grace_until or ts_now < self.startup_grace_until:
+                self.stall_sustain_since = 0.0
+                self.stall_non_match_since = 0.0
+                self.last_eval_stall_sustain_sec = 0.0
                 return ThrottleDecision(
                     action=None,
                     should_notify=False,
@@ -925,9 +1025,12 @@ class GlobalThrottleState:
                     zero_bucket_ratio=zero_ratio,
                     active_tasks=eligible_count,
                     shadow=cfg.shadow_mode,
+                    p50_kbps=p50_kbps,
+                    stall_sustain_sec=0.0,
                 )
 
             if eligible_count < cfg.min_active_tasks:
+                self.last_eval_stall_sustain_sec = 0.0
                 return ThrottleDecision(
                     action=None,
                     should_notify=False,
@@ -939,11 +1042,14 @@ class GlobalThrottleState:
                     zero_bucket_ratio=zero_ratio,
                     active_tasks=eligible_count,
                     shadow=cfg.shadow_mode,
+                    p50_kbps=p50_kbps,
+                    stall_sustain_sec=0.0,
                 )
 
             # Concurrent takeoff debounce: if 1 task is eligible while siblings are warming up (<20s),
             # defer evaluation until siblings finish warmup so multi-task aggregation runs.
             if eligible_count == 1 and has_warming_or_fetching:
+                self.last_eval_stall_sustain_sec = 0.0
                 return ThrottleDecision(
                     action=None,
                     should_notify=False,
@@ -955,29 +1061,80 @@ class GlobalThrottleState:
                     zero_bucket_ratio=zero_ratio,
                     active_tasks=eligible_count,
                     shadow=cfg.shadow_mode,
+                    p50_kbps=p50_kbps,
+                    stall_sustain_sec=0.0,
                 )
 
             trigger_reason = ""
-            # Path B: Long zero-progress stall (>= 90s)
+            stall_sustain_sec = 0.0
+            # Path A: Long zero-progress stall (>= 90s)
             if no_progress_sec >= cfg.no_progress_sec:
                 trigger_reason = "no_progress"
-            # Path A: Mature 120s window low throughput
-            elif self.eligible_since > 0 and (ts_now - self.eligible_since) >= enter_win:
-                if eligible_count >= 2:
-                    if bytes_120 < cfg.effective_enter_bytes:
-                        max_task_60s = max(
-                            (m.avg_kbps(ts_now, exit_win) for m in eligible_tasks),
-                            default=0.0,
-                        )
-                        if max_task_60s < cfg.exit_avg_kbps:
-                            trigger_reason = "low_throughput"
+            else:
+                # Path B (V3 primary): Zero-bucket ratio + p50 bucket speed over stall_window_sec
+                # Catches "mostly 0 KB/s + intermittent 1-2s spikes" even when 120s avg > 80 KB/s,
+                # while avoiding false positives on continuous steady low speed (e.g. steady 60 KB/s).
+                stall_window_mature = (
+                    self.eligible_since > 0
+                    and (ts_now - self.eligible_since) >= stall_win
+                )
+                if stall_window_mature:
+                    is_stall_pattern = (
+                        zero_ratio >= cfg.stall_zero_bucket_ratio
+                        and p50_kbps < cfg.stall_p50_kbps
+                        and bytes_60 < cfg.effective_exit_bytes
+                    )
+                    if is_stall_pattern:
+                        if self.stall_sustain_since == 0.0:
+                            self.stall_sustain_since = ts_now
+                        self.stall_non_match_since = 0.0
+                        stall_sustain_sec = max(0.0, ts_now - self.stall_sustain_since)
+                        if stall_sustain_sec >= cfg.stall_enter_sustain_sec:
+                            trigger_reason = "stall_pattern"
+                    else:
+                        # Intermittent spikes do NOT reset sustain timing; reset immediately only on
+                        # genuine continuous traffic (low zero-bucket ratio) or exit-level throughput,
+                        # otherwise preserve across brief boundary-straddling dips up to spike grace.
+                        if (
+                            bytes_60 >= cfg.effective_exit_bytes
+                            or zero_ratio < cfg.stall_reset_zero_bucket_ratio
+                        ):
+                            self.stall_sustain_since = 0.0
+                            self.stall_non_match_since = 0.0
+                        elif self.stall_sustain_since > 0.0:
+                            if self.stall_non_match_since == 0.0:
+                                self.stall_non_match_since = ts_now
+                            if (ts_now - self.stall_non_match_since) > cfg.stall_spike_grace_sec:
+                                self.stall_sustain_since = 0.0
+                                self.stall_non_match_since = 0.0
+                            else:
+                                stall_sustain_sec = max(0.0, ts_now - self.stall_sustain_since)
                 else:
-                    # Single-task strict dual-factor check: < 50 KB/s AND 10s zero-bucket ratio >= 50%
-                    if (
-                        bytes_120 < cfg.effective_single_enter_bytes
-                        and zero_ratio >= cfg.single_task_zero_bucket_ratio
-                    ):
-                        trigger_reason = "low_throughput"
+                    self.stall_sustain_since = 0.0
+                    self.stall_non_match_since = 0.0
+
+                # Path C (extreme continuous micro-trickle fallback):
+                # Mature 120s window AND avg < enter threshold AND p50 < stall_p50_kbps (e.g. steady 2 KB/s).
+                # Steady normal low speed (e.g. 60 KB/s) has p50 = 60 >= 5 and is never falsely flagged.
+                if (
+                    not trigger_reason
+                    and self.eligible_since > 0
+                    and (ts_now - self.eligible_since) >= enter_win
+                    and p50_kbps < cfg.stall_p50_kbps
+                ):
+                    if eligible_count >= 2:
+                        if bytes_120 < cfg.effective_enter_bytes:
+                            max_task_60s = max(
+                                (m.avg_kbps(ts_now, exit_win) for m in eligible_tasks),
+                                default=0.0,
+                            )
+                            if max_task_60s < cfg.exit_avg_kbps:
+                                trigger_reason = "low_throughput"
+                    else:
+                        if bytes_120 < cfg.effective_single_enter_bytes:
+                            trigger_reason = "low_throughput"
+
+            self.last_eval_stall_sustain_sec = stall_sustain_sec
 
             if trigger_reason:
                 self.throttled = True
@@ -985,8 +1142,10 @@ class GlobalThrottleState:
                 self.trigger_reason = trigger_reason
                 self.exit_stable_since = 0.0
                 self.idle_since = 0.0
+                self.stall_sustain_since = 0.0
+                self.stall_non_match_since = 0.0
                 should_notify = self._can_send_enter_notify_locked(ts_now)
-                tag = "[THROTTLE_V2][SHADOW]" if cfg.shadow_mode else "[THROTTLE_V2]"
+                tag = "[THROTTLE_V3][SHADOW]" if cfg.shadow_mode else "[THROTTLE_V3]"
                 per_task_diag = ",".join(
                     f"{m.key}:{m.avg_kbps(ts_now, enter_win):.1f}KB/s"
                     for m in eligible_tasks
@@ -994,7 +1153,8 @@ class GlobalThrottleState:
                 logger.warning(
                     f"{tag} ENTER NORMAL -> THROTTLED reason={trigger_reason} "
                     f"avg_120s={avg_kbps_120:.1f}KB/s bytes_120s={bytes_120} "
-                    f"zero_ratio={zero_ratio:.2f} no_progress={no_progress_sec:.0f}s "
+                    f"zero_ratio={zero_ratio:.2f} p50={p50_kbps:.1f}KB/s "
+                    f"sustain={stall_sustain_sec:.0f}s no_progress={no_progress_sec:.0f}s "
                     f"eligible={eligible_count} notify={should_notify} tasks=[{per_task_diag}]"
                 )
                 return ThrottleDecision(
@@ -1009,6 +1169,8 @@ class GlobalThrottleState:
                     zero_bucket_ratio=zero_ratio,
                     active_tasks=eligible_count,
                     shadow=cfg.shadow_mode,
+                    p50_kbps=p50_kbps,
+                    stall_sustain_sec=stall_sustain_sec,
                 )
 
             return ThrottleDecision(
@@ -1022,6 +1184,8 @@ class GlobalThrottleState:
                 zero_bucket_ratio=zero_ratio,
                 active_tasks=eligible_count,
                 shadow=cfg.shadow_mode,
+                p50_kbps=p50_kbps,
+                stall_sustain_sec=stall_sustain_sec,
             )
 
     def _evaluate_exit_locked(
@@ -1032,6 +1196,7 @@ class GlobalThrottleState:
         avg_kbps_60: float,
         no_progress_sec: float,
         zero_ratio: float,
+        p50_kbps: float = 0.0,
         eligible_count: int,
     ) -> ThrottleDecision:
         cfg = self.config
@@ -1052,14 +1217,17 @@ class GlobalThrottleState:
                 self.tg_notified = False
                 self.exit_stable_since = 0.0
                 self.idle_since = 0.0
+                self.stall_sustain_since = 0.0
+                self.stall_non_match_since = 0.0
+                self.last_eval_stall_sustain_sec = 0.0
                 self.last_recovered_at = ts_now
                 self.cooldown_until = max(self.cooldown_until, ts_now + cfg.cooldown_sec)
                 should_notify = bool(was_notified and not cfg.shadow_mode)
-                tag = "[THROTTLE_V2][SHADOW]" if cfg.shadow_mode else "[THROTTLE_V2]"
+                tag = "[THROTTLE_V3][SHADOW]" if cfg.shadow_mode else "[THROTTLE_V3]"
                 logger.info(
                     f"{tag} EXIT THROTTLED -> NORMAL avg_60s={avg_kbps_60:.1f}KB/s "
-                    f"bytes_60s={bytes_60} duration={int(duration)}s "
-                    f"notify={should_notify} cooldown={int(cfg.cooldown_sec)}s"
+                    f"bytes_60s={bytes_60} zero_ratio={zero_ratio:.2f} p50={p50_kbps:.1f}KB/s "
+                    f"duration={int(duration)}s notify={should_notify} cooldown={int(cfg.cooldown_sec)}s"
                 )
                 return ThrottleDecision(
                     action="exit",
@@ -1073,6 +1241,8 @@ class GlobalThrottleState:
                     zero_bucket_ratio=zero_ratio,
                     active_tasks=eligible_count,
                     shadow=cfg.shadow_mode,
+                    p50_kbps=p50_kbps,
+                    stall_sustain_sec=0.0,
                 )
         else:
             self.exit_stable_since = 0.0
@@ -1089,6 +1259,8 @@ class GlobalThrottleState:
             zero_bucket_ratio=zero_ratio,
             active_tasks=eligible_count,
             shadow=cfg.shadow_mode,
+            p50_kbps=p50_kbps,
+            stall_sustain_sec=0.0,
         )
 
     def resolve_notify_target(self, runtime_obj: Any = None) -> Tuple[Any, Any]:
@@ -1159,7 +1331,7 @@ class GlobalThrottleState:
                 else cfg.enter_avg_kbps
             )
             return {
-                # V2 fields
+                # V2 fields (100% preserved for pin_status / WebUI / legacy callers)
                 "active": visible_active,
                 "elapsed": elapsed,
                 "avg_kbps": round(self.last_eval_avg_kbps, 1),
@@ -1173,6 +1345,13 @@ class GlobalThrottleState:
                 "zero_bucket_ratio": round(self.last_eval_zero_bucket_ratio, 2),
                 "shadow_mode": bool(cfg.shadow_mode),
                 "shadow_throttled": bool(self.throttled),
+                # V3 additive stall-pattern diagnostics
+                "p50_kbps": round(self.last_eval_p50_kbps, 1),
+                "stall_window_sec": int(cfg.stall_window_sec),
+                "stall_bucket_sec": int(cfg.stall_bucket_sec),
+                "stall_sustain_sec": int(self.last_eval_stall_sustain_sec),
+                "stall_zero_bucket_threshold": round(float(cfg.stall_zero_bucket_ratio), 2),
+                "stall_p50_threshold_kbps": round(float(cfg.stall_p50_kbps), 1),
                 # Legacy compatibility keys (for existing callers/tests)
                 "notified": visible_active,
                 "since": self.entered_at if visible_active else 0.0,

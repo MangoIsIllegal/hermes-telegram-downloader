@@ -102,17 +102,27 @@ dedupe:
   protected_forward_exempt: true               # 受保护转发任务（upload_telegram_chat_id 非空）全局豁免去重
   json_fallback_path: ./log/dedupe_index.json  # PG 不可用时的本地 JSON 索引路径（位于现有 ./log 挂载内，原子写，非数据库）
 
-# 全局限速检测 V2（单级全局直接判定 NORMAL <-> THROTTLED；缺省本段时代码默认按以下值生效）
+# 全局限速检测 V3（单级全局直接判定 NORMAL <-> THROTTLED；缺省本段或旧配置缺少 V3 键时代码默认按以下值生效）
 rate_limit:
   enabled: true                       # 是否启用全局静默限速检测（官方 FloodWait 420 始终启用）
   shadow_mode: false                  # false = 正式启用；true = 仅写日志不发通知不亮横幅（回退/观测开关）
-  min_active_tasks: 1                 # 最小合格活跃任务数（1=启用单任务严校验；2=仅多任务判定）
-  window_sec: 120                     # 全局滑动字节窗口（秒）
-  enter_avg_kbps: 80                  # 多任务进入阈值（KB/s，120s 累计 < 9.6MB）
-  single_task_enter_avg_kbps: 50      # 单任务严校验阈值（KB/s，120s 累计 < 6.0MB 且 10s 空桶率 >= 50%）
+  min_active_tasks: 1                 # 最小合格活跃任务数（1=单/多任务统一判定；2=仅多任务判定）
+  window_sec: 120                     # 全局滑动字节窗口（秒，用于均速展示与极低持续流速兜底）
+  enter_avg_kbps: 80                  # 多任务极低均速兜底阈值（KB/s，需同时满足 p50 < stall_p50_kbps）
+  single_task_enter_avg_kbps: 50      # 单任务极低均速兜底阈值（KB/s，需同时满足 p50 < stall_p50_kbps）
   no_progress_sec: 90                 # 全局连续无新增字节直接进入阈值（秒）
+  # V3 主判定：零速桶占比 + 桶速中位数 p50（精准识别「持续 0KB + 偶发 100~200KB/s 尖峰」，不误杀稳定低速）
+  stall_window_sec: 60                # 零速桶与 p50 分位采样滑动窗口（秒，默认 60）
+  stall_bucket_sec: 5                 # 采样桶粒度（秒，默认 5；60s 窗口共 12 个采样桶）
+  stall_zero_bucket_ratio: 0.60       # 触发零速形态的最小零速桶占比（0.0~1.0，默认 0.60 即 >=60% 桶为 0 字节）
+  stall_p50_kbps: 5.0                 # 触发零速形态的窗口中位桶速上限（KB/s，默认 5.0）
+  stall_enter_sustain_sec: 30         # 零速形态需持续满足的时长（秒，默认 30；偶发尖峰不重置计时）
+  stall_spike_grace_sec: 10           # 跨桶尖峰引起短时临界波动时的计时宽限（秒，默认 10）
+  stall_reset_zero_bucket_ratio: 0.40 # 立即清零持续计时的零速桶占比下界（默认 0.40，低于此值视为连续流恢复）
+  exit_window_sec: 60                 # 恢复退出判定窗口（秒，默认 60）
   exit_avg_kbps: 200                  # 恢复退出均速门槛（KB/s，60s 累计 >= 12MB）
   exit_stable_sec: 60                 # 恢复门槛需连续稳定保持时长（秒）
+  exit_max_stall_sec: 15              # 恢复期间允许的最大单次无字节间隔（秒，默认 15）
   idle_grace_sec: 300                 # 空闲/暂停状态保留宽限期（秒），超时静默归位不发恢复
   cooldown_sec: 1800                  # 恢复/归位后通知冷却时长（秒，30 分钟）
   flood_wait_notify_min_sec: 30       # 官方 FloodWait 420 超过该秒数才发通知（<=30s 静默等待）

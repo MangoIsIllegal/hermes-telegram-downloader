@@ -524,6 +524,13 @@ def get_flood_wait():
             "trigger_reason": str(snap.get("trigger_reason", "")),
             "threshold_kbps": float(snap.get("threshold_kbps", 80.0)),
             "exit_threshold_kbps": float(snap.get("exit_threshold_kbps", 200.0)),
+            "zero_bucket_ratio": float(snap.get("zero_bucket_ratio", 0.0)),
+            "p50_kbps": float(snap.get("p50_kbps", 0.0)),
+            "stall_window_sec": int(snap.get("stall_window_sec", 60)),
+            "stall_bucket_sec": int(snap.get("stall_bucket_sec", 5)),
+            "stall_sustain_sec": int(snap.get("stall_sustain_sec", 0)),
+            "stall_zero_bucket_threshold": float(snap.get("stall_zero_bucket_threshold", 0.6)),
+            "stall_p50_threshold_kbps": float(snap.get("stall_p50_threshold_kbps", 5.0)),
             "shadow_mode": bool(snap.get("shadow_mode", False)),
         },
     )

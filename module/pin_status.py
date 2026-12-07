@@ -184,9 +184,12 @@ def render_pin_silent(
     window_sec: int = 120,
     no_progress_sec: float = 0.0,
     active_tasks: int = 0,
+    zero_bucket_ratio: float = 0.0,
+    p50_kbps: float = 0.0,
+    stall_sustain_sec: float = 0.0,
     lang: Optional[Language] = None,
 ) -> str:
-    """模板 2A（持续低速） / 模板 2B（长时间无进度）：全局静默限速（置顶时刻快照值）。"""
+    """模板 2A（持续低速） / 模板 2B（长时间无进度） / 模板 2C（零速+尖峰形态）：全局静默限速（置顶时刻快照值）。"""
     en = _is_en(lang)
     elapsed_str = _format_duration(max(0.0, float(elapsed_sec or 0.0)), en=en)
     start_str = _format_clock_hhmmss(started_at)
@@ -197,6 +200,10 @@ def render_pin_silent(
     win_str = _format_duration(max(10, int(window_sec or 120)), en=en)
     no_prog_str = _format_duration(max(1.0, float(no_progress_sec or 0.0)), en=en)
     is_no_progress = trigger_reason == "no_progress"
+    is_stall = trigger_reason == "stall_pattern"
+    zbr_pct = max(0.0, min(1.0, float(zero_bucket_ratio or 0.0))) * 100.0
+    p50_val = max(0.0, float(p50_kbps or 0.0))
+    stall_str = _format_duration(max(0.0, float(stall_sustain_sec or 0.0)), en=en)
 
     if en:
         tasks_text = (
@@ -204,7 +211,13 @@ def render_pin_silent(
             if tasks_n > 0
             else "Queue idle (grace period)"
         )
-        if is_no_progress:
+        if is_stall:
+            status_line = f"⏳ <b>Rate Limited · Zero-Speed Spikes (elapsed {esc(elapsed_str)} at pin time)</b>"
+            reason_line = (
+                f"Reason: zero-speed buckets {zbr_pct:.0f}% in last {esc(win_str)}, "
+                f"median {p50_val:.1f} KB/s, sustained {esc(stall_str)} (spikes don't reset timer)"
+            )
+        elif is_no_progress:
             status_line = f"⏳ <b>Rate Limited · Stalled (elapsed {esc(elapsed_str)} at pin time)</b>"
             reason_line = f"Reason: No new download bytes for {esc(no_prog_str)}"
         else:
@@ -227,7 +240,13 @@ def render_pin_silent(
             if tasks_n > 0
             else "当前队列空闲（宽限保持中）"
         )
-        if is_no_progress:
+        if is_stall:
+            status_line = f"⏳ <b>限速中 · 零速尖峰形态（置顶时刻已持续 {esc(elapsed_str)}）</b>"
+            reason_line = (
+                f"原因：近 {esc(win_str)} 零速桶占比 {zbr_pct:.0f}%、"
+                f"中位桶速 {p50_val:.1f} KB/s，已持续 {esc(stall_str)}（尖峰不重置计时）"
+            )
+        elif is_no_progress:
             status_line = f"⏳ <b>限速中 · 静默卡顿（置顶时刻已持续 {esc(elapsed_str)}）</b>"
             reason_line = f"原因：全局已连续 {esc(no_prog_str)} 无新增下载字节"
         else:
@@ -799,6 +818,9 @@ class ThrottlePinManager:
             window_sec=int(throttle_snapshot.get("window_sec", 120) or 120),
             no_progress_sec=float(throttle_snapshot.get("no_progress_sec", 0.0) or 0.0),
             active_tasks=int(throttle_snapshot.get("active_tasks", 0) or 0),
+            zero_bucket_ratio=float(throttle_snapshot.get("zero_bucket_ratio", 0.0) or 0.0),
+            p50_kbps=float(throttle_snapshot.get("p50_kbps", 0.0) or 0.0),
+            stall_sustain_sec=float(throttle_snapshot.get("stall_sustain_sec", 0.0) or 0.0),
             lang=lang,
         )
 
