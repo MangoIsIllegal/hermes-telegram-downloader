@@ -2657,37 +2657,13 @@ class TaskNotifier:
             node.flood_wait_until = max(float(getattr(node, "flood_wait_until", 0.0) or 0.0), until)
         if self._edit_gate is not None:
             self._edit_gate.note_flood_wait(wait_seconds, reason, chat_id=chat_id, now=ts)
-        self._maybe_propagate_flood_wait(wait_seconds, reason)
+        # Bot API 420 (edit_message / send_message) is strictly isolated to per-node
+        # cooldown and GlobalEditGate; NEVER propagate into _unified_flood_wait so
+        # Telegram User Client downloads and pending task consumption are unaffected.
 
     def _maybe_propagate_flood_wait(self, wait_seconds: int, reason: str) -> None:
-        # 仅当 Bot 端限速 >= 30s 才联动全局冷却，避免轻度编辑限流误伤 user client 下载
-        if wait_seconds < 30:
-            return
-        if self._flood_wait_hook is not None:
-            try:
-                self._flood_wait_hook(wait_seconds, reason)
-            except Exception:
-                pass
-            return
-        try:
-            from module.pyrogram_extension import _unified_flood_wait
-
-            now = self._clock()
-            until = now + wait_seconds + 1
-            was_active = now < float(_unified_flood_wait.get("until", 0.0) or 0.0)
-            if not was_active or float(_unified_flood_wait.get("started_at", 0.0) or 0.0) <= 0.0:
-                _unified_flood_wait["started_at"] = now
-                _unified_flood_wait["wait_seconds"] = float(wait_seconds)
-            else:
-                _unified_flood_wait["wait_seconds"] = max(
-                    float(_unified_flood_wait.get("wait_seconds", 0.0) or 0.0),
-                    float(wait_seconds),
-                )
-            if until > _unified_flood_wait.get("until", 0.0):
-                _unified_flood_wait["until"] = until
-                _unified_flood_wait["reason"] = reason
-        except Exception:
-            pass
+        """Deprecated no-op: Bot notification FloodWait MUST NEVER write _unified_flood_wait."""
+        return
 
     async def send_initial_card(
         self,
@@ -2744,13 +2720,32 @@ class TaskNotifier:
                         logger.info(
                             f"send_initial_card: existing card {existing_msg_id} unavailable ({exc}), falling back to send_html"
                         )
-                        sent = await send_html(
-                            bot,
-                            chat_id,
-                            text,
-                            reply_to_message_id=reply_to_message_id,
-                            reply_markup=markup,
-                        )
+                        try:
+                            sent = await send_html(
+                                bot,
+                                chat_id,
+                                text,
+                                reply_to_message_id=reply_to_message_id,
+                                reply_markup=markup,
+                            )
+                        except Exception as send_exc:
+                            fw_send = _extract_flood_wait_seconds(send_exc)
+                            if fw_send is not None:
+                                self._record_edit_flood_wait(
+                                    node,
+                                    fw_send,
+                                    f"send_initial_card fallback send FloodWait {fw_send}s",
+                                    chat_id=chat_id,
+                                    now=now,
+                                )
+                                logger.warning(
+                                    f"TaskNotifier send_initial_card fallback send FloodWait {fw_send}s "
+                                    f"for {_display_id(node)}; continuing without card"
+                                )
+                                node.card_deleted = True
+                                sent = None
+                            else:
+                                raise
                     else:
                         fw_sec = _extract_flood_wait_seconds(exc)
                         if fw_sec is not None:
@@ -2770,15 +2765,37 @@ class TaskNotifier:
                         else:
                             raise
         else:
-            sent = await send_html(
-                bot,
-                chat_id,
-                text,
-                reply_to_message_id=reply_to_message_id,
-                reply_markup=markup,
-            )
+            try:
+                sent = await send_html(
+                    bot,
+                    chat_id,
+                    text,
+                    reply_to_message_id=reply_to_message_id,
+                    reply_markup=markup,
+                )
+            except Exception as send_exc:
+                fw_send = _extract_flood_wait_seconds(send_exc)
+                if fw_send is not None:
+                    self._record_edit_flood_wait(
+                        node,
+                        fw_send,
+                        f"send_initial_card send FloodWait {fw_send}s",
+                        chat_id=chat_id,
+                        now=now,
+                    )
+                    logger.warning(
+                        f"TaskNotifier send_initial_card send FloodWait {fw_send}s "
+                        f"for {_display_id(node)}; continuing without card"
+                    )
+                    sent = None
+                else:
+                    raise
 
-        if sent is not None:
+        if sent is None:
+            if not getattr(node, "reply_chat_id", 0):
+                node.reply_chat_id = chat_id
+            node.phase = phase.value
+        else:
             node.reply_message_id = getattr(sent, "id", 0) or 0
             sent_chat = getattr(sent, "chat", None)
             node.reply_chat_id = getattr(sent_chat, "id", None) or existing_chat_id or chat_id
@@ -3172,8 +3189,13 @@ class TaskNotifier:
                 except Exception as send_exc:
                     fw = _extract_flood_wait_seconds(send_exc)
                     if fw is not None:
-                        node.flood_wait_until = self._clock() + fw + 1
-                        self._maybe_propagate_flood_wait(fw, f"final send FloodWait {fw}s")
+                        self._record_edit_flood_wait(
+                            node,
+                            fw,
+                            f"final send FloodWait {fw}s",
+                            chat_id=chat_id,
+                            now=self._clock(),
+                        )
                         return False, float(fw + 1)
                     if isinstance(send_exc, (asyncio.TimeoutError, TimeoutError)):
                         return False, 5.0

@@ -2865,11 +2865,12 @@ async def _consume_one_pending():
                 cleanup_pending_task_memory(task_id)
                 return
             _pending_timeout_counts.pop(task_id, None)
-        finally:
-            _bot._consuming.discard(task_id)
-            consuming_added = False
+        except Exception:
+            raise
 
         # Abort handoff if the task was cancelled or deleted while fetching
+        # Keep task_id in _bot._consuming across this await until atomic handoff to _bot._in_queue
+        # so concurrent _consume_one_pending() calls cannot slip past max_download_task.
         still_fetching = await asyncio.to_thread(
             storage.find_task, str(task_id), allowed_statuses=("fetching",)
         )
@@ -2964,6 +2965,9 @@ async def _consume_one_pending():
 
         _bot._in_queue.add(task_id)
         in_queue_added = True
+        if consuming_added:
+            _bot._consuming.discard(task_id)
+            consuming_added = False
         node.is_running = True
 
         # 重启恢复优先复用已持久化的原任务卡；仅旧任务缺少 reply_message_id 时降级发新卡并回写存储

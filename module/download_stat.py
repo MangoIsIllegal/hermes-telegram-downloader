@@ -49,6 +49,8 @@ class DownloadState(Enum):
 _sync_lock = threading.RLock()
 
 _download_result: dict = {}
+_active_download_keys: set = set()  # set[(cid, mid)] of incomplete, non-placeholder entries
+_dr_fingerprint: dict = {}          # cid -> (id(messages_dict), len(messages_dict)) for O(chats) drift detection
 _download_state: DownloadState = DownloadState.Downloading
 _paused_tasks: set = set()
 _downloads_loaded: bool = False
@@ -65,6 +67,152 @@ _chat_titles: dict = {}  # chat_id (str) -> chat_title in-memory mirror
 _task_heartbeat: dict = {}      # composite_key -> last heartbeat timestamp
 _task_id_heartbeat: dict = {}   # str(task_id) -> last heartbeat timestamp
 _TASK_HEARTBEAT_TIMEOUT = 300
+
+
+def _is_active_entry(entry: Optional[dict]) -> bool:
+    """Return True iff entry is an active (incomplete, non-placeholder, valid-size) download."""
+    if not isinstance(entry, dict):
+        return False
+    try:
+        total_size = int(entry.get("total_size", 0) or 0)
+        down_byte = int(entry.get("down_byte", 0) or 0)
+    except (TypeError, ValueError):
+        return False
+    # Exclude invalid size (<=0), placeholder (total_size<=1), and completed entries
+    if total_size <= 1:
+        return False
+    if down_byte >= total_size:
+        return False
+    return True
+
+
+def _record_dr_fingerprint_locked(cid: Optional[str] = None) -> None:
+    """Keep _dr_fingerprint synchronized with _download_result (caller must hold _sync_lock)."""
+    if cid is None:
+        _dr_fingerprint.clear()
+        for k, msgs in _download_result.items():
+            if isinstance(msgs, dict):
+                _dr_fingerprint[k] = (id(msgs), len(msgs))
+        return
+    msgs = _download_result.get(cid)
+    if isinstance(msgs, dict):
+        _dr_fingerprint[cid] = (id(msgs), len(msgs))
+    else:
+        _dr_fingerprint.pop(cid, None)
+
+
+def _sync_active_keys_if_needed_locked() -> None:
+    """Rebuild _active_download_keys ONLY if _download_result was mutated externally.
+
+    In normal runtime every mutation goes through download_stat APIs, so this check
+    is O(num_chats) and avoids scanning thousands of completed history records.
+    """
+    if len(_dr_fingerprint) == len(_download_result):
+        matched = True
+        for cid, msgs in _download_result.items():
+            if not isinstance(msgs, dict) or _dr_fingerprint.get(cid) != (id(msgs), len(msgs)):
+                matched = False
+                break
+        if matched:
+            return
+    _active_download_keys.clear()
+    _dr_fingerprint.clear()
+    for cid, msgs in _download_result.items():
+        if not isinstance(msgs, dict):
+            continue
+        _dr_fingerprint[cid] = (id(msgs), len(msgs))
+        for mid, val in msgs.items():
+            if _is_active_entry(val):
+                _active_download_keys.add((cid, mid))
+
+
+def _is_task_cancelled_locked(key, now: float) -> bool:
+    if key is None or key == "":
+        return False
+    key_str = str(key)
+    ts = _cancelled_tasks.get(key_str)
+    if ts is None:
+        return False
+    if now - ts > _CANCELLED_TASK_TTL:
+        _cancelled_tasks.pop(key_str, None)
+        return False
+    return True
+
+
+def _entry_effective_speed_locked(
+    entry: Optional[dict],
+    *,
+    cid: str = "",
+    mid: str = "",
+    now: Optional[float] = None,
+    stale_sec: float = 0.0,
+) -> int:
+    """Compute live integer download speed (bytes/sec) for one entry (caller must hold _sync_lock).
+
+    This is intentionally the task's own ``download_speed`` value.  No window
+    smoothing, no aging, no decay: total speed must be the exact sum of the
+    speeds the UI shows for each active task.  Completed / placeholder /
+    paused / cancelled entries are excluded by _is_active_entry() and the
+    checks below.
+    """
+    if _download_state == DownloadState.StopDownload:
+        return 0
+    if not _is_active_entry(entry):
+        return 0
+    ts_now = time.time() if now is None else float(now)
+    composite_key = f"{cid}_{mid}" if (cid and mid) else ""
+    tid = str(entry.get("task_id", "") or "")
+    tid_display = str(entry.get("task_id_display", "") or "")
+    if (
+        (composite_key and composite_key in _paused_tasks)
+        or (tid and tid in _paused_tasks)
+        or (tid_display and tid_display in _paused_tasks)
+    ):
+        return 0
+    if (
+        (composite_key and _is_task_cancelled_locked(composite_key, ts_now))
+        or (tid and _is_task_cancelled_locked(tid, ts_now))
+        or (tid_display and _is_task_cancelled_locked(tid_display, ts_now))
+    ):
+        return 0
+    try:
+        return max(0, int(entry.get("download_speed", 0) or 0))
+    except (TypeError, ValueError):
+        return 0
+
+
+def get_entry_download_speed(
+    entry: Optional[dict],
+    *,
+    chat_id="",
+    msg_id="",
+    now: Optional[float] = None,
+    stale_sec: float = 0.0,
+) -> int:
+    """Return the task's own live download speed (bytes/sec) for an entry.
+
+    Shared by WebUI /get_download_list and get_total_download_speed() so total speed
+    strictly equals the sum of displayed per-task speeds; no smoothing or decay.
+    """
+    cid = _norm_id(chat_id)
+    mid = _norm_id(msg_id)
+    with _sync_lock:
+        return _entry_effective_speed_locked(
+            entry, cid=cid, mid=mid, now=now, stale_sec=stale_sec
+        )
+
+
+def zero_task_download_speed(chat_id, msg_id) -> None:
+    """Immediately zero a task's in-memory download_speed (e.g. on retry requeue)."""
+    cid = _norm_id(chat_id)
+    mid = _norm_id(msg_id)
+    if not cid or not mid:
+        return
+    with _sync_lock:
+        entry = _download_result.get(cid, {}).get(mid)
+        if entry is not None:
+            entry["download_speed"] = 0
+            entry["each_second_total_download"] = 0
 
 
 def _norm_id(v) -> str:
@@ -227,6 +375,8 @@ def ensure_placeholder(
             "source_chat_id": source_chat_id or chat_id,
             "source_message_id": source_message_id or msg_id,
         }
+        _active_download_keys.discard((cid, mid))
+        _record_dr_fingerprint_locked(cid)
     global_throttle_state.register_active_task(
         f"{cid}_{mid}",
         task_id=task_id,
@@ -246,17 +396,46 @@ def clear_completed_downloads() -> int:
                 down_byte = value.get("down_byte", 0)
                 if total_size > 0 and down_byte >= total_size:
                     del _download_result[chat_id][msg_id]
+                    _active_download_keys.discard((chat_id, msg_id))
             if chat_id in _download_result and not _download_result[chat_id]:
                 del _download_result[chat_id]
+        _record_dr_fingerprint_locked()
     return get_storage().clear_completed()
 
 
 def get_total_download_speed() -> int:
-    """O(1) recent global download speed (bytes/sec) from the global byte ring buffer."""
-    return global_throttle_state.get_recent_speed_bps(
-        window_sec=10,
-        global_paused=(_download_state == DownloadState.StopDownload),
-    )
+    """Return the exact integer sum of live download_speed across active tasks (bytes/sec).
+
+    Excludes completed, placeholder (total_size <= 1), invalid-size, paused,
+    and cancelled entries. Does not smooth/decay or read from the global byte
+    ring (which remains dedicated to rate-limit V2).
+    """
+    if _download_state == DownloadState.StopDownload:
+        return 0
+    ts_now = time.time()
+    total = 0
+    with _sync_lock:
+        _sync_active_keys_if_needed_locked()
+        stale_keys = []
+        for key in _active_download_keys:
+            cid, mid = key
+            msgs = _download_result.get(cid)
+            if not msgs or mid not in msgs:
+                stale_keys.append(key)
+                continue
+            entry = msgs[mid]
+            if not _is_active_entry(entry):
+                stale_keys.append(key)
+                continue
+            total += _entry_effective_speed_locked(
+                entry,
+                cid=cid,
+                mid=mid,
+                now=ts_now,
+            )
+        for key in stale_keys:
+            _active_download_keys.discard(key)
+    return int(total)
 
 
 def get_download_state() -> DownloadState:
@@ -269,6 +448,14 @@ def set_download_state(state: DownloadState):
     """set download state"""
     global _download_state
     _download_state = state
+    if state == DownloadState.StopDownload:
+        with _sync_lock:
+            _sync_active_keys_if_needed_locked()
+            for cid, mid in list(_active_download_keys):
+                entry = _download_result.get(cid, {}).get(mid)
+                if entry is not None:
+                    entry["download_speed"] = 0
+                    entry["each_second_total_download"] = 0
 
 
 def is_task_paused(task_id) -> bool:
@@ -472,8 +659,10 @@ def delete_task(
                         if val_tid:
                             _paused_tasks.discard(val_tid)
                     del _download_result[chat_id][msg_id]
+                    _active_download_keys.discard((chat_id, msg_id))
                     if not _download_result[chat_id]:
                         del _download_result[chat_id]
+                    _record_dr_fingerprint_locked(chat_id)
                     found_mem = True
                     break
             if found_mem:
@@ -522,8 +711,10 @@ def delete_download_result_entry(chat_id, msg_id) -> bool:
             total_size = val.get("total_size", 0)
             was_complete = total_size > 0 and val.get("down_byte", 0) >= total_size
             del _download_result[cid][mid]
+            _active_download_keys.discard((cid, mid))
             if not _download_result[cid]:
                 del _download_result[cid]
+            _record_dr_fingerprint_locked(cid)
             found = True
     global_throttle_state.unregister_task(f"{cid}_{mid}")
     if was_complete:
@@ -653,9 +844,11 @@ def batch_delete_tasks(
                         if val_tid:
                             _paused_tasks.discard(val_tid)
                     del _download_result[chat_id][msg_id]
+                    _active_download_keys.discard((chat_id, msg_id))
                     deleted_mem += 1
             if chat_id in _download_result and not _download_result[chat_id]:
                 del _download_result[chat_id]
+            _record_dr_fingerprint_locked(chat_id)
 
     deleted_records = get_storage().batch_delete(
         [str(t) for t in task_ids], allowed_statuses=allowed_statuses
@@ -732,12 +925,14 @@ def record_completed_download(
                 existing["total_size"] = total_size
                 existing["progress"] = 100.0
             existing["download_speed"] = 0
+            existing["each_second_total_download"] = 0
             existing["end_time"] = eff_end
             if real_path:
                 existing["file_name"] = real_path
         else:
             if not chat_title:
                 chat_title = _chat_titles.get(cid, "")
+        _active_download_keys.discard((cid, mid))
 
     # Unregister from active throttle tracking (never clears global THROTTLED state)
     global_throttle_state.unregister_task(f"{cid}_{mid}", task_id)
@@ -791,6 +986,7 @@ async def update_download_status(
 
     # Check if this individual task is paused (O(1) in-memory mirror)
     if is_task_paused(composite_key) or is_task_paused(node.task_id):
+        zero_task_download_speed(cid, mid)
         global_throttle_state.mark_task_paused(composite_key, node.task_id)
         while is_task_paused(composite_key) or is_task_paused(node.task_id):
             if node.is_stop_transmission or is_task_cancelled(composite_key) or is_task_cancelled(node.task_id):
@@ -803,6 +999,7 @@ async def update_download_status(
         global_throttle_state.mark_task_resumed(composite_key, node.task_id, now=cur_time)
 
     if get_download_state() == DownloadState.StopDownload:
+        zero_task_download_speed(cid, mid)
         while get_download_state() == DownloadState.StopDownload:
             if node.is_stop_transmission or is_task_cancelled(composite_key) or is_task_cancelled(node.task_id):
                 global_throttle_state.unregister_task(composite_key, node.task_id)
@@ -874,10 +1071,17 @@ async def update_download_status(
                 # Persistence happens in download_task() via record_completed_download().
                 entry["end_time"] = cur_time
                 entry["download_speed"] = 0
+                entry["each_second_total_download"] = 0
+                _active_download_keys.discard((cid, mid))
+            elif _is_active_entry(entry):
+                _active_download_keys.add((cid, mid))
+            else:
+                _active_download_keys.discard((cid, mid))
         else:
             is_resume_offset = down_byte > 2 * 1024 * 1024
             each_second_total_download = 0 if is_resume_offset else down_byte
             _progress = round(down_byte / total_size * 100, 1) if total_size > 0 else 0
+            init_speed = 0 if is_resume_offset else max(0, int(down_byte / max(cur_time - start_time, 0.001)))
             _download_result[cid][mid] = {
                 "down_byte": down_byte,
                 "total_size": total_size,
@@ -885,7 +1089,7 @@ async def update_download_status(
                 "file_name": file_name,
                 "start_time": start_time,
                 "end_time": cur_time,
-                "download_speed": 0 if is_resume_offset else (down_byte / max(cur_time - start_time, 0.001)),
+                "download_speed": init_speed,
                 "each_second_total_download": each_second_total_download,
                 "task_id": node.task_id,
                 "task_id_display": getattr(node, "task_id_display", ""),
@@ -895,6 +1099,13 @@ async def update_download_status(
             }
             if down_byte >= total_size and total_size > 0:
                 _download_result[cid][mid]["download_speed"] = 0
+                _download_result[cid][mid]["each_second_total_download"] = 0
+                _active_download_keys.discard((cid, mid))
+            elif _is_active_entry(_download_result[cid][mid]):
+                _active_download_keys.add((cid, mid))
+            else:
+                _active_download_keys.discard((cid, mid))
+        _record_dr_fingerprint_locked(cid)
 
         # 记录真实文件名供单文件任务卡（含后续取消/完成态）展示
         if file_name and file_name != "获取文件信息中...":
@@ -996,6 +1207,8 @@ def load_downloads(force: bool = False):
                             "task_id_display": rec.display_id or "",
                             "source_chat_title": rec.chat_title or "",
                         }
+                        _active_download_keys.discard((cid, mid))
+                _record_dr_fingerprint_locked()
             _downloads_loaded = True
 
         logger.info(

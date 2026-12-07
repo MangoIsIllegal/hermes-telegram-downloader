@@ -26,6 +26,7 @@ from module.download_stat import (
     get_chat_title,
     get_completed_count as _get_completed_count,
     get_download_state,
+    get_entry_download_speed,
     get_failed_downloads,
     get_throttle_snapshot,
     get_total_download_speed,
@@ -39,7 +40,21 @@ from module.download_stat import (
 from module.dedupe import get_dedupe_service, reason_label
 from module.runtime import runtime
 from module.storage import get_storage, get_storage_backend_name
-from utils.format import format_byte, format_speed
+try:
+    from utils.format import format_byte, format_speed
+except ImportError:  # pragma: no cover - fallback when utils/format.py predates format_speed
+    from utils.format import format_byte
+
+    def format_speed(speed_bps: float, dot: int = 2) -> str:
+        val = max(0.0, float(speed_bps or 0.0))
+        if val <= 0:
+            return "0.00 B/s"
+        units = ("B", "KB", "MB", "GB", "TB")
+        idx = 0
+        while val >= 1024.0 and idx < len(units) - 1:
+            val /= 1024.0
+            idx += 1
+        return f"{val:.{dot}f} {units[idx]}/s"
 
 log = logging.getLogger("werkzeug")
 log.setLevel(logging.ERROR)
@@ -647,13 +662,11 @@ def get_download_list():
             if not progress and value["total_size"] > 0:
                 progress = round(value["down_byte"] / value["total_size"] * 100, 1)
 
-            # Staleness check: if speed hasn't been updated in 3s (no Pyrogram callback), show 0
+            # Use shared live per-task speed (handles staleness >3s, pause, placeholder, global pause)
             import time as _now
-            raw_speed = value["download_speed"]
-            if raw_speed > 0:
-                last_update = value.get("end_time", 0)
-                if (_now.time() - last_update) > 3.0:
-                    raw_speed = 0
+            raw_speed = get_entry_download_speed(
+                value, chat_id=chat_id, msg_id=idx, now=_now.time()
+            )
             download_speed = format_speed(raw_speed)
 
             # ETA calculation (use stale-checked speed)

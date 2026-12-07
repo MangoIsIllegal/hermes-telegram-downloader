@@ -746,6 +746,8 @@ async def _reset_task_for_retry(node, message):
     if message:
         remove_download_cache(node.chat_id, message.id)
         clear_cancelled_task(f"{node.chat_id}_{message.id}", str(node.task_id))
+        from module.download_stat import zero_task_download_speed
+        zero_task_download_speed(node.chat_id, message.id)
     else:
         clear_cancelled_task(str(node.task_id))
     # 10-24 修复：不再删除 _download_result placeholder。旧逻辑 requeue 后
