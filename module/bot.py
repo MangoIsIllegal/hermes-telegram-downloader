@@ -1680,6 +1680,17 @@ async def _finish_forward_media(
                         _bot.app.set_raw_caption_name(eff_chat_id, src_mgid, pm_group_cap)
                 except Exception:
                     pass
+            # 兜底：单条转发（不带相册照片）时主动拉源相册取 caption，
+            # 供 Ack 卡与后续下载命名共用（答案由 ensure_group_caption 缓存）。
+            if _bot.app is not None and src_mgid and not (getattr(source_msg, "caption", None) or "").strip():
+                try:
+                    from module.group_caption import ensure_group_caption
+
+                    await ensure_group_caption(
+                        client, eff_chat_id, src_mgid, eff_msg_id, _bot.app
+                    )
+                except Exception:
+                    pass
             await direct_download(
                 _bot,
                 eff_chat_id,

@@ -546,6 +546,7 @@ async def _get_media_meta(
     media_obj: Union[Audio, Document, Photo, Video, VideoNote, Voice],
     _type: str,
     source_chat_title: str = "",
+    client: Optional[pyrogram.Client] = None,
 ) -> Tuple[str, str, Optional[str]]:
     """Extract file name and file id from media object."""
     mime_type: str = getattr(media_obj, "mime_type", None) or ""
@@ -629,6 +630,16 @@ async def _get_media_meta(
                     app.get_raw_caption_name(chat_id, mgid)
                     or app.get_caption_name(chat_id, mgid)
                 )
+                if not group_cap and not raw_caption and mgid and client is not None:
+                    # 兜底：相册 caption 在兄弟照片上且缓存未命中时，主动拉一次相册
+                    try:
+                        from module.group_caption import ensure_group_caption
+
+                        group_cap = await ensure_group_caption(
+                            client, chat_id, mgid, message.id, app
+                        )
+                    except Exception:
+                        group_cap = group_cap or ""
                 derived = derive_display_name(
                     file_name,
                     raw_caption,
@@ -1263,16 +1274,22 @@ async def _download_media_impl(
             if _src_title and not getattr(getattr(message, "chat", None), "title", None):
                 try:
                     file_name, temp_file_name, file_format = await _get_media_meta(
-                        node.chat_id, message, _media, _type, source_chat_title=_src_title
+                        node.chat_id, message, _media, _type,
+                        source_chat_title=_src_title, client=client,
                     )
                 except TypeError:
                     file_name, temp_file_name, file_format = await _get_media_meta(
                         node.chat_id, message, _media, _type
                     )
             else:
-                file_name, temp_file_name, file_format = await _get_media_meta(
-                    node.chat_id, message, _media, _type
-                )
+                try:
+                    file_name, temp_file_name, file_format = await _get_media_meta(
+                        node.chat_id, message, _media, _type, client=client
+                    )
+                except TypeError:
+                    file_name, temp_file_name, file_format = await _get_media_meta(
+                        node.chat_id, message, _media, _type
+                    )
             media_size = getattr(_media, "file_size", 0)
             ui_file_name = file_name
             if app.hide_file_name:

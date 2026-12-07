@@ -981,7 +981,7 @@ class TestRound6RuntimeRegressions(unittest.TestCase):
                 async def _fake_sleep(sec, ckey, task_id=None):
                     sleep_calls.append(sec)
 
-                async def _fake_get_meta(chat_id, message, media_obj, media_type):
+                async def _fake_get_meta(chat_id, message, media_obj, media_type, **_kwargs):
                     return final_path, temp_path, "mp4"
 
                 try:

@@ -191,6 +191,11 @@ async def _drain_bg_tasks(timeout: float = 3.0):
 class TestForwardHangFix(unittest.TestCase):
     def setUp(self):
         set_language(Language.ZH)
+        # 全局编辑闸门是模块级单例：套件内前序用例的 edit 会消耗 per-chat 令牌，
+        # 不重置会让后续用例的全部 edit 被闸掉（edited=0 断言连片失败）。
+        from module.notify import global_edit_gate as _gate
+
+        _gate.reset()
         self._tmpdir = tempfile.TemporaryDirectory()
         init_storage({"storage": {"backend": "file", "file": {"data_dir": self._tmpdir.name}}})
         self.json_idx_path = os.path.join(self._tmpdir.name, "dedupe_index.json")
@@ -910,6 +915,8 @@ class TestForwardCardNaming(unittest.TestCase):
 
     def setUp(self):
         set_language(Language.ZH)
+        from module.notify import global_edit_gate as _gate
+        _gate.reset()
         self._tmpdir = tempfile.TemporaryDirectory()
         init_storage({"storage": {"backend": "file", "file": {"data_dir": self._tmpdir.name}}})
         self.json_idx_path = os.path.join(self._tmpdir.name, "dedupe_index.json")

@@ -57,6 +57,7 @@ WHITELIST_MODULE_FILES: Sequence[str] = (
     "module/filter.py",
     "module/get_chat_history_v2.py",
     "module/language.py",
+    "module/group_caption.py",
     "module/naming.py",
     "module/notify.py",
     "module/pin_status.py",

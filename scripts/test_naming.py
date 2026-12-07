@@ -957,13 +957,13 @@ class TestGapFixesAndHardening(unittest.TestCase):
             out_data = json.loads(plan_json.read_text(encoding="utf-8"))
             self.assertEqual(out_data["stats"]["planned"], 2)
 
-            # Verify default rollback_dir matches persistent path requirement
+            # Verify default rollback_dir follows the env override / /tmp fallback
             parser = rename_bad_names.build_arg_parser()
             parsed_args = parser.parse_args(["--dir", str(chan_dir), "--msgs", str(msgs_file)])
-            self.assertEqual(
-                parsed_args.rollback_dir,
-                "/volume3/henry个人资料本地/.tgdown_rename_logs",
+            expected_default = (
+                os.environ.get("TGDOWN_RENAME_ROLLBACK_DIR") or "/tmp/tgdown_rename_logs"
             )
+            self.assertEqual(parsed_args.rollback_dir, expected_default)
 
 
 if __name__ == "__main__":

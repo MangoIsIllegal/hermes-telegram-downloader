@@ -38,7 +38,7 @@ _VIDEO_EXTS: Set[str] = {".mp4", ".mkv", ".mov", ".avi", ".webm", ".m4v"}
 # Backward-compatible alias
 _MP4_EXTS = _VIDEO_EXTS
 _SIDECAR_SUFFIXES = ("-poster.jpg", ".nfo")
-_DEFAULT_ROLLBACK_DIR = "/volume3/henry个人资料本地/.tgdown_rename_logs"
+_DEFAULT_ROLLBACK_DIR = os.environ.get("TGDOWN_RENAME_ROLLBACK_DIR") or "/tmp/tgdown_rename_logs"
 
 _NAMING_KNOWN_KEYS = frozenset(
     {
