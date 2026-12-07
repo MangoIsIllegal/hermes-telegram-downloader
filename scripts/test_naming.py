@@ -457,5 +457,514 @@ class TestRenameBadNamesPlanMatches(unittest.TestCase):
             self.assertFalse(naming.is_bad_name("《任意门》 EP7 (2).mp4"))
 
 
+class TestUpgradedBadNameRules(unittest.TestCase):
+    """Verify §6.2 R01-R12 positive/negative cases, Base64 guard, Layer 2, and §7.3 tests."""
+
+    def test_trailing_dots_and_numeric_variants(self):
+        # §7.3 #1: R02 + Step 0 trailing dots
+        bad_cases = [
+            "11334..mp4",
+            "2136..mp4",
+            "106810..mp4",
+            "(19).mp4",
+            "1 (13).mp4",
+            "0317 (1)(1).mp4",
+            "1760598020811.mp4",
+            "-173587904_456239857.mp4",
+            "1_1766126713266.mp4",
+            "5_6064405337035774715.mp4",
+            "__76827.mp4",
+            "[12].mp4",
+            "【99】.mp4",
+        ]
+        for sample in bad_cases:
+            with self.subTest(sample=sample):
+                self.assertTrue(naming.is_bad_name(sample), f"Expected bad: {sample!r}")
+
+        # Negative cases for R02
+        self.assertFalse(naming.is_bad_name("2024年度精选合集.mp4"))
+        self.assertFalse(naming.is_bad_name("12345_Midnight_Walk.mp4"))
+
+    def test_camera_rule_end_anchor_no_false_positive(self):
+        # §7.3 #2: R03 end anchor releases 3 legacy false positives and catches new exports
+        good_cases = [
+            "video_2024-03-25_12-32-55云曦.mp4",
+            "video_2024-03-25_12-33-千仞雪11.mp4",
+            "video_2024-03-25_云曦12-33-33.mp4",
+        ]
+        for sample in good_cases:
+            with self.subTest(good=sample):
+                self.assertFalse(naming.is_bad_name(sample), f"Must NOT flag: {sample!r}")
+
+        bad_cases = [
+            "document_6296318817807114027.mp4",
+            "60090_20703_IMG_8849.MP4",
+            "509. 3. VID_20241103_212659_523 (1).mp4",
+            "_VID_20241109_002448_297_mp4_mov「1920x1080,15分55秒,957_98MB」.mp4",
+            "video_1280x709_6010216632310308749.mp4",
+            "mmexport1712345678901.mp4",
+            "wx_camera_1712345678901.mp4",
+            "screenrecord_20250101_120000.mp4",
+        ]
+        for sample in bad_cases:
+            with self.subTest(bad=sample):
+                self.assertTrue(naming.is_bad_name(sample), f"Expected bad: {sample!r}")
+
+    def test_hash_vs_camelcase_english_no_false_positive(self):
+        # §7.3 #3 + all 7 legacy Rule 8 false positives released
+        good_cases = [
+            "47HoteenFuckedAROOMMAEforHERSNAPCHAShortversionLitteReisin.mp4",
+            "50OHDAMNStepsisterFuckedStepBroAndgotCrempieShesdispesed.mp4",
+            "51Cssmtecnthndeithmytightpussygirgetcrempied.mp4",
+            "52BoggerDrnkHisMikinRetitionReisintkesspicythinginhermouth.mp4",
+            "RiskyPubicMsturbtionAndStretchMyAssReisinOutdoor.mp4",
+            "WILDSexOnNUDEBEACHReisinVction.mp4",
+            "BlackedRawHopeHeavmp4.mp4",
+            "OnlyPing_1080p.mp4",
+            "HunnyBunny_2024.mp4",
+            "404HotFound.mp4",
+            "JeshByJesh240320mp4.mp4",
+            "2023_05_11_I_Wanted_Dream_Girl.mp4",
+        ]
+        for sample in good_cases:
+            with self.subTest(good=sample):
+                self.assertFalse(naming.is_bad_name(sample), f"Must NOT flag: {sample!r}")
+
+        bad_cases = [
+            "7653c7bb8b50.mp4",
+            "0gyme41d9g4i55m5k9fwz_source.mp4",
+            "M7_8026_90d3.mp4",
+            "M7_22528_9fda.mp4",
+            "9CxX1-4B7NQBbKU8.mp4",
+            "28 2f382ed8-e597-46d9-9552-a1d5046f2f4a.mp4",
+            "8ba001b9-e87b-4cf6-a81b-5b5703d3ecca_0.mp4",
+            "5debaaac_fa20-2026-0816.mp4",
+            "__295aa.mp4",
+            "15_4e189260a1b2c3d4e5f60718293a4b5c.mp4",
+            "d6fe0f541c85784fb10acd4151550622_d6fe0f541c85784fb10acd4151550622.mp4",
+        ]
+        for sample in bad_cases:
+            with self.subTest(bad=sample):
+                self.assertTrue(naming.is_bad_name(sample), f"Expected bad: {sample!r}")
+
+    def test_base64_random_id_guard_eight_cases(self):
+        # §6.2 note: 4 positive + 4 negative exact vectors
+        must_hit = [
+            "0IYf1WmUcWqUfu",
+            "9CxX1-4B7NQBbKU8",
+            "LCPShPESCiI92S",
+            "fWMQA6rUcqCAARSn",
+        ]
+        must_miss = [
+            "OnlyPing_1080p",
+            "HunnyBunny_2024",
+            "404HotFound",
+            "JeshByJesh240320mp4",
+        ]
+        for s in must_hit:
+            with self.subTest(hit=s):
+                self.assertTrue(naming._is_random_base64_id(s))
+                self.assertTrue(naming.is_bad_name(f"{s}.mp4"))
+        for s in must_miss:
+            with self.subTest(miss=s):
+                self.assertFalse(naming._is_random_base64_id(s))
+                self.assertFalse(naming.is_bad_name(f"{s}.mp4"))
+
+    def test_multiformat_dates_and_timecodes(self):
+        # §7.3 #4: R01 / R06 / R09
+        bad_cases = [
+            "2026.01.09.mp4",
+            "1 2022-06-01__1.mp4",
+            "25 2022-11-28_None_1.mp4",
+            "2023-08-08_at_21-25_id_545330885956743168.mp4",
+            "2025-09-21 22-38-58.mp4",
+            "20251226-221057_000000.mp4",
+            "VaM 2022-09-09 13-51-16.mp4",
+            "Day 4.mp4",
+            "1月.mp4",
+            "1月2.mp4",
+            "1月19日_(3).mp4",
+            "4月20日2.mp4",
+            "2024年11月25日.mp4",
+            "2025.04.04 😋😋😋.mp4",
+            "(2)-00.00.00.267-00.05.13.167.mp4",
+            "1080P_8000K_382189142.mp4",
+            "1080P_8000K_342254971_-00.00.03.167-00.16.43.346.mp4",
+            "1080p-00.00.03.100-00.05.33.067.mp4",
+            "191-1080.mp4",
+        ]
+        for sample in bad_cases:
+            with self.subTest(sample=sample):
+                self.assertTrue(naming.is_bad_name(sample), f"Expected bad: {sample!r}")
+
+        # Negative cases for R01 / R06 / R09
+        self.assertFalse(naming.is_bad_name("2026-01-09 东京夜景漫步.mp4"))
+        self.assertFalse(naming.is_bad_name("11月25日 闺蜜派对.mp4"))
+        self.assertFalse(naming.is_bad_name("Sunset_Beach_1080p.mp4"))
+
+    def test_channel_watermark_vs_titled_prefix(self):
+        # §7.3 #5: R05 & R07 positive vs negative
+        bad_cases = [
+            "@newyearst6 [24-01-2020 - 14-02-2025] (79).mp4",
+            "gc2048.com-(1).mp4",
+            "www.98T.la@ (2).mp4",
+            "[TG@MarioBase]2.mp4",
+            "TG@vamanimeXhelloVenus 4.mp4",
+            "@aa3837-Telegram-@ciyuanbb-@guoqihua.mp4",
+            "www.acgwg.com.mp4",
+            "tg@msgget123_video_1001799652960_40919.mp4",
+            "65328_tg@msgget123_video_1001799652960_65327.mp4",
+            "Telegram(@sheshewu).mp4",
+            "2024.05.30（@pdd68868）.mp4",
+        ]
+        for sample in bad_cases:
+            with self.subTest(bad=sample):
+                self.assertTrue(naming.is_bad_name(sample), f"Expected bad: {sample!r}")
+
+        good_cases = [
+            "www.98T.la@一对一钢琴家教的性爱教学4K版4P1V.mp4",
+            "TG@ssck999_26_06_08_Husband_Away_on_Business.mp4",
+            "#ME1787-www.98T.la@4354322WillPayCash-SummerBrooks-1080.mp4",
+            "@kittyxkumschooluniformcosplayvstentacles(4K60帧).mp4",
+        ]
+        for sample in good_cases:
+            with self.subTest(good=sample):
+                self.assertFalse(naming.is_bad_name(sample), f"Must NOT flag: {sample!r}")
+
+    def test_cjk_generic_episode_vs_titled_prefix(self):
+        # §7.3 #6: R10 positive vs negative
+        bad_cases = [
+            "第一集.mp4",
+            "第三集_2.mp4",
+            "第11集.mp4",
+            "16期.mp4",
+            "205 无名009.mp4",
+            "完整版tg.mp4",
+            "AI合集5月22日.mp4",
+            "第一集完整版11111111111.mp4",
+        ]
+        for sample in bad_cases:
+            with self.subTest(bad=sample):
+                self.assertTrue(naming.is_bad_name(sample), f"Expected bad: {sample!r}")
+
+        good_cases = [
+            "中文字幕tushy_23_04_09_kelly_collins.mp4",
+            "A-39.01.雷电影.mp4",
+            "新金瓶梅第一集.mp4",
+        ]
+        for sample in good_cases:
+            with self.subTest(good=sample):
+                self.assertFalse(naming.is_bad_name(sample), f"Must NOT flag: {sample!r}")
+
+    def test_short_code_and_placeholder_words(self):
+        # §7.3 #7: R11 & R12 positive vs negative
+        bad_cases = [
+            "（new）_ (3).mp4",
+            "mp4_ (63).mp4",
+            "V-004.mp4",
+            "G1008.mp4",
+            "OF (11).mp4",
+            "v1 (39).mp4",
+            "V.mp4",
+            "251012j.mp4",
+            "0Z.mp4",
+            "TG.mp4",
+            "compressP (1).mp4",
+            "preview-00-1.mp4",
+            "S-C-Full.mp4",
+            "x_video (1).mp4",
+            "OnlyFans+d1.mp4",
+            "🔥🔥🔥.mp4",
+        ]
+        for sample in bad_cases:
+            with self.subTest(bad=sample):
+                self.assertTrue(naming.is_bad_name(sample), f"Expected bad: {sample!r}")
+
+        self.assertFalse(naming.is_bad_name("New_York_Night_Tour.mp4"))
+        self.assertFalse(naming.is_bad_name("V2_Cyberpunk_Story.mp4"))
+
+    def test_unicode_math_bold_and_multilingual_protection(self):
+        # §7.3 #8: NFKC math bold + Cyrillic / Hangul / Japanese Kana protection
+        good_cases = [
+            "𝗛𝗮𝗽𝗽𝘆_𝗘𝗻𝗱𝗶𝗻𝗴_𝗦𝗹𝗲𝗲𝗽𝗼𝘃𝗲𝗿_𝘄𝗶𝘁𝗵_𝗛𝗶𝗺𝗲_🙈💞.mp4",
+            "𝗙𝗿𝗲𝗲_𝗨𝘀𝗲_𝗣𝗿𝗶𝗻𝗰𝗲𝘀𝘀.mp4",
+            "2023_08_10_Трахнулась_с_парнем_моей_лучшей_подруги_у_нее_дома.mp4",
+            "No_2104_25_09_14_얼굴_완전_공개_미녀_풀_영상‼️.mp4",
+            "フェラ.mp4",
+            "[251213] 【H컵 미녀와 놀았습니다】②.mp4",
+        ]
+        for sample in good_cases:
+            with self.subTest(sample=sample):
+                self.assertFalse(naming.is_bad_name(sample), f"Must protect multilingual: {sample!r}")
+
+    def test_allow_patterns_and_semantic_check_toggle(self):
+        # §7.3 #9: allow_patterns whitelist + semantic_check switch
+        # Default (semantic_check=True, no allow_patterns): L2 catches short/gibberish/codes
+        self.assertTrue(naming.is_bad_name("ME!ME!ME!.mp4"))
+        self.assertTrue(naming.is_bad_name("#MJ1626-FC2-880652-C.mp4"))
+        self.assertTrue(naming.is_bad_name("wweYUf11IWR.mp4"))
+        self.assertTrue(naming.is_bad_name("女14.mp4"))
+
+        # With allow_patterns: whitelisted items pass
+        cfg_allow = naming.NamingConfig(
+            allow_patterns=[r"^ME!ME!ME!$", r"(?:^|[-_\s])FC2[-_]?\d{3,}"]
+        )
+        self.assertFalse(naming.is_bad_name("ME!ME!ME!.mp4", cfg_allow))
+        self.assertFalse(naming.is_bad_name("#MJ1626-FC2-880652-C.mp4", cfg_allow))
+        self.assertTrue(naming.is_bad_name("wweYUf11IWR.mp4", cfg_allow))
+
+        # With semantic_check=False: only Layer 1 runs (L2-only items pass, L1 items still caught)
+        cfg_l1_only = naming.NamingConfig(semantic_check=False)
+        self.assertFalse(naming.is_bad_name("ME!ME!ME!.mp4", cfg_l1_only))
+        self.assertFalse(naming.is_bad_name("女14.mp4", cfg_l1_only))
+        self.assertTrue(naming.is_bad_name("11334..mp4", cfg_l1_only))
+        self.assertTrue(naming.is_bad_name("0IYf1WmUcWqUfu.mp4", cfg_l1_only))
+
+
+class TestGapFixesAndHardening(unittest.TestCase):
+    """Verify all 8 protection gaps from §5 and §7.3 #10-#14."""
+
+    def test_derive_title_emoji_and_url_in_book_and_tags(self):
+        # §7.3 #10 & §5 Gap 1
+        self.assertEqual(naming.derive_title("#《🔥🔥🔥》"), "")
+        self.assertEqual(naming.derive_display_name("11月25日(5)", "#《🔥🔥🔥》"), "11月25日(5)")
+        self.assertEqual(naming.derive_title("#🔥🔥🔥 #3D动漫"), "")
+        self.assertEqual(naming.derive_title("#★ #VAM"), "")
+
+        cleaned_book = naming.derive_title("#《🔥测试 https://t.me/ad @bot》 EP1")
+        self.assertEqual(cleaned_book, "《测试》 EP1")
+        self.assertNotIn("🔥", cleaned_book)
+        self.assertNotIn("http", cleaned_book)
+        self.assertNotIn("@bot", cleaned_book)
+
+    def test_derive_title_labeled_ad_and_short_guard(self):
+        # §7.3 #11 & §5 Gap 2 + Gap 3 idempotency guard
+        self.assertEqual(
+            naming.derive_display_name("11月25日(5)", "标题：登录官网尽享超清免费观看更多精彩视频"),
+            "11月25日(5)",
+        )
+        self.assertEqual(
+            naming.derive_display_name("11月25日(5)", "标题：A"),
+            "11月25日(5)",
+        )
+        self.assertEqual(
+            naming.derive_display_name(
+                "11月25日(5)",
+                "作品名称：星际迷航 登录官网www.abc.com 更多精彩内容",
+            ),
+            "星际迷航",
+        )
+        # §5 Gap 3: idempotency guard rejects bad derived names
+        self.assertEqual(naming.derive_display_name("11月25日(5)", "2024-11-25"), "11月25日(5)")
+        self.assertEqual(naming.derive_display_name("11月25日(5)", "🔥🔥 A - B 🔥🔥"), "11月25日(5)")
+        self.assertEqual(naming.derive_display_name("11月25日(5)", "#《11月26日_(3)》"), "11月25日(5)")
+
+    def test_derive_title_multiline_fallback_and_pipe_right(self):
+        # §7.3 #12 & §5 Gap 5
+        cap_multiline = "#VAM #3D动漫\n云曦与千仞雪的秘密故事"
+        self.assertEqual(naming.derive_title(cap_multiline), "云曦与千仞雪的秘密故事")
+
+        cap_pipe = "🔥官方精选 | 真正的好作品标题名称"
+        self.assertEqual(naming.derive_title(cap_pipe), "真正的好作品标题名称")
+
+        cap_en_ad = "Join VIP channel now click link below free"
+        self.assertEqual(naming.derive_title(cap_en_ad), "")
+        self.assertEqual(naming.derive_display_name("11月25日(5)", cap_en_ad), "11月25日(5)")
+
+    def test_sanitize_utf8_byte_limit_and_win_reserved(self):
+        # §7.3 #13 & §5 Gap 4 + Gap 6
+        long_cn = "《" + "测试超长中文作品标题" * 9 + "》"  # 92 chars, 276 UTF-8 bytes
+        res = naming.sanitize(long_cn, max_len=80, max_bytes=180)
+        self.assertTrue(res)
+        self.assertLessEqual(len(res), 80)
+        self.assertLessEqual(len(res.encode("utf-8")), 180)
+        self.assertEqual(res.count("《"), res.count("》"))
+
+        # Trailing unclosed parenthesis stripped cleanly after truncation
+        long_paren = "这是一个非常完整的中文作品主标题名称用来验证截断后括号配对" + "（" + "附带极长的补充描述说明文字" * 5 + "）"
+        res_p = naming.sanitize(long_paren, max_len=80, max_bytes=180)
+        self.assertLessEqual(len(res_p.encode("utf-8")), 180)
+        self.assertEqual(res_p.count("（"), res_p.count("）"))
+
+        # Windows / SMB reserved device names rejected
+        for reserved in ("CON", "con", "NUL", "PRN", "AUX", "COM1", "LPT9", "CON.txt"):
+            with self.subTest(reserved=reserved):
+                self.assertEqual(naming.sanitize(reserved), "")
+        self.assertEqual(naming.derive_display_name("11月25日(5)", "标题：CON"), "11月25日(5)")
+
+        # Pure emoji/symbols rejected by sanitize
+        self.assertEqual(naming.sanitize("🔥🔥🔥"), "")
+        self.assertEqual(naming.sanitize("《🔥🔥🔥》"), "")
+        self.assertEqual(naming.sanitize("★☆●"), "")
+
+    def test_per_chat_exact_regex_and_new_config_fields(self):
+        # §5 Gap 8 & NamingConfig.from_dict backward/forward compatibility
+        cfg = naming.NamingConfig.from_dict(
+            {
+                "enabled": True,
+                "max_len": 80,
+                "max_bytes": 160,
+                "semantic_check": True,
+                "strip_emoji": True,
+                "allow_patterns": [r"^ME!ME!ME!$"],
+                "per_chat": [
+                    {"match_exact": "欧美", "enabled": False},
+                    {"match_regex": r"^3d$", "semantic_check": False},
+                ],
+            }
+        )
+        self.assertEqual(cfg.max_bytes, 160)
+        self.assertTrue(cfg.semantic_check)
+        self.assertTrue(cfg.strip_emoji)
+        self.assertEqual(cfg.allow_patterns, [r"^ME!ME!ME!$"])
+
+        # match_exact="欧美" only matches "欧美", NOT "欧美精品资源"
+        eff_eu = naming.resolve_chat_config(cfg, chat_title="欧美")
+        eff_eu_sub = naming.resolve_chat_config(cfg, chat_title="欧美精品资源")
+        self.assertFalse(eff_eu.enabled)
+        self.assertTrue(eff_eu_sub.enabled)
+
+        # match_regex="^3d$" overrides semantic_check
+        eff_3d = naming.resolve_chat_config(cfg, chat_title="3d")
+        self.assertFalse(eff_3d.semantic_check)
+
+    def test_rename_bad_names_mov_and_config_loading(self):
+        # §7.3 #14 & §5 Gap 7: .MOV support, YAML config loading, --limit, byte-budget dedup
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            chan_dir = tmp_path / "欧美精品资源"
+            chan_dir.mkdir()
+            (chan_dir / "IMG_0807.MOV").write_bytes(b"m" * 1024)
+            (chan_dir / "11334..mp4").write_bytes(b"n" * 2048)
+            (chan_dir / "2136..mp4").write_bytes(b"p" * 2048)
+            (chan_dir / "ME!ME!ME!.mp4").write_bytes(b"q" * 512)
+
+            cfg_file = tmp_path / "config.yaml"
+            cfg_file.write_text(
+                "\n".join(
+                    [
+                        "naming:",
+                        "  enabled: true",
+                        "  max_len: 80",
+                        "  max_bytes: 120",
+                        "  semantic_check: true",
+                        "  allow_patterns:",
+                        "    - '^ME!ME!ME!$'",
+                        "  per_chat:",
+                        "    - match: '欧美精品资源'",
+                        "      strip_tags: ['频道定制标签']",
+                    ]
+                ),
+                encoding="utf-8",
+            )
+
+            loaded_cfg = rename_bad_names.load_naming_config(str(cfg_file))
+            self.assertEqual(loaded_cfg.max_bytes, 120)
+            self.assertEqual(loaded_cfg.allow_patterns, ["^ME!ME!ME!$"])
+
+            # Verify stdlib minimal YAML fallback parser as well
+            fallback_dict = rename_bad_names._minimal_yaml_load(cfg_file.read_text(encoding="utf-8"))
+            fallback_cfg = naming.NamingConfig.from_dict(fallback_dict["naming"])
+            self.assertEqual(fallback_cfg.max_bytes, 120)
+            self.assertEqual(fallback_cfg.allow_patterns, ["^ME!ME!ME!$"])
+
+            msgs = [
+                {
+                    "id": 1,
+                    "date": 1700000100,
+                    "cap": "标题：高清实拍城市夜景记录",
+                    "fname": "IMG_0807.MOV",
+                    "size": 1024,
+                    "dur": 45,
+                    "type": "video",
+                },
+                {
+                    "id": 2,
+                    "date": 1700000200,
+                    "cap": "标题：" + "非常长的中文系列剧集名称测试字节限制" * 4,
+                    "fname": "11334..mp4",
+                    "size": 2048,
+                    "dur": 60,
+                    "type": "video",
+                },
+                {
+                    "id": 3,
+                    "date": 1700000300,
+                    "cap": "标题：" + "非常长的中文系列剧集名称测试字节限制" * 4,
+                    "fname": "2136..mp4",
+                    "size": 2048,
+                    "dur": 60,
+                    "type": "video",
+                },
+                {
+                    "id": 4,
+                    "date": 1700000400,
+                    "cap": "标题：不应被改名",
+                    "fname": "ME!ME!ME!.mp4",
+                    "size": 512,
+                    "dur": 30,
+                    "type": "video",
+                },
+            ]
+
+            entries, existing = rename_bad_names.scan_directory(str(chan_dir))
+            plan = rename_bad_names.plan_matches(
+                entries,
+                msgs,
+                loaded_cfg,
+                chat_title="欧美精品资源",
+                duration_probe=lambda e: 45.0 if e.ext.lower() == ".mov" else 60.0,
+                existing_names=existing,
+            )
+            # ME!ME!ME!.mp4 whitelisted -> 3 candidates (IMG_0807.MOV, 11334..mp4, 2136..mp4)
+            self.assertEqual(plan["stats"]["candidates"], 3)
+            self.assertEqual(plan["stats"]["planned"], 3)
+            by_src = {item["src_name"]: item for item in plan["planned"]}
+            self.assertEqual(by_src["IMG_0807.MOV"]["dst_name"], "高清实拍城市夜景记录.MOV")
+            # Dedup suffix respects max_bytes=120
+            for item in plan["planned"]:
+                self.assertLessEqual(len(item["dst_stem"].encode("utf-8")), 120)
+                self.assertFalse(naming.is_bad_name(item["dst_stem"], loaded_cfg))
+
+            # Verify --limit caps planned count
+            plan_lim = rename_bad_names.plan_matches(
+                entries,
+                msgs,
+                loaded_cfg,
+                chat_title="欧美精品资源",
+                duration_probe=lambda e: 45.0 if e.ext.lower() == ".mov" else 60.0,
+                existing_names=existing,
+                limit=2,
+            )
+            self.assertEqual(plan_lim["stats"]["planned"], 2)
+
+            # Verify CLI --rollback-dir default and --config integration (dry-run)
+            msgs_file = tmp_path / "msgs.json"
+            msgs_file.write_text(json.dumps(msgs, ensure_ascii=False), encoding="utf-8")
+            plan_json = tmp_path / "plan.json"
+            rc = rename_bad_names.main(
+                [
+                    "--dir", str(chan_dir),
+                    "--msgs", str(msgs_file),
+                    "--config", str(cfg_file),
+                    "--limit", "2",
+                    "--dry-run",
+                    "--ffprobe", "__nonexistent_ffprobe_for_test__",
+                    "--plan-out", str(plan_json),
+                ]
+            )
+            self.assertEqual(rc, 0)
+            out_data = json.loads(plan_json.read_text(encoding="utf-8"))
+            self.assertEqual(out_data["stats"]["planned"], 2)
+
+            # Verify default rollback_dir matches persistent path requirement
+            parser = rename_bad_names.build_arg_parser()
+            parsed_args = parser.parse_args(["--dir", str(chan_dir), "--msgs", str(msgs_file)])
+            self.assertEqual(
+                parsed_args.rollback_dir,
+                "/volume3/henry个人资料本地/.tgdown_rename_logs",
+            )
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
