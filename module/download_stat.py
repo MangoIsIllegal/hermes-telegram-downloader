@@ -31,6 +31,7 @@ from module.app import TaskNode
 from module.runtime import runtime
 from module.storage import get_storage
 from module.storage.base import safe_int
+from module.throttle import global_throttle_state
 from utils.format import format_byte
 
 
@@ -64,17 +65,6 @@ _chat_titles: dict = {}  # chat_id (str) -> chat_title in-memory mirror
 _task_heartbeat: dict = {}      # composite_key -> last heartbeat timestamp
 _task_id_heartbeat: dict = {}   # str(task_id) -> last heartbeat timestamp
 _TASK_HEARTBEAT_TIMEOUT = 300
-
-# 静默限速检测状态机 (WebUI 横幅 + TG 告警)
-_throttle_state: dict = {
-    "since": 0.0,
-    "notified": False,
-    "last_active_time": 0.0,
-    "recovery_since": 0.0,
-}
-_SLOW_THRESHOLD_BPS = 200 * 1024   # 200 KB/s
-_SLOW_SUSTAIN_SEC = 120            # 持续 120 秒触发
-_SLOW_CLEAR_SUSTAIN_SEC = 15       # 速度恢复持续 15 秒才解除
 
 
 def _norm_id(v) -> str:
@@ -123,6 +113,7 @@ def mark_task_cancelled(*keys):
         for key in keys:
             if key is not None and str(key) != "":
                 _cancelled_tasks[str(key)] = now
+    global_throttle_state.unregister_task(*keys)
 
 
 def clear_cancelled_task(*keys):
@@ -133,49 +124,40 @@ def clear_cancelled_task(*keys):
                 _cancelled_tasks.pop(str(key), None)
 
 
+def prune_stale_cancelled(since_ts, *keys):
+    """Drop cancellation markers older than since_ts for the given keys.
+
+    A successfully claimed task proves these keys refer to a live instance;
+    markers stamped before the claim belong to a previous (already deleted)
+    instance — e.g. the message was cancelled long ago and is now being
+    re-downloaded as a new task. Keeping them would abort the fresh task at
+    handoff or kill it mid-download (update_download_status cancel check).
+    Markers created *after* since_ts (real delete during fetch) survive.
+    """
+    if not since_ts:
+        return
+    with _sync_lock:
+        for key in keys:
+            if key is None or str(key) == "":
+                continue
+            ts = _cancelled_tasks.get(str(key))
+            if ts is not None and ts < since_ts:
+                _cancelled_tasks.pop(str(key), None)
+
+
 def has_active_download() -> bool:
-    """是否存在真实在跑的下载任务（非暂停/非取消，0<已下<总量）。"""
+    """O(1) check: 是否存在真实在跑的下载任务（非暂停/非取消/非占位）。"""
     try:
-        with _sync_lock:
-            now = time.time()
-            for _cid, _msgs in _download_result.items():
-                for _mid, _val in _msgs.items():
-                    _total = _val.get("total_size", 0)
-                    _down = _val.get("down_byte", 0)
-                    if _total > 0 and 0 < _down < _total:
-                        _ckey = f"{_cid}_{_mid}"
-                        _tid = str(_val.get("task_id", ""))
-                        if _ckey in _paused_tasks or (_tid and _tid in _paused_tasks):
-                            continue
-                        _c_ts = _cancelled_tasks.get(_ckey)
-                        if _c_ts is not None and (now - _c_ts) <= _CANCELLED_TASK_TTL:
-                            continue
-                        if _tid:
-                            _t_ts = _cancelled_tasks.get(_tid)
-                            if _t_ts is not None and (now - _t_ts) <= _CANCELLED_TASK_TTL:
-                                continue
-                        return True
+        return global_throttle_state.has_active_tasks(
+            global_paused=(_download_state == DownloadState.StopDownload)
+        )
     except Exception:
         return False
-    return False
-
-
-def _maybe_reset_throttle_if_idle():
-    """无活跃下载任务时清空静默限速状态机（10-25）。"""
-    with _sync_lock:
-        if not _throttle_state["notified"] and _throttle_state["since"] == 0:
-            return
-        if has_active_download():
-            return
-        _throttle_state["notified"] = False
-        _throttle_state["since"] = 0.0
-        _throttle_state["recovery_since"] = 0.0
 
 
 def get_throttle_snapshot() -> dict:
-    """Thread-safe snapshot of silent-throttle UI state."""
-    with _sync_lock:
-        return dict(_throttle_state)
+    """O(1) thread-safe snapshot of global silent-throttle V2 state."""
+    return global_throttle_state.get_snapshot()
 
 
 def get_download_result() -> dict:
@@ -236,7 +218,7 @@ def ensure_placeholder(
             "progress": 0,
             "file_name": "获取文件信息中...",
             "start_time": now,
-            "end_time": 0,
+            "end_time": now,
             "download_speed": 0,
             "each_second_total_download": 0,
             "task_id": task_id,
@@ -245,7 +227,14 @@ def ensure_placeholder(
             "source_chat_id": source_chat_id or chat_id,
             "source_message_id": source_message_id or msg_id,
         }
-        return True
+    global_throttle_state.register_active_task(
+        f"{cid}_{mid}",
+        task_id=task_id,
+        total_size=1,
+        initial_offset=0,
+        now=now,
+    )
+    return True
 
 
 def clear_completed_downloads() -> int:
@@ -263,25 +252,11 @@ def clear_completed_downloads() -> int:
 
 
 def get_total_download_speed() -> int:
-    """get total download speed — sum of all active (non-paused, non-completed, non-stale) task speeds."""
-    now = time.time()
-    total = 0
-    with _sync_lock:
-        for chat_id, messages in _download_result.items():
-            for msg_id, value in messages.items():
-                total_size = value.get("total_size", 0)
-                if total_size > 0 and value.get("down_byte", 0) >= total_size:
-                    continue
-                composite_key = f"{chat_id}_{msg_id}"
-                tid = str(value.get("task_id", ""))
-                if composite_key in _paused_tasks or (tid and tid in _paused_tasks):
-                    continue
-                speed = value.get("download_speed", 0)
-                last_update = value.get("end_time", 0)
-                if speed > 0 and (now - last_update) > 3.0:
-                    speed = 0
-                total += int(speed)
-    return total
+    """O(1) recent global download speed (bytes/sec) from the global byte ring buffer."""
+    return global_throttle_state.get_recent_speed_bps(
+        window_sec=10,
+        global_paused=(_download_state == DownloadState.StopDownload),
+    )
 
 
 def get_download_state() -> DownloadState:
@@ -362,16 +337,12 @@ def get_task_heartbeat_age_for_task(
     return max(0.0, time.time() - latest_ts)
 
 
-def _reset_throttle_state():
-    """清空静默限速状态机（10-27）。"""
-    with _sync_lock:
-        _throttle_state["notified"] = False
-        _throttle_state["since"] = 0.0
-        _throttle_state["recovery_since"] = 0.0
-
-
 def pause_task(task_id) -> bool:
-    """Pause a specific download task by task_id and immediately zero its speed."""
+    """Pause a specific download task by task_id and immediately zero its speed.
+
+    V2: Pausing marks the task paused in GlobalThrottleState without clearing
+    global THROTTLED state (retained across idle_grace_sec).
+    """
     task_id_str = str(task_id)
     extra_keys = set()
     with _sync_lock:
@@ -395,9 +366,7 @@ def pause_task(task_id) -> bool:
                         if value.get("task_id"):
                             extra_keys.add(str(value["task_id"]))
         _paused_tasks.update(extra_keys)
-        _throttle_state["notified"] = False
-        _throttle_state["since"] = 0.0
-        _throttle_state["recovery_since"] = 0.0
+    global_throttle_state.mark_task_paused(task_id_str, *extra_keys)
     try:
         get_storage().pause_task(task_id_str)
     except Exception as e:
@@ -406,7 +375,11 @@ def pause_task(task_id) -> bool:
 
 
 def resume_task(task_id) -> bool:
-    """Resume a specific download task by task_id."""
+    """Resume a specific download task by task_id.
+
+    V2: Resuming refreshes the task's warmup timer (resumed_at = now) without
+    clearing global THROTTLED state.
+    """
     task_id_str = str(task_id)
     alias_keys = {task_id_str}
     try:
@@ -425,6 +398,7 @@ def resume_task(task_id) -> bool:
         pass
 
     removed_mem = False
+    linked_keys = set(alias_keys)
     with _sync_lock:
         for k in alias_keys:
             if k in _paused_tasks:
@@ -436,22 +410,23 @@ def resume_task(task_id) -> bool:
                 composite_key = f"{chat_id}_{msg_id}"
                 val_tid = str(value.get("task_id", ""))
                 if composite_key in alias_keys or (val_tid and val_tid in alias_keys):
+                    linked_keys.add(composite_key)
+                    if val_tid:
+                        linked_keys.add(val_tid)
                     if composite_key in _paused_tasks:
                         _paused_tasks.discard(composite_key)
                         removed_mem = True
                     if val_tid and val_tid in _paused_tasks:
                         _paused_tasks.discard(val_tid)
                         removed_mem = True
-        if removed_mem:
-            _throttle_state["notified"] = False
-            _throttle_state["since"] = 0.0
-            _throttle_state["recovery_since"] = 0.0
 
     removed_store = False
     try:
         removed_store = get_storage().resume_task(task_id_str)
     except Exception as e:
         logger.warning(f"Failed to persist resume_task({task_id_str}): {e}")
+    if removed_mem or removed_store:
+        global_throttle_state.mark_task_resumed(*linked_keys)
     return removed_mem or removed_store
 
 
@@ -503,10 +478,26 @@ def delete_task(
                     break
             if found_mem:
                 break
+    if found_mem:
+        global_throttle_state.unregister_task(task_id_str)
 
     deleted_rec = get_storage().delete_task(task_id_str, allowed_statuses=allowed_statuses)
     if deleted_rec is not None and (allowed is None or bool(allowed & {"pending", "fetching", "downloading", "interrupted"})):
+        unreg_keys = [task_id_str]
         with _sync_lock:
+            if deleted_rec.status in ("pending", "fetching", "downloading"):
+                now = time.time()
+                _prune_cancelled_tasks_locked(now)
+                _cancelled_tasks[task_id_str] = now
+                if deleted_rec.composite_key:
+                    _cancelled_tasks[deleted_rec.composite_key] = now
+                    unreg_keys.append(deleted_rec.composite_key)
+                if deleted_rec.effective_task_id is not None:
+                    _cancelled_tasks[str(deleted_rec.effective_task_id)] = now
+                    unreg_keys.append(str(deleted_rec.effective_task_id))
+                if deleted_rec.display_id:
+                    _cancelled_tasks[str(deleted_rec.display_id)] = now
+                    unreg_keys.append(str(deleted_rec.display_id))
             _paused_tasks.discard(task_id_str)
             if deleted_rec.composite_key:
                 _paused_tasks.discard(deleted_rec.composite_key)
@@ -514,6 +505,7 @@ def delete_task(
                 _paused_tasks.discard(str(deleted_rec.effective_task_id))
             if deleted_rec.display_id:
                 _paused_tasks.discard(str(deleted_rec.display_id))
+        global_throttle_state.unregister_task(*unreg_keys)
     deleted_store = deleted_rec is not None
     return found_mem or deleted_store
 
@@ -533,6 +525,7 @@ def delete_download_result_entry(chat_id, msg_id) -> bool:
             if not _download_result[cid]:
                 del _download_result[cid]
             found = True
+    global_throttle_state.unregister_task(f"{cid}_{mid}")
     if was_complete:
         get_storage().delete_completed_by_chat_msg(chat_id, msg_id)
     return found
@@ -548,6 +541,8 @@ def add_failed_download(
     source_link="",
     from_user_id="",
     internal_task_id=None,
+    reply_message_id=0,
+    reply_chat_id="",
 ):
     """Record a failed download via active storage backend.
 
@@ -560,6 +555,11 @@ def add_failed_download(
         cid_int = 0
     mid_int = safe_int(msg_id)
     db_task_id = safe_int(internal_task_id) if internal_task_id is not None else safe_int(task_id)
+    kwargs = {}
+    if reply_message_id:
+        kwargs["reply_message_id"] = reply_message_id
+    if reply_chat_id not in (None, "", 0):
+        kwargs["reply_chat_id"] = reply_chat_id
     get_storage().mark_failed(
         task_id=db_task_id,
         chat_id=cid_int,
@@ -570,6 +570,7 @@ def add_failed_download(
         total_size=int(total_size or 0),
         source_link=source_link or "",
         from_user_id=from_user_id or "",
+        **kwargs,
     )
 
 
@@ -661,13 +662,30 @@ def batch_delete_tasks(
     )
     if deleted_records and (allowed is None or bool(allowed & {"pending", "fetching", "downloading", "interrupted"})):
         with _sync_lock:
+            now_del = time.time()
+            _prune_cancelled_tasks_locked(now_del)
             for rec in deleted_records:
+                if rec.status in ("pending", "fetching", "downloading"):
+                    if rec.composite_key:
+                        _cancelled_tasks[rec.composite_key] = now_del
+                    if rec.effective_task_id is not None:
+                        _cancelled_tasks[str(rec.effective_task_id)] = now_del
+                    if rec.display_id:
+                        _cancelled_tasks[str(rec.display_id)] = now_del
                 if rec.composite_key:
                     _paused_tasks.discard(rec.composite_key)
                 if rec.effective_task_id is not None:
                     _paused_tasks.discard(str(rec.effective_task_id))
                 if rec.display_id:
                     _paused_tasks.discard(str(rec.display_id))
+    if deleted_mem > 0 or deleted_records:
+        unreg = list(task_id_set)
+        for rec in deleted_records:
+            if rec.composite_key:
+                unreg.append(rec.composite_key)
+            if rec.effective_task_id is not None:
+                unreg.append(str(rec.effective_task_id))
+        global_throttle_state.unregister_task(*unreg)
     deleted_store = len(deleted_records)
     return max(deleted_mem, deleted_store)
 
@@ -721,6 +739,9 @@ def record_completed_download(
             if not chat_title:
                 chat_title = _chat_titles.get(cid, "")
 
+    # Unregister from active throttle tracking (never clears global THROTTLED state)
+    global_throttle_state.unregister_task(f"{cid}_{mid}", task_id)
+
     try:
         get_storage().mark_completed(
             task_id,
@@ -764,31 +785,38 @@ async def update_download_status(
 
     # Check if this task has been cancelled (deleted from UI)
     if is_task_cancelled(composite_key) or is_task_cancelled(node.task_id):
+        global_throttle_state.unregister_task(composite_key, node.task_id)
         client.stop_transmission()
         return
 
     # Check if this individual task is paused (O(1) in-memory mirror)
-    while is_task_paused(composite_key) or is_task_paused(node.task_id):
-        if node.is_stop_transmission or is_task_cancelled(composite_key) or is_task_cancelled(node.task_id):
-            client.stop_transmission()
-            return
-        await asyncio.sleep(1)
-        touch_task_heartbeat(composite_key, task_id=node.task_id)
-        _maybe_reset_throttle_if_idle()
+    if is_task_paused(composite_key) or is_task_paused(node.task_id):
+        global_throttle_state.mark_task_paused(composite_key, node.task_id)
+        while is_task_paused(composite_key) or is_task_paused(node.task_id):
+            if node.is_stop_transmission or is_task_cancelled(composite_key) or is_task_cancelled(node.task_id):
+                global_throttle_state.unregister_task(composite_key, node.task_id)
+                client.stop_transmission()
+                return
+            await asyncio.sleep(1)
+            touch_task_heartbeat(composite_key, task_id=node.task_id)
+        cur_time = time.time()
+        global_throttle_state.mark_task_resumed(composite_key, node.task_id, now=cur_time)
 
-    while get_download_state() == DownloadState.StopDownload:
-        if node.is_stop_transmission or is_task_cancelled(composite_key) or is_task_cancelled(node.task_id):
-            client.stop_transmission()
-            return
-        await asyncio.sleep(1)
-        touch_task_heartbeat(composite_key, task_id=node.task_id)
-        _maybe_reset_throttle_if_idle()
+    if get_download_state() == DownloadState.StopDownload:
+        while get_download_state() == DownloadState.StopDownload:
+            if node.is_stop_transmission or is_task_cancelled(composite_key) or is_task_cancelled(node.task_id):
+                global_throttle_state.unregister_task(composite_key, node.task_id)
+                client.stop_transmission()
+                return
+            await asyncio.sleep(1)
+            touch_task_heartbeat(composite_key, task_id=node.task_id)
+        cur_time = time.time()
+        global_throttle_state.mark_task_resumed(composite_key, node.task_id, now=cur_time)
 
     touch_task_heartbeat(composite_key, task_id=node.task_id)
     runtime.record_progress(cur_time)
 
     _placeholder_resolved = False
-    _throttle_action = None  # None / "notify" / "clear"
 
     with _sync_lock:
         if not _download_result.get(cid):
@@ -808,14 +836,21 @@ async def update_download_status(
             entry = existing
             last_download_byte = entry["down_byte"]
             last_time = entry["end_time"]
+            if last_time <= 0:
+                last_time = entry.get("start_time") or cur_time
             download_speed = entry["download_speed"]
             each_second_total_download = entry["each_second_total_download"]
-            end_time = entry["end_time"]
+            end_time = last_time
 
             _prev_total = entry.get("total_size", 0)
             _placeholder_resolved = _prev_total <= 1 and total_size > 1
 
-            each_second_total_download += max(0, down_byte - last_download_byte)
+            if last_download_byte == 0 and down_byte > 2 * 1024 * 1024:
+                # Resume offset alignment: do not inject multi-MB temp offset as 1s speed spike
+                delta_display = 0
+            else:
+                delta_display = max(0, down_byte - last_download_byte)
+            each_second_total_download += delta_display
 
             if cur_time - last_time >= 1.0:
                 download_speed = int(each_second_total_download / (cur_time - last_time))
@@ -840,7 +875,8 @@ async def update_download_status(
                 entry["end_time"] = cur_time
                 entry["download_speed"] = 0
         else:
-            each_second_total_download = down_byte
+            is_resume_offset = down_byte > 2 * 1024 * 1024
+            each_second_total_download = 0 if is_resume_offset else down_byte
             _progress = round(down_byte / total_size * 100, 1) if total_size > 0 else 0
             _download_result[cid][mid] = {
                 "down_byte": down_byte,
@@ -849,7 +885,7 @@ async def update_download_status(
                 "file_name": file_name,
                 "start_time": start_time,
                 "end_time": cur_time,
-                "download_speed": down_byte / max(cur_time - start_time, 0.001),
+                "download_speed": 0 if is_resume_offset else (down_byte / max(cur_time - start_time, 0.001)),
                 "each_second_total_download": each_second_total_download,
                 "task_id": node.task_id,
                 "task_id_display": getattr(node, "task_id_display", ""),
@@ -860,37 +896,21 @@ async def update_download_status(
             if down_byte >= total_size and total_size > 0:
                 _download_result[cid][mid]["download_speed"] = 0
 
-        # === 静默限速检测（锁内只设 flag，锁外发通知）===
-        _throttle_state["last_active_time"] = cur_time
-        dl_entry = _download_result.get(cid, {}).get(mid)
-        if dl_entry:
-            cur_speed = dl_entry.get("download_speed", 0)
-            dl_total = dl_entry.get("total_size", 0)
-            dl_down = dl_entry.get("down_byte", 0)
-            if dl_total > 0 and 0 < dl_down < dl_total:
-                if cur_speed < _SLOW_THRESHOLD_BPS:
-                    _throttle_state["recovery_since"] = 0.0
-                    if _throttle_state["since"] == 0:
-                        _throttle_state["since"] = cur_time
-                    elif (
-                        cur_time - _throttle_state["since"] >= _SLOW_SUSTAIN_SEC
-                        and not _throttle_state["notified"]
-                    ):
-                        _throttle_state["notified"] = True
-                        _throttle_action = "notify"
-                else:
-                    if _throttle_state["notified"]:
-                        if _throttle_state["recovery_since"] == 0:
-                            _throttle_state["recovery_since"] = cur_time
-                        elif cur_time - _throttle_state["recovery_since"] >= _SLOW_CLEAR_SUSTAIN_SEC:
-                            _throttle_action = "clear"
-                            _throttle_state["since"] = 0.0
-                            _throttle_state["notified"] = False
-                            _throttle_state["recovery_since"] = 0.0
-                    else:
-                        _throttle_state["since"] = 0.0
-                        _throttle_state["notified"] = False
-                        _throttle_state["recovery_since"] = 0.0
+        # 记录真实文件名供单文件任务卡（含后续取消/完成态）展示
+        if file_name and file_name != "获取文件信息中...":
+            node.current_file_name = file_name
+
+    # V2: O(1) 全局字节累加与活跃登记（绝不在回调内做限速判定、发通知或扫全表）
+    target_chat = getattr(node, "reply_chat_id", 0) or getattr(node, "from_user_id", 0)
+    global_throttle_state.record_bytes(
+        composite_key,
+        down_byte,
+        total_size,
+        task_id=node.task_id,
+        now=cur_time,
+        bot=node.bot,
+        chat_id=target_chat,
+    )
 
     # When placeholder resolves to real file metadata, update storage once (fetching -> downloading)
     if _placeholder_resolved and getattr(node, "task_id", None):
@@ -903,63 +923,17 @@ async def update_download_status(
         except Exception as e:
             logger.warning(f"Failed to mark_downloading for task {node.task_id}: {e}")
 
-    # === 静默限速通知（锁外发送，避免 await 阻塞锁）===
-    if _throttle_action == "notify" and node.bot and getattr(node, "from_user_id", ""):
-        try:
-            runtime.inc_conn_errors(3)
-            asyncio.create_task(runtime.maybe_reconnect_client())
-        except Exception:
-            pass
-        try:
-            await node.bot.send_message(
-                int(node.from_user_id),
-                "🐌 TG 下载疑似被限速\n"
-                f"任务: {getattr(node, 'task_id_display', str(node.task_id))}\n"
-                f"文件: {os.path.basename(file_name)}\n"
-                f"速度持续低于 {format_byte(_SLOW_THRESHOLD_BPS)}/s 达 {_SLOW_SUSTAIN_SEC} 秒",
-            )
-        except Exception:
-            pass
-    elif _throttle_action == "clear" and node.bot and getattr(node, "from_user_id", ""):
-        try:
-            await node.bot.send_message(
-                int(node.from_user_id),
-                "✅ TG 限速已解除\n"
-                f"任务: {getattr(node, 'task_id_display', str(node.task_id))}\n"
-                "下载速度恢复正常",
-            )
-        except Exception:
-            pass
-
-    if _placeholder_resolved and node.bot:
-        node.last_progress_pct = -1
-        from module.pyrogram_extension import report_bot_status
-        await report_bot_status(node.bot, node, immediate_reply=True)
-
-    if node.bot and not node.initial_progress_reported and down_byte > 0:
-        node.initial_progress_reported = True
-        from module.pyrogram_extension import report_bot_status
-        await report_bot_status(node.bot, node)
-
-    elif node.bot and node.initial_progress_reported and down_byte > 0:
-        from module.pyrogram_extension import report_bot_status
-        total = 0
-        weighted = 0
-        with _sync_lock:
-            dl_result = _download_result.get(cid, {})
-            for _v in dl_result.values():
-                if str(_v.get("task_id")) == str(node.task_id):
-                    ts = _v.get("total_size", 0)
-                    if ts > 0:
-                        total += ts
-                        weighted += _v.get("down_byte", 0)
-        if total > 0:
-            pct = int(weighted / total * 100)
-            bucket = (pct // 20) * 20
-            prev = (node.last_progress_pct // 20) * 20 if node.last_progress_pct >= 0 else -1
-            if bucket != prev:
-                node.last_progress_pct = pct
-                await report_bot_status(node.bot, node)
+    # 进度更新统一交由 TaskNotifier 节流控制（禁止外部改写 last_progress_pct 或误传 immediate_reply=True）
+    if node.bot:
+        from module.notify import task_notifier
+        if _placeholder_resolved:
+            await task_notifier.on_progress(node, force=True)
+        elif down_byte > 0:
+            if not node.initial_progress_reported:
+                node.initial_progress_reported = True
+                await task_notifier.on_progress(node, force=True)
+            else:
+                await task_notifier.on_progress(node)
 
 
 def save_downloads():

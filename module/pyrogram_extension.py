@@ -41,17 +41,18 @@ from module.app import (
 from module.download_stat import (
     _norm_id,
     get_download_result,
-    snapshot_download_result,
-    snapshot_failed_downloads,
 )
-from module.language import Language, _t
+from module.notify import (
+    FailedItem,
+    build_source_link,
+    humanize_error,
+    task_notifier,
+    throttle_notifier,
+)
 from module.patches.pyrogram_patches import HookClient, HookSession
 from module.send_media_group_v2 import cache_media, send_media_group_v2
 from utils.format import (
-    create_progress_bar,
     extract_info_from_link,
-    format_byte,
-    truncate_filename,
 )
 from utils.meta_data import MetaData
 
@@ -288,6 +289,7 @@ async def upload_telegram_chat(
     # upload telegram
     if node.upload_telegram_chat_id:
         if download_status is DownloadStatus.SkipDownload and message.media:
+            node.stat_forward(ForwardStatus.SkipForward)
             if message.media_group_id:
                 await proc_cache_forward(client, node, message, True, app)
             return
@@ -332,26 +334,59 @@ async def upload_telegram_chat_message(
 ) -> ForwardStatus:
     """See upload telegram_chat"""
     forward_status = ForwardStatus.FailedForward
+    last_error = ""
     max_attempts = 3
-    for _ in range(1, max_attempts + 1):
-        try:
-            forward_status = await _upload_telegram_chat_message(
-                client, upload_user, app, node, message, file_name
+    msg_id = getattr(message, "id", None)
+    try:
+        for _ in range(1, max_attempts + 1):
+            try:
+                forward_status = await _upload_telegram_chat_message(
+                    client, upload_user, app, node, message, file_name
+                )
+                break
+            except pyrogram.errors.exceptions.flood_420.FloodWait as wait_err:
+                set_flood_wait(wait_err.value, f"upload FloodWait {wait_err.value}s (msg {message.id})")
+                if node and node.bot:
+                    target_uid = getattr(node, "reply_chat_id", 0) or getattr(node, "from_user_id", 0)
+                    if target_uid:
+                        await throttle_notifier.notify_flood_wait(
+                            node.bot,
+                            target_uid,
+                            wait_err.value,
+                        )
+                await asyncio.sleep(wait_err.value * 2)
+                last_error = f"FloodWait {wait_err.value}s"
+                logger.warning(
+                    "Upload Message[{}]: FlowWait {}", message.id, wait_err.value
+                )
+            except Exception as e:
+                last_error = str(e)
+                logger.exception(f"Upload file {file_name} error: {e}")
+                forward_status = ForwardStatus.FailedForward
+                break
+    finally:
+        if node is not None and msg_id is not None:
+            node.upload_stat_dict.pop(msg_id, None)
+
+    if forward_status == ForwardStatus.FailedForward and message is not None:
+        # P2: 补记转发/上传失败的 msg_id 与归一化原因，便于转发部分失败展示明细
+        chat_obj = getattr(message, "chat", None)
+        username = getattr(chat_obj, "username", "") if chat_obj else ""
+        src_cid = getattr(chat_obj, "id", None) if chat_obj else getattr(node, "chat_id", 0)
+        src_link = build_source_link(src_cid, getattr(message, "id", 0), username=username or "")
+        node.forward_failed_items.append(
+            FailedItem(
+                msg_id=str(getattr(message, "id", "")),
+                file_name=file_name or "",
+                error_message=humanize_error(last_error or "转发失败", max_len=60),
+                source_link=src_link,
             )
-            break
-        except pyrogram.errors.exceptions.flood_420.FloodWait as wait_err:
-            _unified_flood_wait["until"] = time.time() + wait_err.value + 5
-            _unified_flood_wait["reason"] = f"upload FloodWait {wait_err.value}s (msg {message.id})"
-            await asyncio.sleep(wait_err.value * 2)
-            logger.warning(
-                "Upload Message[{}]: FlowWait {}", message.id, wait_err.value
-            )
-        except Exception as e:
-            logger.exception(f"Upload file {file_name} error: {e}")
-            return ForwardStatus.FailedForward
+        )
 
     if forward_status != ForwardStatus.CacheForward:
         node.stat_forward(forward_status)
+        if node.bot:
+            await task_notifier.on_progress(node)
     return forward_status
 
 
@@ -877,6 +912,8 @@ async def forward_multi_media(
         except Exception as e:
             logger.exception(f"{e}")
         finally:
+            if node is not None:
+                node.upload_stat_dict.pop(message.id, None)
             if file_name and message.video and media_obj.thumb:
                 os.remove(str(media_obj.thumb))
 
@@ -1039,22 +1076,82 @@ async def report_bot_forward_status(
     await report_bot_status(client, node)
 
 
-_report_lock = asyncio.Lock()
-
-# Unified FloodWait cooldown shared across edit_message, download_media,
-# upload, and pending consumer. Any handler that catches FloodWait updates
-# this so all other components know to pause.
+# Authoritative FloodWait 420 cooldown shared across download_media, upload, and pending
+# consumer. ONLY official Telegram 420 FloodWait/FloodPremiumWait may write to this dict.
 _unified_flood_wait = {"until": 0.0, "reason": ""}
+
+# Independent network/proxy backoff & consecutive timeout tracker (NEVER pollutes _unified_flood_wait)
+_network_backoff = {
+    "until": 0.0,
+    "reason": "",
+    "consecutive_timeouts": 0,
+    "last_timeout_at": 0.0,
+}
+
+
+def set_flood_wait(wait_seconds: float, reason: str = "") -> float:
+    """Record an authoritative Telegram 420 FloodWait/FloodPremiumWait cooldown."""
+    now = time.time()
+    new_until = now + max(1.0, float(wait_seconds)) + 5.0
+    if new_until >= _unified_flood_wait.get("until", 0.0):
+        _unified_flood_wait["until"] = new_until
+        if reason:
+            _unified_flood_wait["reason"] = reason
+    elif reason and not _unified_flood_wait.get("reason"):
+        _unified_flood_wait["reason"] = reason
+    return _unified_flood_wait["until"]
 
 
 def is_flood_wait_active() -> bool:
-    """Check if global FloodWait cooldown is active."""
+    """Check if authoritative global FloodWait 420 cooldown is active."""
     return time.time() < _unified_flood_wait["until"]
 
 
 def get_flood_wait_remaining() -> float:
-    """Get remaining seconds of FloodWait cooldown (0 if expired)."""
+    """Get remaining seconds of authoritative FloodWait 420 cooldown (0 if expired)."""
     return max(0.0, _unified_flood_wait["until"] - time.time())
+
+
+def set_network_backoff(backoff_seconds: float, reason: str = "") -> float:
+    """Record a transient network/proxy backoff without polluting _unified_flood_wait."""
+    now = time.time()
+    new_until = now + max(1.0, float(backoff_seconds))
+    if new_until >= _network_backoff.get("until", 0.0):
+        _network_backoff["until"] = new_until
+        if reason:
+            _network_backoff["reason"] = reason
+    return _network_backoff["until"]
+
+
+def is_network_backoff_active() -> bool:
+    """Check if transient network/proxy backoff is active."""
+    return time.time() < _network_backoff["until"]
+
+
+def get_network_backoff_remaining() -> float:
+    """Get remaining seconds of transient network/proxy backoff."""
+    return max(0.0, _network_backoff["until"] - time.time())
+
+
+def record_timeout_error(reason: str = "", *, window_sec: float = 180.0, now: Optional[float] = None) -> int:
+    """Track consecutive timeout errors within ``window_sec`` and return current count."""
+    ts_now = time.time() if now is None else float(now)
+    last_ts = float(_network_backoff.get("last_timeout_at", 0.0) or 0.0)
+    if last_ts > 0.0 and (ts_now - last_ts) <= window_sec:
+        count = int(_network_backoff.get("consecutive_timeouts", 0) or 0) + 1
+    else:
+        count = 1
+    _network_backoff["consecutive_timeouts"] = count
+    _network_backoff["last_timeout_at"] = ts_now
+    if reason:
+        _network_backoff["reason"] = reason
+    return count
+
+
+def reset_timeout_errors() -> None:
+    """Reset consecutive timeout counter once downloads succeed/recover."""
+    _network_backoff["consecutive_timeouts"] = 0
+    _network_backoff["last_timeout_at"] = 0.0
 
 
 async def report_bot_status(
@@ -1062,12 +1159,11 @@ async def report_bot_status(
     node: TaskNode,
     immediate_reply=False,
 ):
-    """see _report_bot_status"""
+    """兼容入口：委托统一通知模块 TaskNotifier 刷新任务卡（per-task 锁，无全局阻塞）。"""
     try:
-        async with _report_lock:
-            return await _report_bot_status(client, node, immediate_reply)
+        return await _report_bot_status(client, node, immediate_reply)
     except Exception as e:
-        logger.debug(f"{e}")
+        logger.debug(f"report_bot_status failed: {e}")
 
 
 async def _report_bot_status(
@@ -1075,272 +1171,19 @@ async def _report_bot_status(
     node: TaskNode,
     immediate_reply=False,
 ):
-    """
-    Sends a message with the current status of the download bot.
-
-    Parameters:
-        client (pyrogram.Client): The client instance.
-        node (TaskNode): The download task node.
-        immediate_reply(bool): Immediate reply
-
-    Returns:
-        None
-    """
-    if not node.reply_message_id or not node.bot:
-        return
-
-    if immediate_reply or node.can_reply():
-        if node.upload_telegram_chat_id:
-            node.forward_msg_detail_str = (
-                f"\n🔄 {_t('Forward')}\n"
-                f"├─ 📁 {_t('Total')}: {node.total_forward_task}\n"
-                f"├─ ✅ {_t('Success')}: {node.success_forward_task}\n"
-                f"├─ ❌ {_t('Failed')}: {node.failed_forward_task}\n"
-                f"└─ ⏩ {_t('Skipped')}: {node.skip_forward_task}\n"
-            )
-
-        upload_msg_detail_str: str = ""
-
-        if node.upload_success_count:
-            upload_msg_detail_str = (
-                f"\n☁️ {_t('Upload')}\n"
-                f"└─ ✅ {_t('Success')}: {node.upload_success_count}\n"
-            )
-
-        for idx, value in node.cloud_drive_upload_stat_dict.items():
-            if value.transferred == value.total:
-                continue
-
-            temp_file_name = truncate_filename(os.path.basename(value.file_name), 10)
-            upload_msg_detail_str += (
-                f" ├─ 🆔 {_t('Message ID')}: {idx}\n"
-                f" │   ├─ 📁 : {temp_file_name}\n"
-                f" │   ├─ 📏 : {value.total}\n"
-                f" │   ├─ ⏫ : {value.speed}\n"
-                f" │   └─ 📊 : ["
-                f'{create_progress_bar(int(value.percentage.split("%")[0]))}]'
-                f" ({value.percentage})%\n"
-            )
-
-        download_result_str = ""
-        download_result = snapshot_download_result()
-        norm_chat_id = _norm_id(node.chat_id)
-        if norm_chat_id in download_result:
-            messages = download_result[norm_chat_id]
-            for idx, value in messages.items():
-                task_id = str(value["task_id"])
-                task_id_display = str(value.get("task_id_display", ""))
-                my_tid = str(node.task_id)
-                my_display = str(node.task_id_display)
-                if (task_id != my_tid and task_id != my_display and task_id_display != my_tid and task_id_display != my_display) or value["down_byte"] == value["total_size"]:
-                    continue
-
-                temp_file_name = os.path.basename(value["file_name"])
-                progress = (
-                    int(value["down_byte"] / value["total_size"] * 100)
-                    if value["total_size"] > 0
-                    else 0
-                )
-                download_result_str += (
-                    f" ├─ 🆔 {_t('Message ID')}: {idx}\n"
-                    f" │   ├─ 📁 : {temp_file_name}\n"
-                    f" │   ├─ 📏 : {format_byte(value['total_size'])}\n"
-                    f" │   ├─ ⏬ : {format_byte(value['download_speed'])}/s\n"
-                    f" │   └─ 📊 : [{create_progress_bar(progress)}]"
-                    f" ({progress}%)\n"
-                )
-
-            if download_result_str:
-                download_result_str = (
-                    f"\n📥 {_t('Download Progresses')}:\n" + download_result_str
-                )
-
-        upload_result_str = ""
-        for idx, value in node.upload_stat_dict.items():
-            if value.total_size == value.upload_size:
-                continue
-
-            temp_file_name = truncate_filename(os.path.basename(value.file_name), 10)
-            progress = (
-                int(value.upload_size / value.total_size * 100)
-                if value.total_size > 0
-                else 0
-            )
-            upload_result_str += (
-                f" ├─ 🆔 {_t('Message ID')}: {idx}\n"
-                f" │   ├─ 📁 : {temp_file_name}\n"
-                f" │   ├─ 📏 : {format_byte(value.total_size)}\n"
-                f" │   ├─ ⏫ : {format_byte(value.upload_speed)}/s\n"
-                f" │   └─ 📊 : [{create_progress_bar(progress)}]"
-                f" ({progress}%)\n"
-            )
-
-        if upload_result_str:
-            upload_result_str = f"\n📤 {_t('Upload Progresses')}:\n" + upload_result_str
-
-        # Build completed files list
-        completed_files_str = ""
-        failed_files_str = ""
-        if norm_chat_id in download_result:
-            for idx, value in download_result[norm_chat_id].items():
-                task_id = value.get("task_id", "")
-                if str(task_id) == str(node.task_id) and value["down_byte"] == value["total_size"]:
-                    fname = os.path.basename(value["file_name"])
-                    fsize = format_byte(value["total_size"])
-                    completed_files_str += f"  • {fname} ({fsize})\n"
-        # Build failed files list with error reasons (from _failed_downloads)
-        failed_snapshot = snapshot_failed_downloads() if node.failed_download_task > 0 else []
-        if node.failed_download_task > 0:
-            try:
-                for f in failed_snapshot:
-                    f_task_id = str(f.get("task_id", ""))
-                    if f_task_id == str(node.task_id) or f_task_id == str(node.task_id_display):
-                        fname = os.path.basename(f.get("file_name", ""))
-                        if not fname:
-                            fname = f"(msg_id: {f.get('msg_id', '?')})"
-                        err = f.get("error_message", "未知错误")
-                        src_link = f.get("source_link", "")
-                        if src_link:
-                            failed_files_str += f"  • {fname}\n    原因: {err}\n    链接: {src_link}\n"
-                        else:
-                            failed_files_str += f"  • {fname}\n    原因: {err}\n"
-            except Exception as e:
-                logger.warning(f"Failed to read failed download data for status report: {e}")
-            if failed_files_str:
-                failed_files_str = f"\n❌ {_t('Failed')}:\n" + failed_files_str
-        if completed_files_str:
-            completed_files_str = f"\n📄 {_t('Files')}:\n" + completed_files_str
-
-        # Re-count from _download_result for accuracy (avoids counter race conditions)
-        actual_total = 0
-        actual_success = 0
-        actual_failed = 0
-        if norm_chat_id in download_result:
-            for mid, val in download_result[norm_chat_id].items():
-                if str(val.get("task_id", "")) == str(node.task_id):
-                    actual_total += 1
-                    if val["down_byte"] == val["total_size"] and val["total_size"] > 0:
-                        actual_success += 1
-                    # 未完成的不算 skipped — 可能是正在下载或恢复中
-        if node.failed_download_task > 0:
-            try:
-                for f in failed_snapshot:
-                    f_tid = str(f.get("task_id", ""))
-                    if f_tid == str(node.task_id) or f_tid == str(node.task_id_display):
-                        actual_failed += 1
-            except Exception as e:
-                logger.warning(f"Failed to get failed downloads for re-count: {e}")
-        if immediate_reply and (actual_total > 0 or actual_failed > 0):
-            # actual_total counts entries in _download_result, actual_failed counts
-            # entries in failed list. These can overlap (a failed file is in both),
-            # so don't add them — use the larger of the two, or node.total_task.
-            display_total = max(actual_total, actual_failed)
-            display_success = actual_success
-            display_failed = actual_failed
-            display_skipped = node.skip_download_task  # 用 node 计数器，不从 _download_result 推断
-        else:
-            display_total = node.total_download_task
-            display_success = node.success_download_task
-            display_failed = node.failed_download_task
-            display_skipped = node.skip_download_task
-
-        new_msg_str = (
-            f"`\n"
-            f"🆔 task: {node.task_id_display}\n"
-        )
-        if immediate_reply:
-            # Single-file tasks (limit==1): show only the actual result
-            # Batch tasks: show full stats including 总数
-            is_single = (node.limit == 1 and not node.upload_telegram_chat_id)
-            if is_single:
-                # For single tasks, show only the final result
-                # Priority: failed > skipped > success
-                if display_failed > 0:
-                    new_msg_str += (
-                        f"📥 {_t('Downloading')}\n"
-                        f"└─ ❌ {_t('Failed')}: {display_failed}\n"
-                    )
-                elif display_skipped > 0:
-                    # 文件已存在，跳过下载
-                    new_msg_str += (
-                        f"📥 {_t('Downloading')}\n"
-                        f"└─ ⏩ {_t('Skipped')}: {display_skipped}\n"
-                    )
-                elif display_success > 0:
-                    # 新下载成功
-                    new_msg_str += (
-                        f"📥 {_t('Downloading')}\n"
-                        f"└─ ✅ {_t('Success')}: {display_success}\n"
-                    )
-            else:
-                new_msg_str += (
-                    f"📥 {_t('Downloading')}\n"
-                    f"├─ 📁 {_t('Total')}: {display_total}\n"
-                    f"├─ ✅ {_t('Success')}: {display_success}\n"
-                    f"├─ ❌ {_t('Failed')}: {display_failed}\n"
-                    f"└─ ⏩ {_t('Skipped')}: {display_skipped}\n"
-                )
-        new_msg_str += (
-            f"{node.forward_msg_detail_str}"
-            f"{upload_msg_detail_str}"
-            f"{upload_result_str}"
-            f"{download_result_str}"
-            f"{completed_files_str}"
-            f"{failed_files_str}\n`"
-        )
-        if new_msg_str != node.last_edit_msg:
-            # Compute current progress percentage
-            current_pct = 0
-            if not immediate_reply:
-                total = 0
-                weighted = 0
-                if norm_chat_id in download_result:
-                    for idx, value in download_result[norm_chat_id].items():
-                        tid = str(value.get("task_id", ""))
-                        if tid == str(node.task_id) or tid == str(node.task_id_display):
-                            ts = value.get("total_size", 0)
-                            if ts > 0:
-                                total += ts
-                                weighted += value.get("down_byte", 0)
-                if total > 0:
-                    current_pct = int(weighted / total * 100)
-                bucket = (current_pct // 20) * 20
-                prev_bucket = (node.last_progress_pct // 20) * 20 if node.last_progress_pct >= 0 else -1
-                if bucket == prev_bucket and node.last_progress_pct >= 0:
-                    return
-                node.last_progress_pct = current_pct  # Update here BEFORE edit attempt, so even
-                                                      # if edit fails (FloodWait etc.) we don't
-                                                      # retry the same bucket on next poll
-            try:
-                await asyncio.wait_for(
-                    client.edit_message_text(
-                        node.from_user_id,
-                        node.reply_message_id,
-                        new_msg_str,
-                        parse_mode=pyrogram.enums.ParseMode.MARKDOWN,
-                    ),
-                    timeout=30,
-                )
-                node.last_edit_msg = new_msg_str
-            except asyncio.TimeoutError:
-                logger.warning("edit_message_text timed out after 30s")
-            except pyrogram.errors.exceptions.flood_420.FloodWait as e:
-                wait_seconds = e.value
-                wait_hours = wait_seconds / 3600
-                wait_minutes = (wait_seconds % 3600) / 60
-                node.flood_wait_until = time.time() + wait_seconds
-                _unified_flood_wait["until"] = time.time() + wait_seconds
-                _unified_flood_wait["reason"] = f"edit_message FloodWait {wait_seconds}s"
-                logger.warning(
-                    "FLOOD_WAIT in edit_message: need to wait {:.0f}h {:.0f}m ({} seconds)",
-                    wait_hours, wait_minutes, wait_seconds,
-                )
-            except pyrogram.errors.exceptions.bad_request_400.MessageNotModified:
-                pass
-            except pyrogram.errors.exceptions.bad_request_400.MessageIdInvalid:
-                pass
-            except Exception as e:
-                logger.debug(f"edit_message_text failed: {e}")
+    """委托 module.notify.task_notifier 统一渲染、节流、编辑与终态补偿。"""
+    if node is None:
+        return False
+    if getattr(node, "bot", None) is None and not getattr(node, "reply_message_id", 0):
+        return False
+    eff_bot = getattr(node, "bot", None) or client
+    if eff_bot is None:
+        return False
+    return await task_notifier.refresh_task_card(
+        node,
+        force=bool(immediate_reply),
+        bot=eff_bot,
+    )
 
 
 class _ResizableSemaphore:
@@ -1434,7 +1277,13 @@ async def fetch_message(client: pyrogram.Client, message: pyrogram.types.Message
     )
 
 
-async def retry(func: Callable, args: tuple = (), max_attempts=3, wait_second=15):
+async def retry(
+    func: Callable,
+    args: tuple = (),
+    max_attempts: int = 3,
+    wait_second: int = 15,
+    timeout: Optional[float] = None,
+):
     """
     Asynchronously retries the provided function
     a specified number of times with a specified wait time between retries.
@@ -1445,22 +1294,28 @@ async def retry(func: Callable, args: tuple = (), max_attempts=3, wait_second=15
         Defaults to 3.
     :param wait_second: The wait time in seconds between each retry attempt.
         Defaults to 15.
+    :param timeout: Optional per-attempt timeout in seconds.
 
     :return: The result of the function
     if it succeeds within the maximum number of attempts, otherwise None.
     """
-
-    for _ in range(1, max_attempts + 1):
+    attempts = max(1, int(max_attempts))
+    for attempt in range(1, attempts + 1):
         try:
-            return await func(*args)
+            coro = func(*args)
+            if timeout is not None and timeout > 0:
+                return await asyncio.wait_for(coro, timeout=timeout)
+            return await coro
         except pyrogram.errors.exceptions.flood_420.FloodWait as wait_err:
             logger.warning("bad call retry: FlowWait {}", wait_err.value)
-            await asyncio.sleep(wait_err.value)
+            if attempt < attempts:
+                await asyncio.sleep(wait_err.value)
         except Exception as e:
             logger.exception("Error: {}", e)
-            await asyncio.sleep(wait_second)
+            if attempt < attempts:
+                await asyncio.sleep(wait_second)
 
-    logger.error("Failed after {} attempts", max_attempts)
+    logger.error("Failed after {} attempts", attempts)
     return None
 
 
@@ -1587,6 +1442,7 @@ async def update_cloud_upload_stat(
     Returns:
         None
     """
+    is_new = message_id not in node.cloud_drive_upload_stat_dict
     node.cloud_drive_upload_stat_dict[message_id] = CloudDriveUploadStat(
         file_name=file_name,
         transferred=transferred,
@@ -1595,6 +1451,8 @@ async def update_cloud_upload_stat(
         speed=speed,
         eta=eta,
     )
+    if getattr(node, "bot", None):
+        await task_notifier.on_progress(node, force=is_new)
 
 
 async def update_upload_stat(
@@ -1614,17 +1472,23 @@ async def update_upload_stat(
 
     # TODO(tyh): web control upload stop
 
-    if node.upload_stat_dict.get(message_id):
+    is_new = message_id not in node.upload_stat_dict
+    if not is_new:
         upload_stat = node.upload_stat_dict[message_id]
+        elapsed = cur_time - upload_stat.last_stat_time
+        is_final = total_size > 0 and upload_size >= total_size
 
-        if cur_time - upload_stat.last_stat_time >= 1.0:
-            upload_stat.upload_speed = max(
-                int(
-                    (upload_size - upload_stat.upload_size)
-                    / (cur_time - upload_stat.last_stat_time)
-                ),
-                0,
-            )
+        if elapsed >= 1.0 or is_final:
+            if elapsed > 0:
+                upload_stat.upload_speed = max(
+                    int((upload_size - upload_stat.upload_size) / elapsed),
+                    0,
+                )
+            elif is_final and cur_time > start_time:
+                upload_stat.upload_speed = max(
+                    int(upload_size / (cur_time - start_time)),
+                    0,
+                )
             upload_stat.last_stat_time = cur_time
             upload_stat.upload_size = upload_size
 
@@ -1640,6 +1504,8 @@ async def update_upload_stat(
             upload_speed=upload_size / (duration if duration > 0 else 1),
         )
         node.upload_stat_dict[message_id] = upload_stat
+    if getattr(node, "bot", None):
+        await task_notifier.on_progress(node, force=is_new)
 
 
 # pylint: enable=W0201

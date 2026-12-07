@@ -17,6 +17,9 @@ FROM python:3.11.9-alpine AS runtime
 
 WORKDIR /app
 
+# Runtime timezone data (for TZ=Asia/Shanghai) and CA certificates (for rclone HTTPS)
+RUN apk add --no-cache tzdata ca-certificates
+
 # Copy installed deps from build stage
 COPY --from=build /usr/local/lib/python3.11/site-packages /usr/local/lib/python3.11/site-packages
 

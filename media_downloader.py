@@ -15,9 +15,18 @@ from rich.logging import RichHandler
 
 from module.app import Application, ChatDownloadConfig, DownloadStatus, TaskNode
 from module.bot import start_download_bot, stop_download_bot
+from module.dedupe import (
+    extract_media_candidate,
+    get_dedupe_service,
+    init_dedupe,
+    resolve_candidate_display_name,
+    shutdown_dedupe,
+)
 from module.download_stat import (
+    DownloadState,
     add_failed_download as _add_failed_download,
     clear_cancelled_task,
+    get_download_state,
     has_active_download,
     is_task_cancelled,
     load_downloads,
@@ -29,17 +38,23 @@ from module.download_stat import (
     update_download_status,
 )
 from module.task_store import update_task_progress, update_download_state
+from module.throttle import global_throttle_state
 from module.get_chat_history_v2 import get_chat_history_v2
 from module.language import _t
+from module.naming import derive_display_name, is_bad_name, resolve_chat_config
 from module.patches.pyrogram_patches import HookClient, apply_pyrogram_patches
 from module.pyrogram_extension import (
     _unified_flood_wait,
     fetch_message,
     get_extension,
+    is_flood_wait_active,
     record_download_status,
-    report_bot_download_status,
+    record_timeout_error,
+    reset_timeout_errors,
+    set_flood_wait,
     set_max_concurrent_transmissions,
     set_meta_data,
+    set_network_backoff,
     update_cloud_upload_stat,
     upload_telegram_chat,
 )
@@ -263,6 +278,37 @@ def _is_exist(file_path: str) -> bool:
     return not os.path.isdir(file_path) and os.path.exists(file_path)
 
 
+def _next_non_clobbering_path(file_path: str) -> str:
+    """Generate a non-colliding file path (never overwriting/deleting existing disk files)."""
+    if not file_path or not _is_exist(file_path):
+        return file_path
+    root, ext = os.path.splitext(file_path)
+    for idx in range(2, 1000):
+        cand = f"{root} ({idx}){ext}"
+        if not _is_exist(cand):
+            return cand
+    return f"{root} ({int(time.time())}){ext}"
+
+
+def _build_message_source_link(node: TaskNode, message, message_id: int) -> str:
+    """Build clickable Telegram source link from node or message."""
+    if getattr(node, "source_chat_id", 0) and getattr(node, "source_message_id", 0):
+        source_id = node.source_chat_id
+        link_id = str(source_id)[4:] if str(source_id).startswith("-100") else str(source_id)
+        return f"https://t.me/c/{link_id}/{node.source_message_id}"
+    if message and getattr(message, "chat", None):
+        chat_id_for_link = message.chat.id
+        if getattr(message.chat, "username", None):
+            return f"https://t.me/{message.chat.username}/{message_id}"
+        link_id = (
+            str(chat_id_for_link)[4:]
+            if str(chat_id_for_link).startswith("-100")
+            else str(chat_id_for_link)
+        )
+        return f"https://t.me/c/{link_id}/{message_id}"
+    return ""
+
+
 def _cleanup_temp_file(temp_file_name: str):
     """Remove temp file only if it is empty (0 bytes).
 
@@ -351,6 +397,19 @@ async def _resume_download_from_temp(
     file_id_str = media if isinstance(media, str) else media.file_id
     file_id_obj = FileId.decode(file_id_str)
     real_size = getattr(media, "file_size", 0) or media_size
+
+    # V2: Align resume baseline offset before streaming so existing .temp bytes
+    # are never counted as a fake speed/recovery spike in GlobalThrottleState.
+    try:
+        global_throttle_state.register_active_task(
+            f"{node.chat_id}_{message.id}",
+            task_id=getattr(node, "task_id", ""),
+            total_size=real_size,
+            initial_offset=aligned,
+            explicit_offset=True,
+        )
+    except Exception:
+        pass
 
     with open(real_temp, "r+b") as f:
         f.seek(aligned)
@@ -473,6 +532,7 @@ async def _get_media_meta(
     message: pyrogram.types.Message,
     media_obj: Union[Audio, Document, Photo, Video, VideoNote, Voice],
     _type: str,
+    source_chat_title: str = "",
 ) -> Tuple[str, str, Optional[str]]:
     """Extract file name and file id from media object."""
     mime_type: str = getattr(media_obj, "mime_type", None) or ""
@@ -486,6 +546,10 @@ async def _get_media_meta(
     dirname = validate_title(f"{chat_id}")
     if message.chat and message.chat.title:
         dirname = validate_title(f"{message.chat.title}")
+    elif source_chat_title:
+        dirname = validate_title(f"{source_chat_title}")
+    elif getattr(getattr(message, "forward_from_chat", None), "title", None):
+        dirname = validate_title(f"{message.forward_from_chat.title}")
 
     if message.date:
         datetime_dir_name = message.date.strftime(app.date_format)
@@ -504,7 +568,8 @@ async def _get_media_meta(
         file_name = os.path.join(file_save_path, file_name)
     else:
         file_name = getattr(media_obj, "file_name", None)
-        caption = getattr(message, "caption", None)
+        raw_caption = getattr(message, "caption", None)
+        caption = raw_caption
 
         file_name_suffix = ".unknown"
         if not file_name:
@@ -520,6 +585,7 @@ async def _get_media_meta(
                 )
 
         if caption:
+            app.set_raw_caption_name(chat_id, message.media_group_id, raw_caption)
             caption = validate_title(caption)
             app.set_caption_name(chat_id, message.media_group_id, caption)
         else:
@@ -527,6 +593,37 @@ async def _get_media_meta(
 
         if not file_name and message.photo:
             file_name = f"{message.photo.file_unique_id}"
+
+        naming_cfg = getattr(app, "naming", None)
+        if naming_cfg is not None and _type != "photo":
+            chat_title = (
+                (message.chat.title if getattr(message, "chat", None) and getattr(message.chat, "title", None) else "")
+                or source_chat_title
+                or (
+                    getattr(getattr(message, "forward_from_chat", None), "title", None)
+                    or ""
+                )
+            )
+            eff_naming_cfg = resolve_chat_config(
+                naming_cfg, chat_id=chat_id, chat_title=chat_title
+            )
+            if eff_naming_cfg.enabled and (
+                (file_name and is_bad_name(file_name, eff_naming_cfg))
+                or not file_name
+            ):
+                mgid = getattr(message, "media_group_id", None)
+                group_cap = (
+                    app.get_raw_caption_name(chat_id, mgid)
+                    or app.get_caption_name(chat_id, mgid)
+                )
+                derived = derive_display_name(
+                    file_name,
+                    raw_caption,
+                    group_cap,
+                    eff_naming_cfg,
+                )
+                if derived:
+                    file_name = derived
 
         gen_file_name = (
             app.get_file_name(message.id, file_name, caption) + file_name_suffix
@@ -537,23 +634,50 @@ async def _get_media_meta(
     return truncate_filename(file_name), truncate_filename(temp_file_name), file_format
 
 
+_bg_notify_tasks: set = set()
+
+
+def _spawn_notify_task(loop, coro):
+    """强引用托管后台通知任务，避免 GC 回收未完成协程。"""
+    task = loop.create_task(coro)
+    _bg_notify_tasks.add(task)
+    task.add_done_callback(_bg_notify_tasks.discard)
+    return task
+
+
 def _move_task_to_failed(node, message, error_message):
-    """移任务到失败列表 + 清理 placeholder + 从 bot_tasks.json 删除。"""
+    """移任务到失败列表 + 清理 placeholder + 补发终态失败卡 + 从 bot_tasks.json 删除。"""
     try:
         from module.download_stat import add_failed_download, delete_download_result_entry as _ddre
+        from module.notify import TaskPhase, task_notifier
         from module.task_store import complete_task as _ct
         if node and node.task_id:
-            msg_id = message.id if message else 0
+            msg_id = message.id if message else getattr(node, "source_message_id", 0)
             source_link = ""
             if getattr(node, 'source_chat_id', 0) and getattr(node, 'source_message_id', 0):
                 sid = node.source_chat_id
                 link_id = str(sid)[4:] if str(sid).startswith("-100") else str(sid)
                 source_link = f"https://t.me/c/{link_id}/{node.source_message_id}"
+            elif message and getattr(message, "chat", None):
+                cid_link = message.chat.id
+                if getattr(message.chat, "username", None):
+                    source_link = f"https://t.me/{message.chat.username}/{msg_id}"
+                else:
+                    link_id = str(cid_link)[4:] if str(cid_link).startswith("-100") else str(cid_link)
+                    source_link = f"https://t.me/c/{link_id}/{msg_id}"
+            node.error_summary = error_message or "下载失败"
+            if msg_id:
+                node.download_status[msg_id] = DownloadStatus.FailedDownload
+            if callable(getattr(node, "stat", None)):
+                node.stat(DownloadStatus.FailedDownload)
+            else:
+                node.total_download_task = getattr(node, "total_download_task", 0) + 1
+                node.failed_download_task = getattr(node, "failed_download_task", 0) + 1
             add_failed_download(
                 chat_id=node.chat_id,
                 msg_id=msg_id,
                 task_id=getattr(node, "task_id_display", str(node.task_id)),
-                file_name="",
+                file_name=getattr(node, "current_file_name", "") or "",
                 error_message=error_message,
                 total_size=0,
                 source_link=source_link,
@@ -561,8 +685,41 @@ def _move_task_to_failed(node, message, error_message):
                 internal_task_id=node.task_id,
             )
             _ddre(node.chat_id, msg_id)
-            _ct(node.task_id)
             _watchdog_retry_count.pop(node.task_id, None)
+
+            is_single = (
+                getattr(node, "limit", 0) == 1
+                and not getattr(node, "upload_telegram_chat_id", None)
+            )
+            is_finished = (
+                bool(node.is_finish())
+                if callable(getattr(node, "is_finish", None))
+                else False
+            )
+            is_terminal = is_single or is_finished
+            if is_terminal:
+                _ct(node.task_id)
+
+            # 仅单文件或批量已完成时补发终态卡；多文件未完成时保留活跃态与 [⏹ 停止] 按钮
+            if getattr(node, "bot", None):
+                try:
+                    loop = asyncio.get_running_loop()
+                    if is_terminal:
+                        _spawn_notify_task(
+                            loop,
+                            task_notifier.refresh_task_card(
+                                node,
+                                force=True,
+                                force_phase=TaskPhase.FAILED if is_single else None,
+                            ),
+                        )
+                    else:
+                        _spawn_notify_task(
+                            loop,
+                            task_notifier.refresh_task_card(node, force=False),
+                        )
+                except RuntimeError:
+                    pass
     except Exception:
         pass
 
@@ -596,17 +753,38 @@ async def _reset_task_for_retry(node, message):
     # UI 三处全不可见（1012-198 个案：暂停的任务凭空消失）。
     # 保留条目：requeue 期间显示冻结进度（速度归 0），重挑后回调覆盖。
     # 最终失败路径 _move_task_to_failed 仍会删除条目。
-    # 重置 node 状态
-    node.total_task = 0
-    node.total_download_task = 0
-    node.success_download_task = 0
-    node.failed_download_task = 0
-    node.skip_download_task = 0
-    node.download_status = {}
+    # 重置 node 状态（区分单消息与多消息批量任务，避免清零整批进度）
+    if getattr(node, "limit", 0) == 1:
+        node.total_task = 0
+        node.total_download_task = 0
+        node.success_download_task = 0
+        node.failed_download_task = 0
+        node.skip_download_task = 0
+        node.download_status = {}
+    elif message is not None:
+        node.download_status[message.id] = DownloadStatus.Downloading
     node.last_reply_time = _time.time()
     node.last_edit_msg = ""
     node.last_progress_pct = -1
+    node.last_progress_key = None
+    node.last_card_edit_time = 0.0
+    node.final_notified = False
     node.initial_progress_reported = False
+
+
+async def _requeue_item(message: pyrogram.types.Message, node: TaskNode):
+    """Unified worker requeue helper: backfill _bot._in_queue for single-message tasks
+    so concurrency guard counts the requeued item before active_downloads decrements."""
+    is_single = getattr(node, "limit", 0) == 1
+    if is_single:
+        node.total_task = 1
+    if message is not None:
+        node.download_status[message.id] = DownloadStatus.Downloading
+    node.is_running = True
+    if is_single and node.task_id:
+        from module.bot import _bot
+        _bot._in_queue.add(node.task_id)
+    await queue.put((message, node))
 
 
 async def add_download_task(message: pyrogram.types.Message, node: TaskNode):
@@ -645,9 +823,18 @@ async def save_msg_to_file(app, chat_id: Union[int, str], message: pyrogram.type
 async def download_task(client: pyrogram.Client, message: pyrogram.types.Message, node: TaskNode):
     """Download and Forward media"""
     message_id = message.id if message else getattr(node, "source_message_id", 0)
-    download_status, file_name, error_message = await download_media(
-        client, message, app.media_types, app.file_formats, node
-    )
+    try:
+        download_status, file_name, error_message = await download_media(
+            client, message, app.media_types, app.file_formats, node
+        )
+    finally:
+        try:
+            get_dedupe_service().unregister_inflight(
+                getattr(node, "dedupe_candidate", None),
+                task_id=node.task_id,
+            )
+        except Exception:
+            pass
     # Backfill source_chat_title from cache (populated during download_media)
     if not node.source_chat_title and getattr(node, 'source_chat_id', 0):
         from module.download_stat import get_chat_title as _gct
@@ -656,12 +843,36 @@ async def download_task(client: pyrogram.Client, message: pyrogram.types.Message
             node.source_chat_title = cached
     if app.enable_download_txt and message and message.text and not message.media:
         download_status, file_name = await save_msg_to_file(app, node.chat_id, message)
+    if file_name:
+        node.current_file_name = file_name
+    composite_key = f"{node.chat_id}_{message_id}"
+    was_cancelled = bool(
+        node.is_stop_transmission
+        or is_task_cancelled(composite_key)
+        or is_task_cancelled(node.task_id)
+        or (getattr(node, "task_id_display", "") and is_task_cancelled(node.task_id_display))
+    )
+    if was_cancelled and download_status is not DownloadStatus.SuccessDownload:
+        # 明确区分“手动取消/停止”与“真正跳过”，绝不把取消显示成“跳过”
+        node.is_stop_transmission = True
+        from module.download_stat import delete_download_result_entry as _ddre
+        from module.notify import TaskPhase, task_notifier
+        _ddre(node.chat_id, message_id)
+        if node.bot:
+            try:
+                await task_notifier.refresh_task_card(
+                    node, force=True, force_phase=TaskPhase.CANCELLED
+                )
+            except Exception as e:
+                logger.warning(f"Failed to send cancelled status for task {node.task_id}: {e}")
+        return
     if not node.bot:
         app.set_download_id(node, message_id, download_status)
     node.download_status[message_id] = download_status
     file_size = os.path.getsize(file_name) if file_name else 0
     # Record failed downloads to the failed list for webui display
     if download_status is DownloadStatus.FailedDownload:
+        node.error_summary = error_message or "下载失败"
         # Get task_id_display (format: MMDD-N)
         task_id_display = getattr(node, "task_id_display", "") or str(node.task_id)
         # Build source link from node or message
@@ -689,7 +900,7 @@ async def download_task(client: pyrogram.Client, message: pyrogram.types.Message
             chat_id=node.chat_id,
             msg_id=message_id,
             task_id=task_id_display,
-            file_name=file_name or "",
+            file_name=file_name or getattr(node, "current_file_name", "") or "",
             error_message=error_message or "下载失败",
             total_size=file_size,
             source_link=source_link,
@@ -712,10 +923,76 @@ async def download_task(client: pyrogram.Client, message: pyrogram.types.Message
             total_size=file_size,
             chat_title=getattr(node, "source_chat_title", "") or "",
         )
+        # Phase 1 dedupe indexing: write metadata ONLY (0 hashing, never scans/deletes old files; failures never affect completion)
+        if not getattr(node, "upload_telegram_chat_id", None):
+            try:
+                cand = getattr(node, "dedupe_candidate", None)
+                if cand is None and message is not None:
+                    cand = extract_media_candidate(
+                        message,
+                        app=app,
+                        chat_id=node.chat_id,
+                        chat_title=getattr(node, "source_chat_title", "") or "",
+                        task_id=node.task_id if isinstance(node.task_id, int) else None,
+                        display_id=getattr(node, "task_id_display", "") or "",
+                    )
+                if cand is not None:
+                    get_dedupe_service().record_download_completed(
+                        cand,
+                        save_path=file_name or "",
+                        save_root=app.save_path,
+                        actual_file_size=file_size,
+                        upgrade_of=getattr(node, "dedupe_upgrade_of", None),
+                        match_reason=str((getattr(node, "dedupe_meta", None) or {}).get("match_detail") or ""),
+                    )
+            except Exception as idx_err:
+                logger.warning(f"Dedupe post-download indexing failed (ignored) msg={message_id}: {idx_err}")
+        # V2: Single-file completion clears consecutive timeout counter and only
+        # notifies authoritative FloodWait recovery (NEVER triggers silent-throttle recovery).
+        reset_timeout_errors()
+        if node.bot:
+            try:
+                from module.notify import throttle_notifier
+                target_uid = getattr(node, "reply_chat_id", 0) or getattr(node, "from_user_id", 0)
+                if target_uid:
+                    await throttle_notifier.notify_flood_recovered_if_active(node.bot, target_uid)
+            except Exception:
+                pass
     elif download_status is DownloadStatus.SkipDownload:
         # Remove placeholder from active download list
         from module.download_stat import delete_download_result_entry as _ddre
         _ddre(node.chat_id, message_id)
+        # Persist skipped audit record (never mixed into completed/failed; never deleted by complete_bot_task)
+        if not getattr(node, "upload_telegram_chat_id", None):
+            try:
+                is_single_task = getattr(node, "limit", 0) == 1
+                cand = getattr(node, "dedupe_candidate", None)
+                skip_fname = (
+                    file_name
+                    or getattr(node, "current_file_name", "")
+                    or resolve_candidate_display_name(cand)
+                    or ""
+                )
+                skip_size = file_size or (cand.file_size if cand else 0)
+                source_link = _build_message_source_link(node, message, message_id)
+                get_storage().mark_skipped(
+                    node.task_id if is_single_task else None,
+                    chat_id=node.chat_id,
+                    msg_id=message_id,
+                    display_id=getattr(node, "task_id_display", "") or str(node.task_id),
+                    file_name=skip_fname,
+                    save_path=skip_fname,
+                    total_size=skip_size,
+                    chat_title=getattr(node, "source_chat_title", "") or "",
+                    source_link=source_link,
+                    from_user_id=getattr(node, "from_user_id", "") or "",
+                    skip_reason=getattr(node, "skip_reason", "") or "file_exists",
+                    dedupe_meta=getattr(node, "dedupe_meta", None) or {},
+                    reply_message_id=getattr(node, "reply_message_id", 0) or 0,
+                    reply_chat_id=getattr(node, "reply_chat_id", 0) or 0,
+                )
+            except Exception as skip_err:
+                logger.warning(f"Failed to persist skipped audit record (chat={node.chat_id} msg={message_id}): {skip_err}")
     await upload_telegram_chat(
         client, node.upload_user if node.upload_user else client,
         app, node, message, download_status, file_name,
@@ -724,10 +1001,14 @@ async def download_task(client: pyrogram.Client, message: pyrogram.types.Message
         ui_file_name = file_name
         if app.hide_file_name:
             ui_file_name = f"****{os.path.splitext(file_name)[-1]}"
-        if await app.upload_file(file_name, update_cloud_upload_stat, (node, message_id, ui_file_name)):
-            node.upload_success_count += 1
-    await report_bot_download_status(node.bot, node, download_status, file_size)
-    # Send final status with full stats immediately for single downloads
+        try:
+            if await app.upload_file(file_name, update_cloud_upload_stat, (node, message_id, ui_file_name)):
+                node.upload_success_count += 1
+        finally:
+            node.cloud_drive_upload_stat_dict.pop(message_id, None)
+    node.stat(download_status)
+    node.total_download_byte += file_size
+    # Send final status with full stats immediately when finished, otherwise throttled progress
     if node.bot and node.is_finish() and not node.is_stop_transmission:
         from module.pyrogram_extension import report_bot_status
         try:
@@ -739,6 +1020,44 @@ async def download_task(client: pyrogram.Client, message: pyrogram.types.Message
             _ct(node.task_id)
         except Exception as e:
             logger.warning(f"Failed to complete task {node.task_id}: {e}")
+    elif node.bot:
+        from module.pyrogram_extension import report_bot_status
+        await report_bot_status(node.bot, node)
+
+
+async def _handle_authoritative_flood_wait(
+    wait_seconds: float,
+    reason: str,
+    node: Optional[TaskNode] = None,
+) -> None:
+    """Centralized authoritative 420 FloodWait/FloodPremiumWait handler (V2).
+
+    - Writes ONLY official 420 waits to _unified_flood_wait via set_flood_wait().
+    - Notifies TG globally ONLY when wait_seconds > flood_wait_notify_min_sec (default 30s).
+    """
+    set_flood_wait(wait_seconds, reason)
+    bot_obj = getattr(node, "bot", None) if node is not None else None
+    target_uid = (
+        (getattr(node, "reply_chat_id", 0) or getattr(node, "from_user_id", 0))
+        if node is not None
+        else 0
+    )
+    if bot_obj is None or not target_uid:
+        fb_bot, fb_chat = global_throttle_state.resolve_notify_target(runtime)
+        bot_obj = bot_obj or fb_bot
+        target_uid = target_uid or fb_chat
+    if bot_obj is not None and target_uid:
+        try:
+            from module.notify import throttle_notifier
+
+            await throttle_notifier.notify_flood_wait(
+                bot_obj,
+                target_uid,
+                wait_seconds,
+                min_notify_sec=global_throttle_state.config.flood_wait_notify_min_sec,
+            )
+        except Exception:
+            pass
 
 
 async def _safe_fetch_message(
@@ -748,6 +1067,7 @@ async def _safe_fetch_message(
     composite_key: str = "",
     task_id=None,
     label: str = "",
+    node: Optional[TaskNode] = None,
 ):
     """Safely refresh a Telegram message reference without leaking FloodWait/network errors (M8).
 
@@ -770,8 +1090,11 @@ async def _safe_fetch_message(
     ) as fw:
         wait_val = max(1, int(getattr(fw, "value", 60) or 60))
         capped = min(wait_val, 600)
-        _unified_flood_wait["until"] = time.time() + wait_val + 5
-        _unified_flood_wait["reason"] = f"fetch_message FloodWait {wait_val}s (msg {msg_id})"
+        await _handle_authoritative_flood_wait(
+            wait_val,
+            f"fetch_message FloodWait {wait_val}s (msg {msg_id})",
+            node=node,
+        )
         logger.warning(
             f"Message[{msg_id}] {label}: fetch_message FloodWait {wait_val}s, sleeping {capped}s"
         )
@@ -829,15 +1152,39 @@ async def download_media(
     """Download media from Telegram. Each file retried 3 times with 5s delay.
     Returns: (DownloadStatus, file_name, error_message)
     """
+    try:
+        return await _download_media_impl(client, message, media_types, file_formats, node)
+    finally:
+        try:
+            get_dedupe_service().unregister_inflight(
+                getattr(node, "dedupe_candidate", None),
+                task_id=getattr(node, "task_id", None),
+            )
+        except Exception:
+            pass
+
+
+async def _download_media_impl(
+    client: pyrogram.client.Client,
+    message: pyrogram.types.Message,
+    media_types: List[str],
+    file_formats: dict,
+    node: TaskNode,
+):
     file_name: str = ""
     ui_file_name: str = ""
     task_start_time: float = time.time()
     media_size = 0
     _media = None
+    _matched_media_type = ""
+    _dedupe_candidate = None
+    _inflight_registered = False
     error_message = ""  # Track specific error reason
     message_id = message.id if message else 0
     # 心跳 key：与 update_download_status / worker watchdog 一致
     composite_key = f"{node.chat_id}_{message_id}" if message else ""
+    is_protected_forward = bool(getattr(node, "upload_telegram_chat_id", None))
+    bypass_dedupe = bool(getattr(node, "bypass_dedupe", False))
     # Skip the initial fetch_message — the pending consumer already called
     # get_messages seconds ago, so the file reference is fresh. The extra
     # get_messages call here was causing indefinite blocks when TG rate-limits
@@ -854,23 +1201,99 @@ async def download_media(
             _media = getattr(message, _type, None)
             if _media is None:
                 continue
-            file_name, temp_file_name, file_format = await _get_media_meta(
-                node.chat_id, message, _media, _type
-            )
+            _matched_media_type = _type
+            _src_title = getattr(node, "source_chat_title", "") or ""
+            if _src_title and not getattr(getattr(message, "chat", None), "title", None):
+                try:
+                    file_name, temp_file_name, file_format = await _get_media_meta(
+                        node.chat_id, message, _media, _type, source_chat_title=_src_title
+                    )
+                except TypeError:
+                    file_name, temp_file_name, file_format = await _get_media_meta(
+                        node.chat_id, message, _media, _type
+                    )
+            else:
+                file_name, temp_file_name, file_format = await _get_media_meta(
+                    node.chat_id, message, _media, _type
+                )
             media_size = getattr(_media, "file_size", 0)
             ui_file_name = file_name
             if app.hide_file_name:
                 ui_file_name = f"****{os.path.splitext(file_name)[-1]}"
+            if ui_file_name:
+                node.current_file_name = ui_file_name
 
             if _can_download(_type, file_formats, file_format):
+                # Extract metadata candidate for dedupe precheck & post-download indexing (0 hashing)
+                try:
+                    _dedupe_candidate = extract_media_candidate(
+                        message,
+                        app=app,
+                        chat_id=node.chat_id,
+                        chat_title=getattr(node, "source_chat_title", "") or "",
+                        media_obj=_media,
+                        media_type=_type,
+                        task_id=node.task_id if isinstance(node.task_id, int) else None,
+                        display_id=getattr(node, "task_id_display", "") or "",
+                    )
+                    if _dedupe_candidate is not None and file_name:
+                        try:
+                            _dedupe_candidate.rel_path = os.path.relpath(file_name, app.save_path).replace("\\", "/")
+                        except ValueError:
+                            _dedupe_candidate.rel_path = file_name.replace("\\", "/")
+                    node.dedupe_candidate = _dedupe_candidate
+                except Exception as cand_err:
+                    logger.debug(f"Message[{message_id}]: extract_media_candidate warning: {cand_err}")
+
+                # Unified dedupe precheck fallback (exempt for protected forwards; fail-open on error/timeout)
+                if not is_protected_forward and _dedupe_candidate is not None:
+                    dedupe_svc = get_dedupe_service()
+                    dedupe_res = dedupe_svc.precheck(
+                        _dedupe_candidate,
+                        bypass_dedupe=bypass_dedupe,
+                        is_protected_forward=is_protected_forward,
+                        exclude_task_id=node.task_id,
+                    )
+                    if dedupe_res.should_skip:
+                        node.skip_reason = dedupe_res.reason
+                        node.dedupe_meta = dedupe_res.to_meta_dict()
+                        logger.info(
+                            f"id={message_id} {ui_file_name} dedupe skipped: "
+                            f"reason={dedupe_res.reason} ({dedupe_res.match_detail})"
+                        )
+                        return DownloadStatus.SkipDownload, None, ""
+                    if dedupe_res.shadow_hit or dedupe_res.reason == "upgrade_candidate":
+                        node.dedupe_meta = dedupe_res.to_meta_dict()
+                        node.dedupe_upgrade_of = dedupe_res.upgrade_of
+
                 if _is_exist(file_name):
                     file_size = os.path.getsize(file_name)
                     if media_size > 0 and file_size >= media_size:
-                        logger.info(
-                            f"id={message_id} {ui_file_name} "
-                            f"{_t('already download,download skipped')}."
-                        )
-                        return DownloadStatus.SkipDownload, None, ""
+                        if bypass_dedupe:
+                            file_name = _next_non_clobbering_path(file_name)
+                            ui_file_name = file_name
+                            if app.hide_file_name:
+                                ui_file_name = f"****{os.path.splitext(file_name)[-1]}"
+                            node.current_file_name = ui_file_name
+                            logger.info(
+                                f"id={message_id} bypass_dedupe active; using non-clobbering path {ui_file_name}"
+                            )
+                        else:
+                            logger.info(
+                                f"id={message_id} {ui_file_name} "
+                                f"{_t('already download,download skipped')}."
+                            )
+                            node.skip_reason = "file_exists"
+                            if _dedupe_candidate is not None:
+                                node.dedupe_meta = {
+                                    "action": "skip",
+                                    "reason": "file_exists",
+                                    "reason_label": "文件已存在",
+                                    "force_downloadable": True,
+                                    "current": _dedupe_candidate.to_summary_dict(),
+                                    "matched": None,
+                                }
+                            return DownloadStatus.SkipDownload, None, ""
                     elif file_size > 0:
                         # 先重命名原文件为 .bak，下载成功后再删除备份
                         backup_path = file_name + ".bak"
@@ -881,6 +1304,15 @@ async def download_media(
                             f"{file_size} != {media_size}, {_t('re-downloading')}."
                         )
             else:
+                node.skip_reason = "format_excluded"
+                node.dedupe_meta = {
+                    "action": "skip",
+                    "reason": "format_excluded",
+                    "reason_label": "格式不在下载范围",
+                    "force_downloadable": False,
+                    "current": _dedupe_candidate.to_summary_dict() if _dedupe_candidate else {},
+                    "matched": None,
+                }
                 return DownloadStatus.SkipDownload, None, ""
             break
     except Exception as e:
@@ -892,7 +1324,23 @@ async def download_media(
         return DownloadStatus.SkipDownload, None, ""
     if _media is None:
         logger.warning(f"Message[{message_id}]: no media found in message, skipping download")
+        node.skip_reason = "no_media"
+        node.dedupe_meta = {
+            "action": "skip",
+            "reason": "no_media",
+            "reason_label": "消息无媒体",
+            "force_downloadable": False,
+            "current": {},
+            "matched": None,
+        }
         return DownloadStatus.SkipDownload, None, ""
+    if not is_protected_forward and _dedupe_candidate is not None:
+        get_dedupe_service().register_inflight(
+            _dedupe_candidate,
+            task_id=node.task_id,
+            display_id=getattr(node, "task_id_display", "") or "",
+        )
+        _inflight_registered = True
     # Build source link from message for failed downloads
     source_link = ""
     if message and message.chat:
@@ -994,7 +1442,26 @@ async def download_media(
                         continue
                 except pyrogram.StopTransmission:
                     logger.info(f"Message[{message_id}] {ui_file_name}: resume stopped/cancelled by user")
+                    node.is_stop_transmission = True
                     return DownloadStatus.SkipDownload, None, ""
+                except (
+                    pyrogram.errors.exceptions.flood_420.FloodWait,
+                    pyrogram.errors.FloodPremiumWait,
+                ) as fw_err:
+                    _raw_fw = max(1, int(getattr(fw_err, "value", 60) or 60))
+                    _fw = min(_raw_fw + 5, 3600)
+                    logger.warning(
+                        f"Message[{message_id}] {ui_file_name}: "
+                        f"resume FloodWait {_raw_fw}s (sleep {_fw}s) — no retry counted"
+                    )
+                    await _handle_authoritative_flood_wait(
+                        _raw_fw,
+                        f"续传 FloodWait {_raw_fw}s (msg {message_id})",
+                        node=node,
+                    )
+                    await _heartbeat_sleep(_fw, composite_key, task_id=node.task_id)
+                    retry -= 1
+                    continue
                 except pyrogram.errors.exceptions.bad_request_400.BadRequest as br_err:
                     if not _is_recoverable_bad_request(br_err):
                         logger.error(
@@ -1027,19 +1494,20 @@ async def download_media(
                         node._resume_net_retries = _net_retry
                         import re as _re
                         _fw_m = _re.search(
-                            r"FLOOD_(?:PREMIUM_)?WAIT_(\d+).*?wait of (\d+) seconds?",
+                            r"FLOOD_(?:PREMIUM_)?WAIT_(?:(\d+)|X).*?wait of (\d+) seconds?",
                             _err_str, _re.IGNORECASE,
                         )
                         if _fw_m:
-                            _fw = int(_fw_m.group(1) or _fw_m.group(2))
-                            _fw = min(_fw + 5, 3600)
+                            _raw_fw = max(1, int(_fw_m.group(1) or _fw_m.group(2)))
+                            _fw = min(_raw_fw + 5, 3600)
                             logger.warning(
                                 f"Message[{message_id}] {ui_file_name}: "
-                                f"resume FloodWait {_fw}s — sleeping, no retry counted"
+                                f"resume FloodWait {_raw_fw}s (sleep {_fw}s) — no retry counted"
                             )
-                            _unified_flood_wait["until"] = time.time() + _fw + 5
-                            _unified_flood_wait["reason"] = (
-                                f"续传 FloodWait (msg {message_id})"
+                            await _handle_authoritative_flood_wait(
+                                _raw_fw,
+                                f"续传 FloodWait {_raw_fw}s (msg {message_id})",
+                                node=node,
                             )
                             await _heartbeat_sleep(_fw, composite_key, task_id=node.task_id)
                             retry -= 1
@@ -1102,6 +1570,7 @@ async def download_media(
                         f"Message[{message_id}] {ui_file_name}: "
                         f"download stopped/cancelled (returned None), exiting without retry"
                     )
+                    node.is_stop_transmission = True
                     return DownloadStatus.SkipDownload, None, ""
                 reason = "下载返回为空" if temp_download_path is None else f"下载返回类型异常: {type(temp_download_path).__name__}"
                 logger.warning(
@@ -1127,6 +1596,7 @@ async def download_media(
                         error_message = f"{error_message}（重试3次后失败）"
         except pyrogram.StopTransmission:
             logger.info(f"Message[{message_id}] {ui_file_name}: download stopped/cancelled by user")
+            node.is_stop_transmission = True
             return DownloadStatus.SkipDownload, None, ""
         except pyrogram.errors.exceptions.bad_request_400.BadRequest as br_err:
             # S-05: 区分 FILE_REFERENCE_EXPIRED / 大小不符 与永久性 BadRequest
@@ -1169,7 +1639,26 @@ async def download_media(
                         return DownloadStatus.SuccessDownload, file_name, ""
                 except pyrogram.StopTransmission:
                     logger.info(f"Message[{message_id}] {ui_file_name}: resume stopped/cancelled by user")
+                    node.is_stop_transmission = True
                     return DownloadStatus.SkipDownload, None, ""
+                except (
+                    pyrogram.errors.exceptions.flood_420.FloodWait,
+                    pyrogram.errors.FloodPremiumWait,
+                ) as fw_err:
+                    _raw_fw = max(1, int(getattr(fw_err, "value", 60) or 60))
+                    _fw = min(_raw_fw + 5, 3600)
+                    logger.warning(
+                        f"Message[{message_id}] {ui_file_name}: "
+                        f"BadRequest-inline resume FloodWait {_raw_fw}s (sleep {_fw}s) — no retry counted"
+                    )
+                    await _handle_authoritative_flood_wait(
+                        _raw_fw,
+                        f"续传 FloodWait {_raw_fw}s (msg {message_id})",
+                        node=node,
+                    )
+                    await _heartbeat_sleep(_fw, composite_key, task_id=node.task_id)
+                    retry -= 1
+                    continue
                 except pyrogram.errors.exceptions.bad_request_400.BadRequest:
                     # 续传后大小仍不符 → 下一轮 retry；temp 已保留
                     error_message = "文件引用过期（续传后大小仍不符）"
@@ -1180,6 +1669,22 @@ async def download_media(
                         f"{type(resume_err).__name__}: {str(resume_err)[:100]}, "
                         f"retry with fresh reference (temp preserved)"
                     )
+                    _err_str = str(resume_err)
+                    _is_network_err = (
+                        isinstance(resume_err, (ConnectionError, TimeoutError, OSError))
+                        or "timed out" in _err_str.lower()
+                        or "timeout" in _err_str.lower()
+                        or "connection" in _err_str.lower()
+                        or "flood" in _err_str.lower()
+                    )
+                    if _is_network_err:
+                        _net_retry = getattr(node, "_resume_net_retries", 0) + 1
+                        node._resume_net_retries = _net_retry
+                        _backoff = min(15 * (2 ** (_net_retry - 1)), 600)
+                        error_message = f"续传网络错误，退避{_backoff}秒"
+                        await _heartbeat_sleep(_backoff, composite_key, task_id=node.task_id)
+                        retry -= 1
+                        continue
                     error_message = f"续传失败: {str(resume_err)[:60]}"
                     await asyncio.sleep(RETRY_TIME_OUT)
             if _check_timeout(retry, message_id):
@@ -1196,33 +1701,15 @@ async def download_media(
                 )
                 error_message = f"频率限制总超时，累计等待{total_wait}秒"
                 break
-            _unified_flood_wait["until"] = time.time() + wait_err.value + 5
-            _unified_flood_wait["reason"] = f"download_media FloodWait {wait_err.value}s (msg {message_id})"
-            if total_wait == wait_err.value and node and node.bot and getattr(node, "from_user_id", ""):
-                try:
-                    notify_text = (
-                        "⏳ 下载遇到 TG 限速\n"
-                        f"任务: {getattr(node, 'task_id_display', str(node.task_id))}\n"
-                        f"文件: {ui_file_name}\n"
-                        f"需等待 {wait_err.value} 秒后自动重试"
-                    )
-                    await node.bot.send_message(int(node.from_user_id), notify_text)
-                except Exception:
-                    pass
+            await _handle_authoritative_flood_wait(
+                wait_err.value,
+                f"download_media FloodWait {wait_err.value}s (msg {message_id})",
+                node=node,
+            )
             await _heartbeat_sleep(wait_err.value, composite_key, task_id=node.task_id)
             logger.info("Message[{}]: FlowWait {}s, waiting (total={}s)", message_id, wait_err.value, total_wait)
             error_message = f"频率限制，等待{wait_err.value}秒"
             _check_timeout(retry, message_id)
-            if node and node.bot and getattr(node, "from_user_id", ""):
-                try:
-                    resume_text = (
-                        "✅ 限速恢复，继续下载\n"
-                        f"任务: {getattr(node, 'task_id_display', str(node.task_id))}\n"
-                        f"文件: {ui_file_name}"
-                    )
-                    await node.bot.send_message(int(node.from_user_id), resume_text)
-                except Exception:
-                    pass
         except TypeError as type_err:
             # L15: Log real TypeError details with stack trace instead of misreporting as timeout
             _cleanup_temp_file(temp_file_name)
@@ -1241,45 +1728,61 @@ async def download_media(
         except TimeoutError as e:
             _cleanup_temp_file(temp_file_name)
             backoff = [60, 120, 300][min(retry, 2)]
-            _unified_flood_wait["until"] = time.time() + backoff + 5
-            _unified_flood_wait["reason"] = f"连接超时疑似限速 (msg {message_id})"
+            # V2: TimeoutError NEVER pollutes _unified_flood_wait; single timeout NEVER notifies.
+            set_network_backoff(backoff + 5, f"连接超时 (msg {message_id})")
+            consecutive_timeouts = record_timeout_error(f"download_media timeout (msg {message_id})")
             runtime.inc_conn_errors(1)
             if await _maybe_reconnect_client():
-                backoff = 5  # Short backoff after reconnect
-            if retry == 0 and node and node.bot and getattr(node, "from_user_id", ""):
-                try:
-                    notify_text = (
-                        "⏸️ TG 连接超时，疑似限速\n"
-                        f"任务: {getattr(node, 'task_id_display', str(node.task_id))}\n"
-                        f"文件: {ui_file_name}\n"
-                        f"暂停 {backoff} 秒后自动重试\n"
-                        f"原因: Request timed out (非FloodWait)"
-                    )
-                    await node.bot.send_message(int(node.from_user_id), notify_text)
-                except Exception:
-                    pass
+                backoff = 5  # Short backoff ONLY when an actual reconnect succeeded
+            if consecutive_timeouts >= 3 and node and node.bot:
+                target_uid = getattr(node, "reply_chat_id", 0) or getattr(node, "from_user_id", 0)
+                if target_uid:
+                    try:
+                        from module.notify import throttle_notifier
+                        await throttle_notifier.notify_timeout(
+                            node.bot,
+                            target_uid,
+                            backoff,
+                            consecutive=consecutive_timeouts,
+                        )
+                    except Exception:
+                        pass
             await _heartbeat_sleep(backoff, composite_key, task_id=node.task_id)
             _refreshed, _msg_deleted = await _safe_fetch_message(
-                client, message, composite_key=composite_key, task_id=node.task_id, label=ui_file_name
+                client, message, composite_key=composite_key, task_id=node.task_id, label=ui_file_name, node=node
             )
             if _msg_deleted or _refreshed is None:
                 logger.error(f"Message[{message_id}] {ui_file_name}: fetch_message returned None after timeout, message may be deleted")
                 error_message = "消息不存在或已被删除（超时刷新）"
                 break
             message = _refreshed
-            error_message = f"连接超时疑似限速（等待{backoff}秒后重试）"
+            error_message = f"网络/代理连接超时（等待{backoff}秒后重试）"
         except OSError as e:
             _cleanup_temp_file(temp_file_name)
             err_str = str(e).lower()
             if "timed out" in err_str or "timeout" in err_str:
                 backoff = [60, 120, 300][min(retry, 2)]
-                _unified_flood_wait["until"] = time.time() + backoff + 5
-                _unified_flood_wait["reason"] = f"连接超时疑似限速 (msg {message_id})"
+                set_network_backoff(backoff + 5, f"连接超时 (msg {message_id})")
+                consecutive_timeouts = record_timeout_error(f"download_media os timeout (msg {message_id})")
             else:
                 backoff = [10, 60, 300][min(retry, 2)]
+                consecutive_timeouts = 0
             runtime.inc_conn_errors(1)
             if await _maybe_reconnect_client():
-                backoff = 5  # Short backoff after reconnect
+                backoff = 5  # Short backoff ONLY when an actual reconnect succeeded
+            if consecutive_timeouts >= 3 and node and node.bot:
+                target_uid = getattr(node, "reply_chat_id", 0) or getattr(node, "from_user_id", 0)
+                if target_uid:
+                    try:
+                        from module.notify import throttle_notifier
+                        await throttle_notifier.notify_timeout(
+                            node.bot,
+                            target_uid,
+                            backoff,
+                            consecutive=consecutive_timeouts,
+                        )
+                    except Exception:
+                        pass
             logger.warning(
                 f"Message[{message_id}] {ui_file_name}: connection error ({type(e).__name__}), "
                 f"retry {retry + 1}/3 after {backoff}s backoff"
@@ -1372,6 +1875,7 @@ async def download_media(
         file_size = os.path.getsize(file_name)
         if media_size > 0 and file_size >= media_size:
             logger.info(f"Message[{message_id}] {ui_file_name}: 文件已存在({file_size}字节)，标记为跳过")
+            node.skip_reason = "file_exists"
             return DownloadStatus.SkipDownload, None, ""
     # Log the specific failure reason before returning
     final_reason = error_message or "下载失败（未知原因）"
@@ -1406,6 +1910,10 @@ def _check_config() -> bool:
         )
 
         init_storage(app.config)
+        try:
+            init_dedupe(app.config)
+        except Exception as dedupe_err:
+            logger.warning(f"Dedupe initialization warning (fail-open): {dedupe_err}")
         load_downloads(force=True)
     except StorageStartupError as e:
         logger.error(f"Storage initialization failed (fail_fast): {e}")
@@ -1460,6 +1968,14 @@ async def worker(client: pyrogram.client.Client):
                     _bot._in_queue.discard(node.task_id)
                     update_download_state(node.task_id, "downloading")
                 if node.is_stop_transmission:
+                    if getattr(node, "bot", None) and not getattr(node, "final_notified", False):
+                        try:
+                            from module.notify import TaskPhase, task_notifier
+                            await task_notifier.refresh_task_card(
+                                node, force=True, force_phase=TaskPhase.CANCELLED
+                            )
+                        except Exception:
+                            pass
                     continue
 
                 target_client = node.client if node.client else client
@@ -1519,9 +2035,7 @@ async def worker(client: pyrogram.client.Client):
                             )
                             await _reset_task_for_retry(node, message)
                             clear_task_heartbeat(composite_key)
-                            node.total_task = 1
-                            node.is_running = True
-                            await queue.put((message, node))
+                            await _requeue_item(message, node)
                             _requeued = True
                             continue
                         else:
@@ -1553,12 +2067,10 @@ async def worker(client: pyrogram.client.Client):
                         reconnect_ok = await _maybe_reconnect_client(force=True)
                         await _reset_task_for_retry(node, message)
                         clear_task_heartbeat(composite_key)
-                        node.total_task = 1
-                        node.is_running = True
                         if not reconnect_ok:
                             await asyncio.sleep(60)
                         if message:
-                            await queue.put((message, node))
+                            await _requeue_item(message, node)
                         _requeued = True
                         continue
                 finally:
@@ -1576,9 +2088,10 @@ async def worker(client: pyrogram.client.Client):
                 if _is_flood:
                     wait_val = max(1, int(getattr(e, "value", 60) or 60))
                     capped = min(wait_val, 600)
-                    _unified_flood_wait["until"] = time.time() + wait_val + 5
-                    _unified_flood_wait["reason"] = (
-                        f"Worker FloodWait {wait_val}s ({getattr(node, 'task_id_display', '?')})"
+                    await _handle_authoritative_flood_wait(
+                        wait_val,
+                        f"Worker FloodWait {wait_val}s ({getattr(node, 'task_id_display', '?')})",
+                        node=node,
                     )
                     logger.warning(
                         f"Worker: FloodWait {wait_val}s for {node.task_id_display}, "
@@ -1586,11 +2099,9 @@ async def worker(client: pyrogram.client.Client):
                     )
                     await _reset_task_for_retry(node, message)
                     clear_task_heartbeat(f"{node.chat_id}_{message.id}" if message else "")
-                    node.total_task = 1
-                    node.is_running = True
                     await asyncio.sleep(capped)
                     if message:
-                        await queue.put((message, node))
+                        await _requeue_item(message, node)
                     _requeued = True
                     continue
                 if _is_worker_network_error(e):
@@ -1604,10 +2115,8 @@ async def worker(client: pyrogram.client.Client):
                         )
                         await _reset_task_for_retry(node, message)
                         clear_task_heartbeat(f"{node.chat_id}_{message.id}" if message else "")
-                        node.total_task = 1
-                        node.is_running = True
                         if message:
-                            await queue.put((message, node))
+                            await _requeue_item(message, node)
                         _requeued = True
                         continue
                     logger.warning(
@@ -1616,11 +2125,9 @@ async def worker(client: pyrogram.client.Client):
                     )
                     await _reset_task_for_retry(node, message)
                     clear_task_heartbeat(f"{node.chat_id}_{message.id}" if message else "")
-                    node.total_task = 1
-                    node.is_running = True
                     await asyncio.sleep(60)
                     if message:
-                        await queue.put((message, node))
+                        await _requeue_item(message, node)
                     _requeued = True
                     continue
                 _move_task_to_failed(node, message, f"Worker异常: {error_str[:80]}")
@@ -1682,6 +2189,7 @@ async def download_chat_task(
         meta_data = MetaData()
         caption = message.caption
         if caption:
+            app.set_raw_caption_name(node.chat_id, message.media_group_id, caption)
             caption = validate_title(caption)
             app.set_caption_name(node.chat_id, message.media_group_id, caption)
         else:
@@ -1691,7 +2199,53 @@ async def download_chat_task(
             continue
         if app.exec_filter(chat_download_config, meta_data):
             if message.media:  # Only add to download queue if message has media
-                await add_download_task(message, node)
+                # Batch/config precheck (protected forwards with upload_telegram_chat_id are globally exempt)
+                _precheck_skipped = False
+                if not getattr(node, "upload_telegram_chat_id", None) and not getattr(node, "bypass_dedupe", False):
+                    try:
+                        _cand = extract_media_candidate(
+                            message,
+                            app=app,
+                            chat_id=node.chat_id,
+                            chat_title=getattr(node, "source_chat_title", "") or "",
+                            task_id=node.task_id if isinstance(node.task_id, int) else None,
+                            display_id=getattr(node, "task_id_display", "") or "",
+                        )
+                        if _cand is not None:
+                            _dres = get_dedupe_service().precheck(
+                                _cand,
+                                bypass_dedupe=False,
+                                is_protected_forward=False,
+                                exclude_task_id=node.task_id,
+                            )
+                            if _dres.should_skip:
+                                _precheck_skipped = True
+                                node.download_status[message.id] = DownloadStatus.SkipDownload
+                                node.total_task += 1
+                                node.stat(DownloadStatus.SkipDownload)
+                                node.skip_reason = _dres.reason
+                                node.dedupe_meta = _dres.to_meta_dict()
+                                _slink = _build_message_source_link(node, message, message.id)
+                                get_storage().mark_skipped(
+                                    None,
+                                    chat_id=node.chat_id,
+                                    msg_id=message.id,
+                                    display_id=getattr(node, "task_id_display", "") or str(node.task_id),
+                                    file_name=resolve_candidate_display_name(_cand),
+                                    save_path=_cand.rel_path or _cand.raw_file_name or "",
+                                    total_size=_cand.file_size,
+                                    chat_title=getattr(node, "source_chat_title", "") or _cand.chat_title or "",
+                                    source_link=_slink,
+                                    from_user_id=getattr(node, "from_user_id", "") or "",
+                                    skip_reason=_dres.reason,
+                                    dedupe_meta=_dres.to_meta_dict(),
+                                    reply_message_id=getattr(node, "reply_message_id", 0) or 0,
+                                    reply_chat_id=getattr(node, "reply_chat_id", 0) or 0,
+                                )
+                    except Exception as pre_err:
+                        logger.warning(f"download_chat_task dedupe precheck error (fail-open) msg={message.id}: {pre_err}")
+                if not _precheck_skipped:
+                    await add_download_task(message, node)
         else:
             node.download_status[message.id] = DownloadStatus.SkipDownload
             if message.media_group_id:
@@ -1711,6 +2265,48 @@ async def download_chat_task(
     node.is_running = True
     if is_config_chat:
         app.update_config(immediate=True)
+    elif node.bot:
+        from module.notify import TaskPhase, task_notifier
+        if node.is_stop_transmission:
+            await task_notifier.refresh_task_card(
+                node, force=True, force_phase=TaskPhase.CANCELLED
+            )
+            if node.total_task == 0:
+                try:
+                    from module.bot import _bot
+                    from module.task_store import complete_task as _ct
+                    _ct(node.task_id)
+                    _bot.remove_task_node(node.task_id)
+                except Exception:
+                    pass
+        elif node.total_task == 0:
+            # 批量/受保护转发范围内 0 条匹配媒体：补发终态卡并清理任务，避免残留 1 小时
+            await task_notifier.refresh_task_card(
+                node, force=True, force_phase=TaskPhase.EMPTY
+            )
+            try:
+                from module.bot import _bot
+                from module.task_store import complete_task as _ct
+                _ct(node.task_id)
+                _bot.remove_task_node(node.task_id)
+            except Exception:
+                pass
+        elif node.is_finish():
+            # 所有条目在预检阶段即全部跳过（未入 worker 队列）：立即发送终态 SKIPPED 卡并清理父任务
+            from module.pyrogram_extension import report_bot_status
+            try:
+                await report_bot_status(node.bot, node, immediate_reply=True)
+            except Exception as e:
+                logger.warning(f"Failed to send all-skipped final bot status for task {node.task_id}: {e}")
+            try:
+                from module.bot import _bot
+                from module.task_store import complete_task as _ct
+                _ct(node.task_id)
+                _bot.remove_task_node(node.task_id)
+            except Exception:
+                pass
+        else:
+            await task_notifier.refresh_task_card(node, force=True)
 
 
 async def download_all_chat(client: pyrogram.Client):
@@ -1919,22 +2515,23 @@ def _force_release_session_lock(client):
 
 
 async def _maybe_reconnect_client(force=False) -> bool:
-    """Check if consecutive connection errors warrant a Single-Flight client reconnect (M-07)."""
+    """Check if consecutive connection errors warrant a Single-Flight client reconnect (M-07).
+
+    Returns True ONLY when a client reconnect actually succeeded; returns False when
+    the error threshold is not reached, cooldown suppressed reconnect, or reconnect failed.
+    """
     if _reconnect_inflight_task is not None and not _reconnect_inflight_task.done():
         logger.debug("Reconnect already in progress — sharing Single-Flight result")
         return await asyncio.shield(_reconnect_inflight_task)
 
     if runtime.client_conn_errors["count"] < _CLIENT_RECONNECT_THRESHOLD and not force:
-        return True
+        return False
 
     now = time.time()
     if not force and now - _client_last_reconnect["time"] < _CLIENT_RECONNECT_COOLDOWN:
         logger.debug(
             f"Reconnect cooldown active ({int(_CLIENT_RECONNECT_COOLDOWN - (now - _client_last_reconnect['time']))}s remaining), skipping"
         )
-        client = runtime.main_client
-        if client and getattr(client, "is_connected", False):
-            return True
         return False
 
     logger.warning(
@@ -1946,7 +2543,86 @@ async def _maybe_reconnect_client(force=False) -> bool:
     if not success:
         _client_last_reconnect["time"] = now - _CLIENT_RECONNECT_COOLDOWN + 60
         return False
+    global_throttle_state.on_grace_reset("reconnect")
     return True
+
+
+async def _run_global_throttle_tick(now: Optional[float] = None):
+    """Execute one global 5s rate-limit V2 evaluation & dispatch at most 1:1 global notice."""
+    from module.notify import throttle_notifier
+
+    ts_now = time.time() if now is None else float(now)
+    flood_active = is_flood_wait_active()
+    global_paused = get_download_state() == DownloadState.StopDownload
+
+    bot_obj, chat_id = global_throttle_state.resolve_notify_target(runtime)
+
+    # Authoritative FloodWait 420 ended -> send independent FloodWait recovery if notified
+    if not flood_active and throttle_notifier.flood_active:
+        try:
+            await throttle_notifier.notify_flood_recovered_if_active(bot_obj, chat_id)
+        except Exception as exc:
+            logger.debug(f"Global throttle tick flood recovery error: {exc}")
+
+    decision = global_throttle_state.evaluate(
+        ts_now,
+        flood_active=flood_active,
+        global_paused=global_paused,
+    )
+
+    if decision.action == "idle_reset":
+        throttle_notifier.clear_silent_state()
+        return decision
+
+    if decision.action == "enter" and decision.should_notify:
+        if bot_obj is not None and chat_id:
+            try:
+                sent = await throttle_notifier.notify_silent_enter(
+                    bot_obj,
+                    chat_id,
+                    trigger_reason=decision.trigger_reason,
+                    avg_kbps=decision.avg_kbps,
+                    window_bytes=decision.window_bytes,
+                    window_sec=decision.window_sec,
+                    no_progress_sec=decision.no_progress_sec,
+                    active_tasks=decision.active_tasks,
+                )
+                if sent:
+                    global_throttle_state.mark_enter_notified(now=ts_now)
+            except Exception as exc:
+                logger.debug(f"Global throttle tick enter notify error: {exc}")
+    elif decision.action == "exit" and decision.should_notify:
+        if bot_obj is not None and chat_id:
+            try:
+                await throttle_notifier.notify_silent_recovered(
+                    bot_obj,
+                    chat_id,
+                    avg_kbps=decision.avg_kbps,
+                    window_bytes=decision.window_bytes,
+                    window_sec=decision.window_sec,
+                )
+            except Exception as exc:
+                logger.debug(f"Global throttle tick exit notify error: {exc}")
+    elif decision.action == "exit":
+        throttle_notifier.clear_silent_state()
+
+    return decision
+
+
+async def _global_throttle_tick_loop():
+    """Single global 5s tick loop driving GlobalThrottleState (runs even without Bot for WebUI)."""
+    while app.is_running:
+        try:
+            interval = max(1.0, float(global_throttle_state.config.tick_interval_sec))
+            await asyncio.sleep(interval)
+            if not app.is_running:
+                break
+            await _run_global_throttle_tick()
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            logger.error(f"global_throttle_tick_loop error: {e}")
+            await asyncio.sleep(5)
 
 
 async def _throttle_restart_loop(client):
@@ -2026,6 +2702,10 @@ def main():
     runtime.main_client = client
     try:
         app.pre_run()
+        # Apply rate_limit V2 config (uses safe V2 defaults when omitted from config.yaml)
+        global_throttle_state.configure(app.rate_limit)
+        from module.notify import throttle_notifier as _tn_init
+        _tn_init.flood_wait_notify_min_sec = app.rate_limit.flood_wait_notify_min_sec
         _cleanup_stale_temp_files()
         init_web(app)
         set_max_concurrent_transmissions(client, app.max_concurrent_transmissions)
@@ -2048,6 +2728,8 @@ def main():
             tasks.append(app.loop.create_task(worker(client)))
         # 9-24 S1+ 静默限速重启器（方案改动 3）
         tasks.append(app.loop.create_task(_throttle_restart_loop(client)))
+        # V2 全局唯一 5s 限速判定 tick（无 Bot 模式下同样运行以更新 WebUI 状态）
+        tasks.append(app.loop.create_task(_global_throttle_tick_loop()))
         if app.bot_token:
             app.loop.run_until_complete(start_download_bot(app, client, add_download_task, download_chat_task))
         _exec_loop()
@@ -2094,6 +2776,10 @@ def main():
             app.update_config()
         except Exception as e:
             logger.warning(f"Shutdown update_config error: {e}")
+        try:
+            shutdown_dedupe()
+        except Exception as e:
+            logger.warning(f"Shutdown dedupe error: {e}")
         try:
             shutdown_storage()
         except Exception as e:

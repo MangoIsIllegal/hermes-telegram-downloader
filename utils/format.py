@@ -277,14 +277,135 @@ def validate_title(title: str) -> str:
     return new_title
 
 
-def create_progress_bar(progress, total_bars=10):
+def create_progress_bar(progress, total_bars: int = 10, filled: str = "▓", empty: str = "░") -> str:
+    """构建固定格数的进度条，自动将 progress 钳制在 [0, 100]。"""
+    try:
+        pct = float(progress)
+    except (TypeError, ValueError):
+        pct = 0.0
+    if pct != pct:  # NaN 防护
+        pct = 0.0
+    pct = max(0.0, min(100.0, pct))
+    bars = max(1, int(total_bars or 10))
+    completed_bars = max(0, min(bars, int(pct * bars / 100)))
+    remaining_bars = bars - completed_bars
+    return filled * completed_bars + empty * remaining_bars
+
+
+def _char_display_width(ch: str) -> int:
+    """估算单个字符在手机窄屏下的视觉宽度（CJK 宽字符计 2，其余计 1）。"""
+    if not ch:
+        return 0
+    return 2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
+
+
+def _text_display_width(text: str) -> int:
+    """计算字符串视觉宽度。"""
+    return sum(_char_display_width(ch) for ch in text)
+
+
+def _take_prefix_by_width(text: str, max_width: int) -> str:
+    """按视觉宽度截取字符串前缀。"""
+    if max_width <= 0:
+        return ""
+    out = []
+    used = 0
+    for ch in text:
+        w = _char_display_width(ch)
+        if used + w > max_width:
+            break
+        out.append(ch)
+        used += w
+    return "".join(out)
+
+
+def _take_suffix_by_width(text: str, max_width: int) -> str:
+    """按视觉宽度截取字符串后缀。"""
+    if max_width <= 0:
+        return ""
+    out = []
+    used = 0
+    for ch in reversed(text):
+        w = _char_display_width(ch)
+        if used + w > max_width:
+            break
+        out.append(ch)
+        used += w
+    return "".join(reversed(out))
+
+
+def format_display_filename(
+    path_or_name: Optional[str],
+    max_width: int = 36,
+    fallback: str = "",
+) -> str:
+    """面向通知展示的文件名截断（按视觉宽度计算，保留扩展名和末尾尾号）。"""
+    raw = str(path_or_name or "").strip()
+    if raw:
+        # 兼容 Windows 与 POSIX 路径分隔符
+        base = raw.replace("\\", "/").rsplit("/", 1)[-1].strip()
+    else:
+        base = ""
+    if not base:
+        return fallback
+
+    max_w = max(4, int(max_width or 36))
+    if _text_display_width(base) <= max_w:
+        return base
+
+    stem, ext = os.path.splitext(base)
+    ext_w = _text_display_width(ext)
+    # 仅保留合理的扩展名，避免无扩展名或超长后缀挤占正文
+    if not stem or ext_w > max(10, max_w // 2):
+        stem, ext, ext_w = base, "", 0
+
+    ellipsis = "…"
+    ellipsis_w = 1
+    avail = max_w - ext_w - ellipsis_w
+    if avail <= 0:
+        return _take_prefix_by_width(base, max(1, max_w - ellipsis_w)) + ellipsis
+
+    # 优先保留末尾最多 4 个字符（避免截掉 EP01 / 02 等序列尾号）
+    tail_candidates = stem[-4:] if len(stem) > 4 else ""
+    tail = ""
+    if tail_candidates and avail >= 6:
+        max_tail_w = min(_text_display_width(tail_candidates), max(2, avail // 3))
+        tail = _take_suffix_by_width(tail_candidates, max_tail_w)
+
+    tail_w = _text_display_width(tail)
+    prefix_avail = avail - tail_w
+    if prefix_avail <= 0:
+        tail = ""
+        prefix_avail = avail
+
+    prefix = _take_prefix_by_width(stem, prefix_avail)
+    # 防止前缀与后缀在边界上重叠
+    if tail and len(prefix) + len(tail) >= len(stem):
+        return stem + ext
+    return f"{prefix}{ellipsis}{tail}{ext}"
+
+
+def format_duration_zh(seconds: float, compact: bool = False) -> str:
+    """将秒数格式化为可读中文时长。
+
+    compact=False: 用于限速等待提示（如 "45 秒"、"2 分 15 秒"、"1 小时 5 分"）
+    compact=True: 用于终态耗时展示（如 "2分15秒"、"1小时5分"）
     """
-    example
-    progress = 50
-    progress_bar = create_progress_bar(progress)
-    print(f'Progress: [{progress_bar}] ({progress}%)')
-    """
-    completed_bars = int(progress * total_bars / 100)
-    remaining_bars = total_bars - completed_bars
-    progress_bar = "█" * completed_bars + "░" * remaining_bars
-    return progress_bar
+    try:
+        total = max(0, int(round(float(seconds))))
+    except (TypeError, ValueError):
+        total = 0
+
+    sep = "" if compact else " "
+    if total < 60:
+        return f"{total}{sep}秒"
+
+    hours, rem = divmod(total, 3600)
+    minutes, secs = divmod(rem, 60)
+    if hours > 0:
+        if minutes > 0:
+            return f"{hours}{sep}小时{sep}{minutes}{sep}分"
+        return f"{hours}{sep}小时"
+    if secs > 0:
+        return f"{minutes}{sep}分{sep}{secs}{sep}秒"
+    return f"{minutes}{sep}分"

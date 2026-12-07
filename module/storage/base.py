@@ -130,6 +130,7 @@ class TaskRecord:
     total_size: int = 0
     error_message: str = ""
     retry_count: int = 0
+    skip_reason: str = ""
 
     extra_data: Dict[str, Any] = field(default_factory=dict)
     legacy_key: Optional[str] = None
@@ -139,6 +140,7 @@ class TaskRecord:
     completed_at: Optional[float] = None
     failed_at: Optional[float] = None
     paused_at: Optional[float] = None
+    skipped_at: Optional[float] = None
     updated_at: float = field(default_factory=time.time)
 
     def __post_init__(self) -> None:
@@ -218,7 +220,7 @@ class TaskRecord:
 
     def to_legacy_failed_dict(self) -> Dict[str, Any]:
         """Serialize to download_history.json['failed'] item shape."""
-        return {
+        out: Dict[str, Any] = {
             "chat_id": self.chat_id,
             "msg_id": self.message_id if self.message_id is not None else 0,
             "task_id": str(self.display_id or self.effective_task_id or ""),
@@ -230,6 +232,52 @@ class TaskRecord:
             "from_user_id": str(self.from_user_id) if self.from_user_id not in (None, "", 0) else "",
             "timestamp": float(self.failed_at or self.updated_at or self.created_at or 0),
         }
+        extra = self.extra_data if isinstance(self.extra_data, dict) else {}
+        reply_mid = safe_int(extra.get("reply_message_id"))
+        if reply_mid and reply_mid > 0:
+            out["reply_message_id"] = reply_mid
+        reply_cid = extra.get("reply_chat_id")
+        if reply_cid not in (None, "", 0):
+            parsed_rc = safe_int(reply_cid)
+            out["reply_chat_id"] = parsed_rc if parsed_rc is not None else reply_cid
+        if isinstance(extra.get("dedupe_meta"), dict):
+            out["dedupe_meta"] = dict(extra["dedupe_meta"])
+        return out
+
+    def to_legacy_skipped_dict(self) -> Dict[str, Any]:
+        """Serialize to download_history.json['skipped'] item shape."""
+        extra = self.extra_data if isinstance(self.extra_data, dict) else {}
+        dedupe_meta = extra.get("dedupe_meta") if isinstance(extra.get("dedupe_meta"), dict) else {}
+        reason = str(self.skip_reason or dedupe_meta.get("reason") or "")
+        force_dl = dedupe_meta.get("force_downloadable")
+        if force_dl is None:
+            force_dl = reason in ("duplicate_file", "duplicate_version", "file_exists")
+        out: Dict[str, Any] = {
+            "task_id": str(self.display_id or self.effective_task_id or ""),
+            "internal_task_id": str(self.effective_task_id) if self.effective_task_id is not None else "",
+            "db_id": self.id,
+            "chat_id": self.chat_id,
+            "msg_id": self.message_id if self.message_id is not None else 0,
+            "chat_title": self.chat_title or str(self.chat_id),
+            "file_name": self.save_path or self.file_name or "",
+            "total_size": int(self.total_size or 0),
+            "source_link": self.source_link or "",
+            "from_user_id": str(self.from_user_id) if self.from_user_id not in (None, "", 0) else "",
+            "skip_reason": reason,
+            "skipped_at": float(self.skipped_at or self.updated_at or self.created_at or 0),
+            "force_downloadable": bool(force_dl),
+            "dedupe_meta": dict(dedupe_meta),
+        }
+        if extra.get("file_unique_id"):
+            out["file_unique_id"] = str(extra["file_unique_id"])
+        reply_mid = safe_int(extra.get("reply_message_id"))
+        if reply_mid and reply_mid > 0:
+            out["reply_message_id"] = reply_mid
+        reply_cid = extra.get("reply_chat_id")
+        if reply_cid not in (None, "", 0):
+            parsed_rc = safe_int(reply_cid)
+            out["reply_chat_id"] = parsed_rc if parsed_rc is not None else reply_cid
+        return out
 
 
 @runtime_checkable
@@ -271,6 +319,7 @@ class StorageBackend(Protocol):
 
     def update_download_state(self, task_id: Any, state: str) -> None: ...
     def update_scan_cursor(self, task_id: Any, last_message_id: int) -> None: ...
+    def update_extra_data(self, task_id: Any, updates: Dict[str, Any]) -> None: ...
 
     def mark_completed(
         self,
@@ -301,9 +350,39 @@ class StorageBackend(Protocol):
         total_size: int = 0,
         source_link: str = "",
         from_user_id: Any = 0,
+        reply_message_id: int = 0,
+        reply_chat_id: Any = 0,
     ) -> None: ...
 
     def retry_failed(self, identifier: str) -> Optional[TaskRecord]: ...
+    def mark_skipped(
+        self,
+        task_id: Optional[Any],
+        *,
+        chat_id: int,
+        msg_id: Optional[int] = None,
+        display_id: str = "",
+        file_name: str = "",
+        save_path: str = "",
+        total_size: int = 0,
+        chat_title: str = "",
+        source_link: str = "",
+        from_user_id: Any = 0,
+        skip_reason: str = "",
+        dedupe_meta: Optional[Dict[str, Any]] = None,
+        reply_message_id: int = 0,
+        reply_chat_id: Any = 0,
+    ) -> Optional[TaskRecord]: ...
+    def list_skipped(
+        self,
+        offset: int = 0,
+        limit: int = 100,
+        search: str = "",
+        reason: str = "",
+    ) -> Tuple[List[TaskRecord], int]: ...
+    def count_skipped(self, reason: str = "") -> int: ...
+    def clear_skipped(self) -> int: ...
+    def force_download_skipped(self, identifier: str) -> Optional[TaskRecord]: ...
     def recover_interrupted_tasks(self) -> int: ...
 
     # --- Pause / Resume (Persistent) ---

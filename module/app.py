@@ -20,8 +20,11 @@ from loguru import logger
 from ruamel import yaml
 
 from module.cloud_drive import CloudDrive, CloudDriveConfig
+from module.dedupe.config import DedupeConfig
 from module.filter import Filter
 from module.language import Language, set_language
+from module.naming import NamingConfig
+from module.throttle import RateLimitConfig, global_throttle_state
 from utils.format import replace_date_time, validate_title
 from utils.meta_data import MetaData
 
@@ -187,6 +190,29 @@ class TaskNode:
         self.source_chat_title: str = ""
         self.source_chat_id: int = 0
         self.source_message_id: int = 0
+
+        # 通知卡片状态机字段（全部带默认值，兼容旧数据恢复）
+        self.reply_chat_id: Union[int, str] = 0
+        self.phase: str = "queued"
+        self.final_notified: bool = False
+        self.card_deleted: bool = False
+        self.last_keyboard_sig: str = ""
+        self.last_progress_key = None
+        self.skip_reason: str = ""
+        self.error_summary: str = ""
+        self.dst_chat_title: str = ""
+        self.is_reply_comment: bool = False
+        self.is_retry: bool = False
+        self.created_at: float = time.time()
+        self.last_card_edit_time: float = 0.0
+        self.current_file_name: str = ""
+        self.forward_failed_items: list = []
+
+        # 去重预检与强制下载上下文（全部带默认值，兼容旧数据恢复）
+        self.bypass_dedupe: bool = False
+        self.dedupe_meta: dict = {}
+        self.dedupe_upgrade_of = None
+        self.dedupe_candidate = None
 
         # M5: Display ID is assigned explicitly by task creation entry points
         # via storage.next_display_id() — never burn task_counter inside __init__.
@@ -415,11 +441,15 @@ class Application:
         self.hide_file_name = False
         self._max_caption_cache: int = 10000
         self.caption_name_dict: OrderedDict = OrderedDict()
+        self.raw_caption_name_dict: OrderedDict = OrderedDict()
+        self.naming: NamingConfig = NamingConfig()
+        self.dedupe: DedupeConfig = DedupeConfig()
+        self.rate_limit: RateLimitConfig = RateLimitConfig()
         self.max_concurrent_transmissions: int = 1
         self.web_host: str = "0.0.0.0"
         self.web_port: int = 5000
         self.max_download_task: int = 5
-        self.language = Language.EN
+        self.language = Language.ZH
         self.after_upload_telegram_delete: bool = True
         self.debug_web: bool = False
         self.log_level: str = "INFO"
@@ -482,6 +512,16 @@ class Application:
             self.storage_config = dict(_config["storage"])
         else:
             self.storage_config = {}
+        self.naming = NamingConfig.from_dict(
+            _config.get("naming") if isinstance(_config.get("naming"), dict) else None
+        )
+        self.dedupe = DedupeConfig.from_dict(
+            _config.get("dedupe") if isinstance(_config.get("dedupe"), dict) else None
+        )
+        self.rate_limit = RateLimitConfig.from_dict(
+            _config.get("rate_limit") if isinstance(_config.get("rate_limit"), dict) else None
+        )
+        global_throttle_state.configure(self.rate_limit)
         if _config.get("restart_program"):
             self.restart_program = _config["restart_program"]
         if _config.get("file_path_prefix"):
@@ -535,12 +575,12 @@ class Application:
             "max_concurrent_transmissions", self.max_concurrent_transmissions
         )
 
-        language = _config.get("language", "EN")
+        language = _config.get("language") or "ZH"
 
         try:
-            self.language = Language[language.upper()]
+            self.language = Language[str(language).upper()]
         except KeyError:
-            pass
+            self.language = Language.ZH
 
         self.after_upload_telegram_delete = _config.get(
             "after_upload_telegram_delete", self.after_upload_telegram_delete
@@ -1072,6 +1112,33 @@ class Application:
 
         self.caption_name_dict.move_to_end(key)
         return str(self.caption_name_dict[key])
+
+    def set_raw_caption_name(
+        self, chat_id: Union[int, str], media_group_id: Optional[str], caption: str
+    ):
+        """Cache raw (un-sanitized) media_group caption for bad-filename naming."""
+        if not media_group_id or not caption:
+            return
+
+        key = (chat_id, media_group_id)
+        self.raw_caption_name_dict[key] = str(caption)
+        self.raw_caption_name_dict.move_to_end(key)
+        while len(self.raw_caption_name_dict) > self._max_caption_cache:
+            self.raw_caption_name_dict.popitem(last=False)
+
+    def get_raw_caption_name(
+        self, chat_id: Union[int, str], media_group_id: Optional[str]
+    ) -> Optional[str]:
+        """Retrieve raw media_group caption from bounded LRU cache."""
+        if not media_group_id:
+            return None
+
+        key = (chat_id, media_group_id)
+        if key not in self.raw_caption_name_dict:
+            return None
+
+        self.raw_caption_name_dict.move_to_end(key)
+        return str(self.raw_caption_name_dict[key])
 
     def set_download_id(
         self, node: TaskNode, message_id: int, download_status: DownloadStatus

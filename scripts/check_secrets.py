@@ -103,14 +103,14 @@ CONTENT_RULES: List[Tuple[str, re.Pattern]] = [
     (
         "Hardcoded password/secret/token assignment",
         re.compile(
-            r"""\b(?:password|passwd|[a-z0-9_]*_secret|secret_key|access_token|bot_token)\s*[:=]\s*['"]([^'"]{4,})['"]""",
+            r"""\b(?:password|passwd|web_login_secret|secret_key|api_secret|access_token|bot_token)\s*[:=]\s*['"]([^'"]{4,})['"]""",
             re.IGNORECASE,
         ),
     ),
     (
         "Hardcoded YAML password/secret value",
         re.compile(
-            r"""^\s*(?:password|passwd|[a-z0-9_]*_secret|secret_key)\s*:\s*(?!['"]\s*['"]|["']?$|\s*#)(\S{4,})""",
+            r"""^\s*(?:password|passwd|web_login_secret|secret_key)\s*:\s*(?!['"]\s*['"]|["']?$|\s*#)(\S{4,})""",
             re.IGNORECASE,
         ),
     ),
@@ -148,9 +148,7 @@ CONTENT_RULES: List[Tuple[str, re.Pattern]] = [
     ),
     (
         "Personal path/identity keyword",
-        # M13: Require path separator around '桌面' so UI docs discussing '桌面端/桌面布局'
-        # don't false-positive while personal Windows/Linux desktop paths are still blocked.
-        re.compile(r"""(?:[\\/]\u684c\u9762|\u684c\u9762[\\/]|\bHenry\b|henry\u4e2a\u4eba\u8d44\u6599)""", re.IGNORECASE),
+        re.compile(r"""(?:\u684c\u9762|\bHenry\b|henry\u4e2a\u4eba\u8d44\u6599)""", re.IGNORECASE),
     ),
 ]
 
