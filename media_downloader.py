@@ -31,6 +31,7 @@ from module.download_stat import (
     is_task_cancelled,
     load_downloads,
     record_completed_download,
+    reset_task_speed_baseline,
     save_downloads,
     set_chat_title,
     snapshot_download_result,
@@ -42,7 +43,11 @@ from module.throttle import global_throttle_state
 from module.get_chat_history_v2 import get_chat_history_v2
 from module.language import _t
 from module.naming import derive_display_name, is_bad_name, resolve_chat_config
-from module.patches.pyrogram_patches import HookClient, apply_pyrogram_patches
+from module.patches.pyrogram_patches import (
+    HookClient,
+    apply_pyrogram_patches,
+    get_download_chunk_size,
+)
 from module.pyrogram_extension import (
     _unified_flood_wait,
     fetch_message,
@@ -362,6 +367,7 @@ async def _resume_download_from_temp(
     if not os.path.exists(real_temp):
         return _ResumeResult.FALLBACK_FULL
 
+    chunk_size = get_download_chunk_size(client)
     existing = os.path.getsize(real_temp)
     if existing < _MB:
         return _ResumeResult.FALLBACK_FULL
@@ -369,10 +375,10 @@ async def _resume_download_from_temp(
         # 交回调用方按 == / > 分支处理
         return _ResumeResult.FALLBACK_FULL
 
-    aligned = (existing // _MB) * _MB
-    offset_mb = aligned // _MB
+    aligned = (existing // chunk_size) * chunk_size
+    offset_chunks = aligned // chunk_size
     if aligned != existing:
-        # 截断到 1MB 边界（1MB 内的残余数据丢弃）
+        # 截断到当前 get_file 分片边界（分片内的残余数据丢弃）
         try:
             os.truncate(real_temp, aligned)
         except OSError as e:
@@ -383,8 +389,9 @@ async def _resume_download_from_temp(
         return _ResumeResult.FALLBACK_FULL
 
     logger.info(
-        f"Resume download: {ui_file_name} from {aligned/1024/1024:.0f}MB "
-        f"(had {existing} bytes, aligned to {aligned})"
+        f"Resume download: {ui_file_name} from {aligned/1024/1024:.2f}MB "
+        f"(had {existing} bytes, aligned to {aligned}, "
+        f"chunk={chunk_size // 1024}KiB, offset={offset_chunks})"
     )
 
     # 从 fresh message 提取 FileId（fetch_message 后 file_reference 已刷新）
@@ -400,7 +407,8 @@ async def _resume_download_from_temp(
     real_size = getattr(media, "file_size", 0) or media_size
 
     # V2: Align resume baseline offset before streaming so existing .temp bytes
-    # are never counted as a fake speed/recovery spike in GlobalThrottleState.
+    # are never counted as a fake speed/recovery spike in GlobalThrottleState
+    # or in per-task live WebUI display speed.
     try:
         global_throttle_state.register_active_task(
             f"{node.chat_id}_{message.id}",
@@ -411,11 +419,15 @@ async def _resume_download_from_temp(
         )
     except Exception:
         pass
+    try:
+        reset_task_speed_baseline(node.chat_id, message.id, baseline_byte=aligned)
+    except Exception:
+        pass
 
     with open(real_temp, "r+b") as f:
         f.seek(aligned)
         async for chunk in client.get_file(
-            file_id_obj, real_size, 0, offset_mb,
+            file_id_obj, real_size, 0, offset_chunks,
             progress=update_download_status,
             progress_args=(message.id, ui_file_name, task_start_time, node, client),
         ):

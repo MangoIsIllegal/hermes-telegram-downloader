@@ -51,9 +51,24 @@ _sync_lock = threading.RLock()
 _download_result: dict = {}
 _active_download_keys: set = set()  # set[(cid, mid)] of incomplete, non-placeholder entries
 _dr_fingerprint: dict = {}          # cid -> (id(messages_dict), len(messages_dict)) for O(chats) drift detection
+_task_speed_baselines: dict = {}    # (cid, mid) -> (baseline_byte, baseline_time) one-shot anchor for resume
 _download_state: DownloadState = DownloadState.Downloading
 _paused_tasks: set = set()
 _downloads_loaded: bool = False
+
+# Per-task live display speed parameters (display-only; never used for rate-limit V3).
+# With 256 KiB get_file chunks, a 64 KB/s task fires a progress callback every ~4s
+# (and even 30 KB/s fires every ~8.5s), so a 10s hard stale cutoff cleanly zeroes
+# stalled/idle tasks without false-zeroing slow active downloads.
+_TASK_SPEED_MIN_DT_SEC: float = 0.005
+_TASK_SPEED_STALE_SEC: float = 10.0
+
+
+def _calc_chunk_speed(delta_bytes: int, elapsed_sec: float) -> int:
+    """Compute per-chunk integer bytes/sec directly from byte delta / elapsed time."""
+    if delta_bytes <= 0 or elapsed_sec <= 0.0:
+        return 0
+    return max(0, int(delta_bytes / max(elapsed_sec, _TASK_SPEED_MIN_DT_SEC)))
 
 # L-04(3): Cancelled incomplete tasks with timestamp TTL (7 days) to prevent unbounded growth
 _CANCELLED_TASK_TTL = 7 * 24 * 3600
@@ -147,13 +162,12 @@ def _entry_effective_speed_locked(
     now: Optional[float] = None,
     stale_sec: float = 0.0,
 ) -> int:
-    """Compute live integer download speed (bytes/sec) for one entry (caller must hold _sync_lock).
+    """Return effective integer download speed (bytes/sec) for one entry (caller must hold _sync_lock).
 
-    This is intentionally the task's own ``download_speed`` value.  No window
-    smoothing, no aging, no decay: total speed must be the exact sum of the
-    speeds the UI shows for each active task.  Completed / placeholder /
-    paused / cancelled entries are excluded by _is_active_entry() and the
-    checks below.
+    Uses the task's per-chunk delta/time speed stored on the entry and applies a
+    hard stale threshold (default 10s) so idle/stalled tasks display 0 without
+    global smoothing. Total speed is the exact integer sum of this function across
+    active tasks. Completed / placeholder / paused / cancelled entries always return 0.
     """
     if _download_state == DownloadState.StopDownload:
         return 0
@@ -176,9 +190,20 @@ def _entry_effective_speed_locked(
     ):
         return 0
     try:
-        return max(0, int(entry.get("download_speed", 0) or 0))
+        raw_speed = max(0, int(entry.get("download_speed", 0) or 0))
     except (TypeError, ValueError):
+        raw_speed = 0
+    if raw_speed <= 0:
         return 0
+
+    try:
+        end_ts = float(entry.get("end_time", 0) or 0)
+    except (TypeError, ValueError):
+        end_ts = 0.0
+    cutoff = stale_sec if stale_sec > 0.0 else _TASK_SPEED_STALE_SEC
+    if end_ts > 0.0 and (ts_now - end_ts) >= cutoff:
+        return 0
+    return raw_speed
 
 
 def get_entry_download_speed(
@@ -189,10 +214,10 @@ def get_entry_download_speed(
     now: Optional[float] = None,
     stale_sec: float = 0.0,
 ) -> int:
-    """Return the task's own live download speed (bytes/sec) for an entry.
+    """Return the task's live download speed (bytes/sec) for an entry.
 
     Shared by WebUI /get_download_list and get_total_download_speed() so total speed
-    strictly equals the sum of displayed per-task speeds; no smoothing or decay.
+    strictly equals the sum of displayed per-task speeds.
     """
     cid = _norm_id(chat_id)
     mid = _norm_id(msg_id)
@@ -202,13 +227,38 @@ def get_entry_download_speed(
         )
 
 
+def reset_task_speed_baseline(
+    chat_id,
+    msg_id,
+    baseline_byte: int = 0,
+    now: Optional[float] = None,
+) -> None:
+    """Anchor a task's speed baseline before resuming from a .temp offset.
+
+    Ensures existing .temp bytes are never counted as a speed spike while allowing
+    the very first resumed chunk to report its true delta/time download rate.
+    """
+    cid = _norm_id(chat_id)
+    mid = _norm_id(msg_id)
+    if not cid or not mid:
+        return
+    ts_now = time.time() if now is None else float(now)
+    with _sync_lock:
+        _task_speed_baselines[(cid, mid)] = (max(0, int(baseline_byte or 0)), ts_now)
+        entry = _download_result.get(cid, {}).get(mid)
+        if entry is not None:
+            entry["download_speed"] = 0
+            entry["each_second_total_download"] = 0
+
+
 def zero_task_download_speed(chat_id, msg_id) -> None:
-    """Immediately zero a task's in-memory download_speed (e.g. on retry requeue)."""
+    """Immediately zero a task's in-memory download_speed and clear any pending baseline."""
     cid = _norm_id(chat_id)
     mid = _norm_id(msg_id)
     if not cid or not mid:
         return
     with _sync_lock:
+        _task_speed_baselines.pop((cid, mid), None)
         entry = _download_result.get(cid, {}).get(mid)
         if entry is not None:
             entry["download_speed"] = 0
@@ -260,7 +310,11 @@ def mark_task_cancelled(*keys):
         _prune_cancelled_tasks_locked(now)
         for key in keys:
             if key is not None and str(key) != "":
-                _cancelled_tasks[str(key)] = now
+                key_str = str(key)
+                _cancelled_tasks[key_str] = now
+                if "_" in key_str:
+                    raw_cid, raw_mid = key_str.rsplit("_", 1)
+                    _task_speed_baselines.pop((_norm_id(raw_cid), _norm_id(raw_mid)), None)
     global_throttle_state.unregister_task(*keys)
 
 
@@ -376,6 +430,7 @@ def ensure_placeholder(
             "source_message_id": source_message_id or msg_id,
         }
         _active_download_keys.discard((cid, mid))
+        _task_speed_baselines.pop((cid, mid), None)
         _record_dr_fingerprint_locked(cid)
     global_throttle_state.register_active_task(
         f"{cid}_{mid}",
@@ -397,22 +452,23 @@ def clear_completed_downloads() -> int:
                 if total_size > 0 and down_byte >= total_size:
                     del _download_result[chat_id][msg_id]
                     _active_download_keys.discard((chat_id, msg_id))
+                    _task_speed_baselines.pop((chat_id, msg_id), None)
             if chat_id in _download_result and not _download_result[chat_id]:
                 del _download_result[chat_id]
         _record_dr_fingerprint_locked()
     return get_storage().clear_completed()
 
 
-def get_total_download_speed() -> int:
-    """Return the exact integer sum of live download_speed across active tasks (bytes/sec).
+def get_total_download_speed(now: Optional[float] = None, stale_sec: float = 0.0) -> int:
+    """Return the exact integer sum of live per-task speeds across active tasks (bytes/sec).
 
     Excludes completed, placeholder (total_size <= 1), invalid-size, paused,
-    and cancelled entries. Does not smooth/decay or read from the global byte
-    ring (which remains dedicated to rate-limit V2).
+    cancelled, and stale (no progress >= stale_sec) entries. Uses the exact same
+    per-task speed calculation as WebUI /get_download_list (no global smoothing).
     """
     if _download_state == DownloadState.StopDownload:
         return 0
-    ts_now = time.time()
+    ts_now = time.time() if now is None else float(now)
     total = 0
     with _sync_lock:
         _sync_active_keys_if_needed_locked()
@@ -432,9 +488,11 @@ def get_total_download_speed() -> int:
                 cid=cid,
                 mid=mid,
                 now=ts_now,
+                stale_sec=stale_sec,
             )
         for key in stale_keys:
             _active_download_keys.discard(key)
+            _task_speed_baselines.pop(key, None)
     return int(total)
 
 
@@ -451,6 +509,7 @@ def set_download_state(state: DownloadState):
     if state == DownloadState.StopDownload:
         with _sync_lock:
             _sync_active_keys_if_needed_locked()
+            _task_speed_baselines.clear()
             for cid, mid in list(_active_download_keys):
                 entry = _download_result.get(cid, {}).get(mid)
                 if entry is not None:
@@ -537,9 +596,12 @@ def pause_task(task_id) -> bool:
         zeroed = False
         if "_" in task_id_str:
             raw_cid, raw_mid = task_id_str.rsplit("_", 1)
-            entry = _download_result.get(_norm_id(raw_cid), {}).get(_norm_id(raw_mid))
+            ncid, nmid = _norm_id(raw_cid), _norm_id(raw_mid)
+            _task_speed_baselines.pop((ncid, nmid), None)
+            entry = _download_result.get(ncid, {}).get(nmid)
             if entry is not None:
                 entry["download_speed"] = 0
+                entry["each_second_total_download"] = 0
                 if entry.get("task_id"):
                     extra_keys.add(str(entry["task_id"]))
                 zeroed = True
@@ -549,6 +611,8 @@ def pause_task(task_id) -> bool:
                     composite_key = f"{chat_id}_{msg_id}"
                     if composite_key == task_id_str or str(value.get("task_id", "")) == task_id_str:
                         value["download_speed"] = 0
+                        value["each_second_total_download"] = 0
+                        _task_speed_baselines.pop((chat_id, msg_id), None)
                         extra_keys.add(composite_key)
                         if value.get("task_id"):
                             extra_keys.add(str(value["task_id"]))
@@ -660,6 +724,7 @@ def delete_task(
                             _paused_tasks.discard(val_tid)
                     del _download_result[chat_id][msg_id]
                     _active_download_keys.discard((chat_id, msg_id))
+                    _task_speed_baselines.pop((chat_id, msg_id), None)
                     if not _download_result[chat_id]:
                         del _download_result[chat_id]
                     _record_dr_fingerprint_locked(chat_id)
@@ -712,6 +777,7 @@ def delete_download_result_entry(chat_id, msg_id) -> bool:
             was_complete = total_size > 0 and val.get("down_byte", 0) >= total_size
             del _download_result[cid][mid]
             _active_download_keys.discard((cid, mid))
+            _task_speed_baselines.pop((cid, mid), None)
             if not _download_result[cid]:
                 del _download_result[cid]
             _record_dr_fingerprint_locked(cid)
@@ -845,6 +911,7 @@ def batch_delete_tasks(
                             _paused_tasks.discard(val_tid)
                     del _download_result[chat_id][msg_id]
                     _active_download_keys.discard((chat_id, msg_id))
+                    _task_speed_baselines.pop((chat_id, msg_id), None)
                     deleted_mem += 1
             if chat_id in _download_result and not _download_result[chat_id]:
                 del _download_result[chat_id]
@@ -933,6 +1000,7 @@ def record_completed_download(
             if not chat_title:
                 chat_title = _chat_titles.get(cid, "")
         _active_download_keys.discard((cid, mid))
+        _task_speed_baselines.pop((cid, mid), None)
 
     # Unregister from active throttle tracking (never clears global THROTTLED state)
     global_throttle_state.unregister_task(f"{cid}_{mid}", task_id)
@@ -985,7 +1053,9 @@ async def update_download_status(
         return
 
     # Check if this individual task is paused (O(1) in-memory mirror)
+    _waited_in_pause = False
     if is_task_paused(composite_key) or is_task_paused(node.task_id):
+        _waited_in_pause = True
         zero_task_download_speed(cid, mid)
         global_throttle_state.mark_task_paused(composite_key, node.task_id)
         while is_task_paused(composite_key) or is_task_paused(node.task_id):
@@ -999,6 +1069,7 @@ async def update_download_status(
         global_throttle_state.mark_task_resumed(composite_key, node.task_id, now=cur_time)
 
     if get_download_state() == DownloadState.StopDownload:
+        _waited_in_pause = True
         zero_task_download_speed(cid, mid)
         while get_download_state() == DownloadState.StopDownload:
             if node.is_stop_transmission or is_task_cancelled(composite_key) or is_task_cancelled(node.task_id):
@@ -1019,6 +1090,7 @@ async def update_download_status(
         if not _download_result.get(cid):
             _download_result[cid] = {}
 
+        key = (cid, mid)
         existing = _download_result[cid].get(mid)
         _existing_completed = (
             existing is not None
@@ -1035,24 +1107,62 @@ async def update_download_status(
             last_time = entry["end_time"]
             if last_time <= 0:
                 last_time = entry.get("start_time") or cur_time
-            download_speed = entry["download_speed"]
-            each_second_total_download = entry["each_second_total_download"]
-            end_time = last_time
 
             _prev_total = entry.get("total_size", 0)
             _placeholder_resolved = _prev_total <= 1 and total_size > 1
+            resume_baseline = _task_speed_baselines.pop(key, None)
 
-            if last_download_byte == 0 and down_byte > 2 * 1024 * 1024:
-                # Resume offset alignment: do not inject multi-MB temp offset as 1s speed spike
-                delta_display = 0
-            else:
-                delta_display = max(0, down_byte - last_download_byte)
-            each_second_total_download += delta_display
-
-            if cur_time - last_time >= 1.0:
-                download_speed = int(each_second_total_download / (cur_time - last_time))
+            if _waited_in_pause:
+                download_speed = 0
                 end_time = cur_time
-                each_second_total_download = 0
+            elif resume_baseline is not None and down_byte >= resume_baseline[0]:
+                base_byte, base_time = resume_baseline
+                delta_bytes = down_byte - base_byte
+                if delta_bytes > 0:
+                    dt = cur_time - base_time
+                    download_speed = _calc_chunk_speed(delta_bytes, dt) if dt > 0.0 else 0
+                    end_time = cur_time
+                else:
+                    download_speed = 0
+                    end_time = cur_time if _placeholder_resolved else last_time
+            elif last_download_byte == 0 and down_byte > 2 * 1024 * 1024:
+                # Unanchored resume offset jump: avoid multi-MB temp offset spike
+                download_speed = 0
+                end_time = cur_time
+            elif down_byte < last_download_byte:
+                # Restarted from scratch (or lower offset)
+                if down_byte > 2 * 1024 * 1024:
+                    download_speed = 0
+                    end_time = cur_time
+                else:
+                    base_t = start_time if (0 < start_time < cur_time) else cur_time
+                    delta_bytes = max(0, down_byte)
+                    dt = cur_time - base_t
+                    download_speed = _calc_chunk_speed(delta_bytes, dt) if dt > 0.0 else 0
+                    end_time = cur_time if delta_bytes > 0 else last_time
+            else:
+                # Normal chunk progress: direct delta / elapsed on every chunk callback
+                delta_bytes = max(0, down_byte - last_download_byte)
+                if (
+                    (_placeholder_resolved or last_download_byte == 0)
+                    and start_time > 0
+                    and last_time < start_time < cur_time
+                ):
+                    base_time = start_time
+                else:
+                    base_time = last_time
+
+                if delta_bytes > 0:
+                    dt = cur_time - base_time
+                    if dt > 0.0:
+                        download_speed = _calc_chunk_speed(delta_bytes, dt)
+                        end_time = cur_time
+                    else:
+                        download_speed = max(0, int(entry.get("download_speed", 0) or 0))
+                        end_time = last_time
+                else:
+                    download_speed = max(0, int(entry.get("download_speed", 0) or 0))
+                    end_time = cur_time if _placeholder_resolved else last_time
 
             download_speed = max(download_speed, 0)
             _progress = round(down_byte / total_size * 100, 1) if total_size > 0 else 0
@@ -1063,7 +1173,7 @@ async def update_download_status(
             entry["file_name"] = file_name
             entry["end_time"] = end_time
             entry["download_speed"] = download_speed
-            entry["each_second_total_download"] = each_second_total_download
+            entry["each_second_total_download"] = 0
 
             if down_byte >= total_size and total_size > 0:
                 # M7: Do NOT call mark_completed() here inside progress callback —
@@ -1072,39 +1182,60 @@ async def update_download_status(
                 entry["end_time"] = cur_time
                 entry["download_speed"] = 0
                 entry["each_second_total_download"] = 0
-                _active_download_keys.discard((cid, mid))
+                _active_download_keys.discard(key)
+                _task_speed_baselines.pop(key, None)
             elif _is_active_entry(entry):
-                _active_download_keys.add((cid, mid))
+                _active_download_keys.add(key)
             else:
-                _active_download_keys.discard((cid, mid))
+                _active_download_keys.discard(key)
+                _task_speed_baselines.pop(key, None)
         else:
-            is_resume_offset = down_byte > 2 * 1024 * 1024
-            each_second_total_download = 0 if is_resume_offset else down_byte
+            resume_baseline = _task_speed_baselines.pop(key, None)
             _progress = round(down_byte / total_size * 100, 1) if total_size > 0 else 0
-            init_speed = 0 if is_resume_offset else max(0, int(down_byte / max(cur_time - start_time, 0.001)))
-            _download_result[cid][mid] = {
+            new_entry = {
                 "down_byte": down_byte,
                 "total_size": total_size,
                 "progress": _progress,
                 "file_name": file_name,
                 "start_time": start_time,
                 "end_time": cur_time,
-                "download_speed": init_speed,
-                "each_second_total_download": each_second_total_download,
+                "download_speed": 0,
+                "each_second_total_download": 0,
                 "task_id": node.task_id,
                 "task_id_display": getattr(node, "task_id_display", ""),
                 "source_chat_title": getattr(node, "source_chat_title", ""),
                 "source_chat_id": getattr(node, "source_chat_id", 0),
                 "source_message_id": getattr(node, "source_message_id", 0),
             }
-            if down_byte >= total_size and total_size > 0:
-                _download_result[cid][mid]["download_speed"] = 0
-                _download_result[cid][mid]["each_second_total_download"] = 0
-                _active_download_keys.discard((cid, mid))
-            elif _is_active_entry(_download_result[cid][mid]):
-                _active_download_keys.add((cid, mid))
+            _download_result[cid][mid] = new_entry
+
+            if (
+                resume_baseline is not None
+                and not _is_redownload
+                and not _waited_in_pause
+                and down_byte >= resume_baseline[0]
+            ):
+                base_byte, base_time = resume_baseline
+                delta_bytes = down_byte - base_byte
+                dt = cur_time - base_time
+                init_speed = _calc_chunk_speed(delta_bytes, dt) if (delta_bytes > 0 and dt > 0.0) else 0
+            elif _waited_in_pause or down_byte <= 0 or down_byte > 2 * 1024 * 1024:
+                init_speed = 0
             else:
-                _active_download_keys.discard((cid, mid))
+                dt = (cur_time - start_time) if (0 < start_time < cur_time) else 0.0
+                init_speed = _calc_chunk_speed(down_byte, dt) if dt > 0.0 else 0
+
+            new_entry["download_speed"] = max(0, init_speed)
+            if down_byte >= total_size and total_size > 0:
+                new_entry["download_speed"] = 0
+                new_entry["each_second_total_download"] = 0
+                _active_download_keys.discard(key)
+                _task_speed_baselines.pop(key, None)
+            elif _is_active_entry(new_entry):
+                _active_download_keys.add(key)
+            else:
+                _active_download_keys.discard(key)
+                _task_speed_baselines.pop(key, None)
         _record_dr_fingerprint_locked(cid)
 
         # 记录真实文件名供单文件任务卡（含后续取消/完成态）展示

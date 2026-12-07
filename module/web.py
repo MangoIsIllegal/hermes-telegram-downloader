@@ -6,6 +6,7 @@ import logging
 import os
 import secrets
 import threading
+import time
 from urllib.parse import urlparse
 
 from flask import Flask, jsonify, make_response, render_template, request
@@ -268,6 +269,7 @@ def _serialize_completed_records(records, offset: int, limit: int, total: int) -
             "download_progress": "100.0",
             "download_progress_raw": 100.0,
             "download_speed": format_speed(0),
+            "download_speed_bps": 0,
             "eta": "",
             "save_path": fpath.replace("\\", "/"),
             "status": "completed",
@@ -646,6 +648,7 @@ def get_download_list():
 
     search_lower = search.lower()
     download_result = snapshot_download_result()
+    now_ts = time.time()
     seen_keys = set()
     result = []
     for chat_id, messages in download_result.items():
@@ -662,10 +665,9 @@ def get_download_list():
             if not progress and value["total_size"] > 0:
                 progress = round(value["down_byte"] / value["total_size"] * 100, 1)
 
-            # Use shared live per-task speed (handles staleness >3s, pause, placeholder, global pause)
-            import time as _now
+            # Use shared live per-task speed (per-task recent window, stall-to-0, pause/cancel/placeholder)
             raw_speed = get_entry_download_speed(
-                value, chat_id=chat_id, msg_id=idx, now=_now.time()
+                value, chat_id=chat_id, msg_id=idx, now=now_ts
             )
             download_speed = format_speed(raw_speed)
 
@@ -724,6 +726,7 @@ def get_download_list():
                 "download_progress": str(progress),
                 "download_progress_raw": progress,
                 "download_speed": download_speed,
+                "download_speed_bps": raw_speed,
                 "eta": eta,
                 "save_path": value["file_name"].replace("\\", "/"),
                 "status": status,
@@ -765,6 +768,7 @@ def get_download_list():
                 "download_progress": "0",
                 "download_progress_raw": 0,
                 "download_speed": format_speed(0),
+                "download_speed_bps": 0,
                 "eta": "",
                 "save_path": (rec.save_path or rec.file_name or "").replace("\\", "/"),
                 "status": "paused" if rec.is_paused else "active",
