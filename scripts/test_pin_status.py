@@ -297,11 +297,9 @@ class TestPinStatus(unittest.TestCase):
             text = bot.sent[0]["text"]
             self.assertIn(PIN_HEADER_ZH, text)
             self.assertIn("⏳", text)
-            self.assertIn("34 KB/s", text)
-            self.assertIn("80 KB/s", text)
-            self.assertIn("2 个", text)
-            self.assertIn("快照值", text)
-            self.assertIn("解除时自动撤销", text)
+            self.assertIn("限速开始时间", text)
+            self.assertIn("活跃任务：2 个", text)
+            self.assertIn("稳定恢复至 200 KB/s 以上", text)
             self.assertIn(PIN_STATUS_SENTINEL, text)
             self.assertNotIn("—", text)
 
@@ -367,10 +365,9 @@ class TestPinStatus(unittest.TestCase):
             self.assertTrue(pyro_bot.pinned[0]["both_sides"])
             body = pyro_bot.sent[0]["text"]
             self.assertIn(PIN_HEADER_ZH, body)
-            self.assertIn("&lt;script&gt;", body)
+            self.assertIn("限速开始时间", body)
+            self.assertIn("活跃任务：3 个", body)
             self.assertNotIn("<script>", body)
-            self.assertIn("快照值", body)
-            self.assertIn("解除时自动撤销", body)
             self.assertNotIn("—", body)
 
         asyncio.run(_run())
@@ -394,7 +391,7 @@ class TestPinStatus(unittest.TestCase):
             self.assertEqual(len(bot.sent), 1)
             self.assertEqual(len(bot.pinned), 1)
 
-            # 2) trigger_reason changes low_throughput -> no_progress -> in-place edit once
+            # 2) trigger_reason changes -> in-place edit once
             act2 = await mgr.sync_state(
                 bot,
                 1433424589,
@@ -407,7 +404,7 @@ class TestPinStatus(unittest.TestCase):
             self.assertEqual(act2, "edited")
             self.assertEqual(len(bot.edited), 1)
             self.assertEqual(bot.edited[0]["message_id"], msg_id)
-            self.assertIn("无新增下载字节", bot.edited[0]["text"])
+            self.assertIn("限速开始时间", bot.edited[0]["text"])
             self.assertEqual(len(bot.sent), 1)
             self.assertEqual(len(bot.pinned), 1)
 
@@ -439,7 +436,7 @@ class TestPinStatus(unittest.TestCase):
             self.assertEqual(mgr.phase, "silent")
             self.assertEqual(len(bot.edited), 3)
             self.assertEqual(bot.edited[2]["message_id"], msg_id)
-            self.assertIn("静默限速", bot.edited[2]["text"])
+            self.assertIn("限速开始时间", bot.edited[2]["text"])
             self.assertEqual(len(bot.sent), 1)
             self.assertEqual(len(bot.pinned), 1)
 

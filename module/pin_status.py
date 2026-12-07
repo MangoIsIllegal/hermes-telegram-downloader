@@ -146,31 +146,20 @@ def render_pin_flood(
 
     if en:
         reason_text = esc(clean_reason) if clean_reason else "Telegram official API rate limit (FloodWait 420)"
-        tasks_text = (
-            f"{tasks_n} download tasks waiting, auto-resumes when expired"
-            if tasks_n > 0
-            else "Queue waiting, auto-resumes when expired"
-        )
         lines = [
             f"<b>{PIN_HEADER_EN}</b>",
-            f"⏳ <b>Rate Limited · Official FloodWait (approx. {esc(dur)} at pin time)</b>",
-            f"Reason: {reason_text}",
-            f"Started: {esc(start_str)} · Affected: {tasks_text}",
-            f"<i>Snapshot at pin time (no live countdown); auto-unpinned on recovery</i>{PIN_STATUS_SENTINEL}",
+            f"⏳ <b>Rate limited</b>: rate-limit start: {esc(start_str)} · active tasks: {tasks_n}",
+            "",
+            "Hint: auto-clears after Telegram releases the official limit",
+            f"{PIN_STATUS_SENTINEL}",
         ]
     else:
-        reason_text = esc(clean_reason) if clean_reason else "Telegram 官方 API 频率限制（FloodWait 420）"
-        tasks_text = (
-            f"{tasks_n} 个下载任务暂停等待，到期自动继续"
-            if tasks_n > 0
-            else "队列暂停等待，到期自动继续"
-        )
         lines = [
             f"<b>{PIN_HEADER_ZH}</b>",
-            f"⏳ <b>限速中 · 官方冷却（置顶时刻约剩 {esc(dur)}）</b>",
-            f"原因：{reason_text}",
-            f"开始：{esc(start_str)} · 受影响任务：{tasks_text}",
-            f"<i>以上为置顶时刻快照值，不实时倒计时；解除时自动撤销</i>{PIN_STATUS_SENTINEL}",
+            f"⏳ <b>限速中</b>:限速开始时间：{esc(start_str)} 活跃任务：{tasks_n} 个",
+            "",
+            "提示：Telegram 官方冷却结束后自动解除",
+            f"{PIN_STATUS_SENTINEL}",
         ]
     return "\n".join(lines)
 
@@ -213,57 +202,20 @@ def render_pin_silent(
             if tasks_n > 0
             else "Queue idle (grace period)"
         )
-        if is_stall:
-            status_line = f"⏳ <b>Rate Limited · Zero-Speed Spikes (elapsed {esc(elapsed_str)} at pin time)</b>"
-            reason_line = (
-                f"Reason: zero-speed buckets {zbr_pct:.0f}% in last {esc(win_str)}, "
-                f"median {p50_val:.1f} KB/s, sustained {esc(stall_str)} (spikes don't reset timer)"
-            )
-        elif is_no_progress:
-            status_line = f"⏳ <b>Rate Limited · Stalled (elapsed {esc(elapsed_str)} at pin time)</b>"
-            reason_line = f"Reason: No new download bytes for {esc(no_prog_str)}"
-        else:
-            status_line = f"⏳ <b>Rate Limited · Silent Throttle (elapsed {esc(elapsed_str)} at pin time)</b>"
-            reason_line = (
-                f"Reason: {esc(win_str)} global avg {avg_val:.0f} KB/s "
-                f"(below threshold {thr_val:.0f} KB/s)"
-            )
         lines = [
             f"<b>{PIN_HEADER_EN}</b>",
-            status_line,
-            reason_line,
-            f"Started: {esc(start_str)} · Active tasks: {tasks_text}",
-            f"Hint: Auto-clears after sustaining above {exit_val:.0f} KB/s",
-            f"<i>Snapshot at pin time; auto-unpinned on recovery</i>{PIN_STATUS_SENTINEL}",
+            f"⏳ <b>Rate limited</b>: rate-limit start: {esc(start_str)} · active tasks: {tasks_n}",
+            "",
+            f"Hint: auto-clears after sustaining above {exit_val:.0f} KB/s",
+            f"{PIN_STATUS_SENTINEL}",
         ]
     else:
-        tasks_text = (
-            f"{tasks_n} 个（下载照常进行）"
-            if tasks_n > 0
-            else "当前队列空闲（宽限保持中）"
-        )
-        if is_stall:
-            status_line = f"⏳ <b>限速中 · 零速尖峰形态（置顶时刻已持续 {esc(elapsed_str)}）</b>"
-            reason_line = (
-                f"原因：近 {esc(win_str)} 零速桶占比 {zbr_pct:.0f}%、"
-                f"中位桶速 {p50_val:.1f} KB/s，已持续 {esc(stall_str)}（尖峰不重置计时）"
-            )
-        elif is_no_progress:
-            status_line = f"⏳ <b>限速中 · 静默卡顿（置顶时刻已持续 {esc(elapsed_str)}）</b>"
-            reason_line = f"原因：全局已连续 {esc(no_prog_str)} 无新增下载字节"
-        else:
-            status_line = f"⏳ <b>限速中 · 静默限速（置顶时刻已持续 {esc(elapsed_str)}）</b>"
-            reason_line = (
-                f"原因：近 {esc(win_str)} 全局均速 {avg_val:.0f} KB/s"
-                f"（低于阈值 {thr_val:.0f} KB/s）"
-            )
         lines = [
             f"<b>{PIN_HEADER_ZH}</b>",
-            status_line,
-            reason_line,
-            f"开始：{esc(start_str)} · 活跃任务：{tasks_text}",
+            f"⏳ <b>限速中</b>:限速开始时间：{esc(start_str)} 活跃任务：{tasks_n} 个",
+            "",
             f"提示：稳定恢复至 {exit_val:.0f} KB/s 以上后自动解除",
-            f"<i>以上为置顶时刻快照值，解除时自动撤销</i>{PIN_STATUS_SENTINEL}",
+            f"{PIN_STATUS_SENTINEL}",
         ]
     return "\n".join(lines)
 

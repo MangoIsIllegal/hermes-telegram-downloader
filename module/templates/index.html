@@ -2615,20 +2615,9 @@ function renderBanners() {
     if (subEl) {
       const t = state.throttle;
       const tasksText = t.activeTasks > 0 ? `，活跃任务 ${t.activeTasks} 个` : '';
-      if (t.triggerReason === 'no_progress') {
-        subEl.textContent = `全局已连续 ${Math.max(0, Math.round(t.noProgressSec || 0))} 秒无新增下载字节${tasksText}。任务继续运行中，稳定恢复后自动解除。`;
-      } else if (t.triggerReason === 'stall_pattern') {
-        const stallWin = Math.max(10, Math.round(t.stallWindowSec || 60));
-        const zPct = Math.round((Number(t.zeroBucketRatio || 0)) * 100);
-        const p50Str = Number(t.p50Kbps || 0).toFixed(1);
-        const avgStr = Number(t.avgKbps || 0).toFixed(1);
-        subEl.textContent = `近 ${stallWin} 秒零速桶占比 ${zPct}%（中位速率 ${p50Str} KB/s，均速 ${avgStr} KB/s${tasksText}），任务继续运行中，稳定恢复后自动解除。`;
-      } else {
-        const winMin = Math.max(1, Math.round((t.windowSec || 120) / 60));
-        const avgStr = Number(t.avgKbps || 0).toFixed(1);
-        const thrStr = Number(t.thresholdKbps || 80).toFixed(0);
-        subEl.textContent = `近 ${winMin} 分钟全局均速 ${avgStr} KB/s（低于阈值 ${thrStr} KB/s${tasksText}），任务继续运行中，稳定恢复后自动解除。`;
-      }
+      const winSec = Math.max(10, Math.round(t.stallWindowSec || t.windowSec || 60));
+      const avgStr = Number(t.avgKbps || 0).toFixed(1);
+      subEl.textContent = `近 ${winSec} 秒平均速度 ${avgStr} KB/s${tasksText}，任务继续运行中，稳定恢复后自动解除。`;
     }
   }
 
