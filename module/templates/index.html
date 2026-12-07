@@ -2236,7 +2236,11 @@ async function api(url, opts) {
   }
   return fetch(url, o);
 }
-async function apiJson(url, opts) { const r = await api(url, opts); return r.json(); }
+async function apiJson(url, opts) {
+  const r = await api(url, opts);
+  if (!r.ok) throw new Error('HTTP ' + r.status);
+  return r.json();
+}
 
 function fmtFlood(s) {
   const sec = Math.max(0, Math.floor(Number(s) || 0));
@@ -2261,17 +2265,48 @@ function formatBytes(bytes) {
   }
   return idx === 0 ? `${Math.round(v)} B` : `${v.toFixed(idx >= 3 ? 2 : 1)} ${units[idx]}`;
 }
-function parseSpeedToMBs(str) {
+function formatSpeedBps(bps) {
+  const n = Number(bps);
+  if (!isFinite(n) || n <= 0) return '0.00 B/s';
+  const units = ['B', 'KB', 'MB', 'GB', 'TB'];
+  let idx = 0;
+  let v = n;
+  while (v >= 1024 && idx < units.length - 1) {
+    v /= 1024;
+    idx++;
+  }
+  return `${v.toFixed(2)} ${units[idx]}/s`;
+}
+function parseSpeedToBps(str) {
+  if (typeof str === 'number') return isFinite(str) && str > 0 ? str : 0;
   if (!str || typeof str !== 'string') return 0;
   const m = str.trim().match(/^([\d.]+)\s*([KMGTP]?i?B)\/s$/i);
   if (!m) return 0;
   const val = parseFloat(m[1]);
-  if (!isFinite(val)) return 0;
-  const u = m[2].toUpperCase();
-  if (u.startsWith('G')) return val * 1024;
-  if (u.startsWith('M')) return val;
-  if (u.startsWith('K')) return val / 1024;
-  return val / (1024 * 1024);
+  if (!isFinite(val) || val <= 0) return 0;
+  const rawUnit = m[2];
+  if (rawUnit === 'b') return val * 0.125;
+  const u = rawUnit.toUpperCase();
+  if (u.startsWith('T')) return val * 1024 * 1024 * 1024 * 1024;
+  if (u.startsWith('G')) return val * 1024 * 1024 * 1024;
+  if (u.startsWith('M')) return val * 1024 * 1024;
+  if (u.startsWith('K')) return val * 1024;
+  return val;
+}
+function normalizeSpeedLabel(rawLabel, rawBps) {
+  if (rawBps !== undefined && rawBps !== null && isFinite(Number(rawBps))) {
+    return formatSpeedBps(Math.max(0, Number(rawBps)));
+  }
+  if (!rawLabel || typeof rawLabel !== 'string') return '0.00 B/s';
+  const trimmed = rawLabel.trim();
+  if (!trimmed) return '0.00 B/s';
+  if (/^[\d.]+\s*[KMGTP]?i?B\/s$/i.test(trimmed)) {
+    return formatSpeedBps(parseSpeedToBps(trimmed));
+  }
+  return trimmed;
+}
+function parseSpeedToMBs(str) {
+  return parseSpeedToBps(str) / (1024 * 1024);
 }
 function fileKindIcon(name) {
   const n = (name || '').toLowerCase();
@@ -2437,8 +2472,14 @@ function applyTheme() {
    Telemetry, Banners, Counts & Header
    ========================================================================== */
 function renderSparkline() {
-  const hist = state.speedHistory;
-  const maxVal = Math.max(1, ...hist) * 1.15;
+  const lineEl = $('#sparkLine');
+  const areaEl = $('#sparkArea');
+  if (!lineEl || !areaEl) return;
+  const rawHist = Array.isArray(state.speedHistory) && state.speedHistory.length >= 2
+    ? state.speedHistory
+    : [0, 0];
+  const hist = rawHist.map(v => (typeof v === 'number' && isFinite(v) && v > 0 ? v : 0));
+  const maxVal = Math.max(0.05, ...hist) * 1.15;
   const w = 220, h = 30;
   const pts = hist.map((v, i) => {
     const x = (i / (hist.length - 1)) * w;
@@ -2447,87 +2488,101 @@ function renderSparkline() {
   });
   const lineD = pts.map((p, i) => `${i === 0 ? 'M' : 'L'}${p[0]},${p[1]}`).join(' ');
   const areaD = `${lineD} L${w},${h} L0,${h} Z`;
-  $('#sparkLine').setAttribute('d', lineD);
-  $('#sparkArea').setAttribute('d', areaD);
+  lineEl.setAttribute('d', lineD);
+  areaEl.setAttribute('d', areaD);
 }
 
 function renderTelemetry() {
-  const activeWorkers = state.activeTasks.filter(t => t.status === 'active' && t.phase !== 'fetching').length;
-  const fetchingCount = state.activeTasks.filter(t => t.status === 'active' && t.phase === 'fetching').length;
-  const pausedCount = state.activeTasks.filter(t => t.status === 'paused').length;
-  const maxW = state.maxWorkers;
-  const maxWText = maxW ? String(maxW) : '–';
+  try {
+    const tasks = Array.isArray(state.activeTasks) ? state.activeTasks : [];
+    const activeWorkers = tasks.filter(t => t.status === 'active' && t.phase !== 'fetching').length;
+    const fetchingCount = tasks.filter(t => t.status === 'active' && t.phase === 'fetching').length;
+    const pausedCount = tasks.filter(t => t.status === 'paused').length;
+    const maxW = state.maxWorkers;
+    const maxWText = maxW ? String(maxW) : '–';
+    const speedText = state.downloadSpeed || '0.00 B/s';
 
-  $('#totalSpeed').textContent = state.downloadSpeed;
-  $('#mobSpeed').textContent = state.downloadSpeed;
-  $('#tabSpeed').textContent = state.downloadSpeed;
+    ['#totalSpeed', '#mobSpeed', '#tabSpeed'].forEach(sel => {
+      const el = $(sel);
+      if (el) el.textContent = speedText;
+    });
 
-  $('#activeStat').innerHTML = `${activeWorkers}<span>/${maxWText}</span>`;
-  $('#mobWorkers').textContent = `${activeWorkers}/${maxWText}`;
-  $('#tabWorkers').textContent = `${activeWorkers}/${maxWText}`;
-  $('#mobConcVal').textContent = maxWText;
+    const activeStatEl = $('#activeStat');
+    if (activeStatEl) activeStatEl.innerHTML = `${activeWorkers}<span>/${maxWText}</span>`;
+    const mobWorkersEl = $('#mobWorkers');
+    if (mobWorkersEl) mobWorkersEl.textContent = `${activeWorkers}/${maxWText}`;
+    const tabWorkersEl = $('#tabWorkers');
+    if (tabWorkersEl) tabWorkersEl.textContent = `${activeWorkers}/${maxWText}`;
+    const mobConcEl = $('#mobConcVal');
+    if (mobConcEl) mobConcEl.textContent = maxWText;
 
-  // Status dot & tag
-  const isFlood = state.floodWait.active && state.floodWait.remaining > 0;
-  const dotCls = isFlood ? 'flood' : (!state.isDownloading ? 'paused' : '');
-  ['#railStatusDot', '#mobStatusDot', '#tabStatusDot'].forEach(sel => {
-    const el = $(sel);
-    if (el) el.className = 'status-dot' + (dotCls ? ' ' + dotCls : '');
-  });
-  const tag = $('#railStateTag');
-  if (isFlood) {
-    tag.textContent = 'TG 限速等待';
-    tag.className = 'tele-state-tag flood';
-    tag.title = state.floodWait.reason || 'Telegram 官方 FloodWait 420 冷却中';
-  } else if (!state.isDownloading) {
-    tag.textContent = '已全部暂停';
-    tag.className = 'tele-state-tag paused';
-    tag.title = '';
-  } else if (state.throttle.active) {
-    tag.textContent = '静默限速';
-    tag.className = 'tele-state-tag paused';
-    tag.title = state.throttle.triggerReason === 'no_progress'
-      ? `连续 ${state.throttle.noProgressSec}s 无新增字节`
-      : (state.throttle.triggerReason === 'stall_pattern'
-        ? `近 ${state.throttle.stallWindowSec || 60}s 零速桶占比 ${Math.round((state.throttle.zeroBucketRatio || 0) * 100)}%，中位速率 ${Number(state.throttle.p50Kbps || 0).toFixed(1)} KB/s`
-        : `近 ${Math.max(1, Math.round((state.throttle.windowSec || 120) / 60))} 分钟均速 ${Number(state.throttle.avgKbps || 0).toFixed(1)} KB/s (阈值 ${state.throttle.thresholdKbps || 80} KB/s)`);
-  } else {
-    tag.textContent = activeWorkers > 0 ? '下载中' : '队列空闲';
-    tag.className = 'tele-state-tag';
-    tag.title = '';
-  }
-
-  // Worker slots (only update DOM when signature changes)
-  const slotsEl = $('#workerSlots');
-  const limit = maxW || 0;
-  const slotsSig = `${limit}|${activeWorkers}|${fetchingCount}|${pausedCount}|${state.isDownloading}|${isFlood}`;
-  if (slotsEl.dataset.sig !== slotsSig) {
-    slotsEl.dataset.sig = slotsSig;
-    let slotsHtml = '';
-    for (let i = 0; i < 6; i++) {
-      let cls = 'slot-bar';
-      if (limit > 0 && i >= limit) cls += ' off';
-      else if (i < activeWorkers && state.isDownloading && !isFlood) cls += ' active';
-      else if (i < activeWorkers + fetchingCount && state.isDownloading) cls += ' fetch';
-      else if (i < activeWorkers + fetchingCount + pausedCount) cls += ' paused';
-      slotsHtml += `<span class="${cls}"></span>`;
+    // Status dot & tag
+    const isFlood = !!(state.floodWait && state.floodWait.active && state.floodWait.remaining > 0);
+    const dotCls = isFlood ? 'flood' : (!state.isDownloading ? 'paused' : '');
+    ['#railStatusDot', '#mobStatusDot', '#tabStatusDot'].forEach(sel => {
+      const el = $(sel);
+      if (el) el.className = 'status-dot' + (dotCls ? ' ' + dotCls : '');
+    });
+    const tag = $('#railStateTag');
+    if (tag) {
+      if (isFlood) {
+        tag.textContent = 'TG 限速等待';
+        tag.className = 'tele-state-tag flood';
+        tag.title = state.floodWait.reason || 'Telegram 官方 FloodWait 420 冷却中';
+      } else if (!state.isDownloading) {
+        tag.textContent = '已全部暂停';
+        tag.className = 'tele-state-tag paused';
+        tag.title = '';
+      } else if (state.throttle && state.throttle.active) {
+        tag.textContent = '静默限速';
+        tag.className = 'tele-state-tag paused';
+        tag.title = state.throttle.triggerReason === 'no_progress'
+          ? `连续 ${state.throttle.noProgressSec}s 无新增字节`
+          : (state.throttle.triggerReason === 'stall_pattern'
+            ? `近 ${state.throttle.stallWindowSec || 60}s 零速桶占比 ${Math.round((state.throttle.zeroBucketRatio || 0) * 100)}%，中位速率 ${Number(state.throttle.p50Kbps || 0).toFixed(1)} KB/s`
+            : `近 ${Math.max(1, Math.round((state.throttle.windowSec || 120) / 60))} 分钟均速 ${Number(state.throttle.avgKbps || 0).toFixed(1)} KB/s (阈值 ${state.throttle.thresholdKbps || 80} KB/s)`);
+      } else {
+        tag.textContent = activeWorkers > 0 ? '下载中' : '队列空闲';
+        tag.className = 'tele-state-tag';
+        tag.title = '';
+      }
     }
-    slotsEl.innerHTML = slotsHtml;
-  }
 
-  // Concurrency buttons pressed & disabled state
-  $$('.conc-btn').forEach(b => {
-    b.setAttribute('aria-pressed', String(maxW !== null && Number(b.dataset.n) === maxW));
-    b.disabled = state.savingWorkers;
-  });
+    // Worker slots (only update DOM when signature changes)
+    const slotsEl = $('#workerSlots');
+    if (slotsEl) {
+      const limit = maxW || 0;
+      const slotsSig = `${limit}|${activeWorkers}|${fetchingCount}|${pausedCount}|${state.isDownloading}|${isFlood}`;
+      if (slotsEl.dataset.sig !== slotsSig) {
+        slotsEl.dataset.sig = slotsSig;
+        let slotsHtml = '';
+        for (let i = 0; i < 6; i++) {
+          let cls = 'slot-bar';
+          if (limit > 0 && i >= limit) cls += ' off';
+          else if (i < activeWorkers && state.isDownloading && !isFlood) cls += ' active';
+          else if (i < activeWorkers + fetchingCount && state.isDownloading) cls += ' fetch';
+          else if (i < activeWorkers + fetchingCount + pausedCount) cls += ' paused';
+          slotsHtml += `<span class="${cls}"></span>`;
+        }
+        slotsEl.innerHTML = slotsHtml;
+      }
+    }
 
-  renderSparkline();
-  renderGlobalPause();
+    // Concurrency buttons pressed & disabled state
+    $$('.conc-btn').forEach(b => {
+      b.setAttribute('aria-pressed', String(maxW !== null && Number(b.dataset.n) === maxW));
+      b.disabled = state.savingWorkers;
+    });
+
+    renderSparkline();
+    renderGlobalPause();
+  } catch (e) {}
 }
 
 function renderGlobalPause() {
   const railBtn = $('#railGlobalPause');
   const mobBtn = $('#mobGlobalPause');
+  if (!railBtn || !mobBtn) return;
   const desired = state.isDownloading ? 'downloading' : 'paused';
   if (railBtn.dataset.state === desired) return;
   railBtn.dataset.state = desired;
@@ -2703,19 +2758,35 @@ async function fetchStorageBackend() {
   } catch (e) {}
 }
 
-async function fetchDownloadStatus() {
-  if (inFlight.status) return;
+let _statusAbort = null;
+async function fetchDownloadStatus(force = false) {
+  if (inFlight.status) {
+    if (!force) return;
+    try { if (_statusAbort) _statusAbort.abort(); } catch (e) {}
+    inFlight.status = false;
+  }
   inFlight.status = true;
+  const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+  _statusAbort = ctrl;
+  const timer = ctrl ? setTimeout(() => { try { ctrl.abort(); } catch (e) {} }, 8000) : null;
   try {
-    const d = await apiJson('/get_download_status');
-    if (d && d.download_speed) {
-      state.downloadSpeed = d.download_speed;
-      state.speedHistory.push(parseSpeedToMBs(d.download_speed));
+    const d = await apiJson('/get_download_status', ctrl ? { signal: ctrl.signal } : undefined);
+    if (d && (d.download_speed !== undefined || d.download_speed_bps !== undefined)) {
+      const hasBps = d.download_speed_bps !== undefined && d.download_speed_bps !== null && isFinite(Number(d.download_speed_bps));
+      const bps = hasBps ? Math.max(0, Number(d.download_speed_bps)) : parseSpeedToBps(d.download_speed);
+      state.downloadSpeed = normalizeSpeedLabel(d.download_speed, hasBps ? bps : undefined);
+      state.speedHistory.push(bps / (1024 * 1024));
       if (state.speedHistory.length > 24) state.speedHistory.shift();
       renderTelemetry();
     }
-  } catch (e) {}
-  inFlight.status = false;
+  } catch (e) {
+  } finally {
+    if (timer) clearTimeout(timer);
+    if (_statusAbort === ctrl) {
+      _statusAbort = null;
+      inFlight.status = false;
+    }
+  }
 }
 
 async function fetchFloodWait() {
@@ -2806,7 +2877,7 @@ function computeActiveMetrics(t) {
   const isIndet = cls === 'fetch' || cls === 'waiting';
   const isPaused = cls === 'paused';
   const pct = Math.max(0, Math.min(100, Number(t.download_progress_raw ?? 0)));
-  const spdLabel = isIndet ? '—' : (isPaused ? '已暂停' : (t.download_speed || '0.00 B/s'));
+  const spdLabel = isIndet ? '—' : (isPaused ? '已暂停' : normalizeSpeedLabel(t.download_speed));
   const spdCls = isPaused ? 'paused' : (isIndet ? 'off' : '');
   const sizeTxt = (t.total_size && t.total_size !== '未知') ? t.total_size : '';
   const etaTxt = (cls === 'download' && t.eta) ? ('剩余 ' + t.eta) : '';
@@ -4431,38 +4502,61 @@ async function init() {
       // L17: When tab is hidden, only keep lightweight status/flood/active polling;
       // visibilitychange refreshes all 6 endpoints immediately when returning.
       _hiddenPollTimer = setInterval(() => {
-        fetchDownloadStatus();
-        fetchFloodWait();
-        fetchActive();
+        try {
+          fetchDownloadStatus();
+          fetchFloodWait();
+          fetchActive();
+        } catch (e) {}
       }, 10000);
     } else {
       _fastPollTimer = setInterval(() => {
-        fetchDownloadStatus();
-        fetchFloodWait();
-        fetchActive();
+        try {
+          fetchDownloadStatus();
+          fetchFloodWait();
+          fetchActive();
+        } catch (e) {}
       }, 1000);
       _midPollTimer = setInterval(() => {
-        pollPendingRefresh();
-        fetchFailed();
+        try {
+          pollPendingRefresh();
+          fetchFailed();
+        } catch (e) {}
       }, 5000);
       _slowPollTimer = setInterval(() => {
-        pollCompletedCount();
-        pollSkippedCount();
+        try {
+          pollCompletedCount();
+          pollSkippedCount();
+        } catch (e) {}
       }, 10000);
     }
+  }
+
+  function _refreshOnWake() {
+    fetchDownloadStatus(true);
+    fetchFloodWait();
+    fetchActive();
+    pollPendingRefresh();
+    fetchFailed();
+    pollCompletedCount();
+    pollSkippedCount();
   }
 
   _startPollTimers();
   document.addEventListener('visibilitychange', () => {
     _startPollTimers();
     if (!document.hidden) {
-      fetchDownloadStatus();
-      fetchFloodWait();
-      fetchActive();
-      pollPendingRefresh();
-      fetchFailed();
-      pollCompletedCount();
-      pollSkippedCount();
+      _refreshOnWake();
+    }
+  });
+  window.addEventListener('pageshow', (e) => {
+    if (e && e.persisted) {
+      _startPollTimers();
+      _refreshOnWake();
+    }
+  });
+  window.addEventListener('online', () => {
+    if (!document.hidden) {
+      _refreshOnWake();
     }
   });
 }

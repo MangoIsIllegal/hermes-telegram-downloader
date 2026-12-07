@@ -17,6 +17,7 @@ Design principles (RATE_LIMIT_V3):
 from __future__ import annotations
 
 import logging
+import math
 import threading
 import time
 from collections import deque
@@ -739,17 +740,28 @@ class GlobalThrottleState:
         *,
         now: Optional[float] = None,
         window_sec: int = 10,
+        smooth_window_sec: int = 60,
         global_paused: bool = False,
     ) -> int:
-        """O(1) recent global download speed in bytes/sec for WebUI dashboard display.
+        """O(1) smoothed global download speed in bytes/sec for WebUI dashboard display.
 
-        Uses the trailing ``window_sec`` seconds of the global byte ring (never scans
-        historical _download_result entries and never zeroes out every 3s for <341 KB/s links).
+        Pyrogram's ``upload.GetFile`` fetches media in 1 MiB chunks and only fires progress
+        callbacks once per chunk. Under throttled links (< 100 KB/s or bursty 1-2 MiB arrivals),
+        a plain 10s boxcar produces a flat ``204.8 KB/s`` plateau followed by a cliff to ``0``.
+
+        Instead, this computes an O(60) burst-interval-aware EWMA over the trailing ring buffer
+        (up to ``max(window_sec, smooth_window_sec)`` seconds) without altering ``evaluate()``:
+        - Adapts decay time constant ``tau`` from the inter-arrival spacing of active bursts
+          (fast ``~5s`` on continuous/high-speed streams, smooth ``~20s`` on sparse 1 MiB chunks).
+        - Exact on uniform continuous streams, smooth near true mean on periodic 1 MiB chunks,
+          and strictly monotonic decay toward 0 on sudden stalls (no upward bounce).
+        - Immediately returns 0 when paused, idle, or when no bytes arrived in the horizon.
         """
         if global_paused:
             return 0
         ts_now = self._clock() if now is None else float(now)
         win = max(1, int(window_sec))
+        smooth_win = max(1, int(smooth_window_sec))
         with self._lock:
             earliest_start: Optional[float] = None
             has_live = False
@@ -762,23 +774,101 @@ class GlobalThrottleState:
                     earliest_start = eff
             if not has_live:
                 return 0
-            cur_sec = int(ts_now)
-            cutoff = cur_sec - win
-            total = 0
+
+            ring_size = self._ring_size
             ring_ts = self._ring_ts
             ring_bytes = self._ring_bytes
-            for i in range(self._ring_size):
-                ts = ring_ts[i]
-                if cutoff < ts <= cur_sec:
-                    total += ring_bytes[i]
-            if total <= 0:
-                return 0
-            denom = float(win)
+            cur_sec = int(ts_now)
+            eff_horizon = max(1, min(ring_size, max(win, smooth_win)))
+
             if earliest_start is not None:
-                elapsed = max(1.0, ts_now - earliest_start)
-                if elapsed < denom:
-                    denom = elapsed
-            return int(total / denom)
+                span_secs = max(
+                    int(math.ceil(max(1.0, ts_now - earliest_start))),
+                    cur_sec - int(earliest_start) + 1,
+                )
+                w_eff = max(1, min(eff_horizon, span_secs))
+            else:
+                w_eff = eff_horizon
+
+            start_sec = cur_sec - w_eff + 1
+
+            # Single chronological pass over [start_sec, cur_sec] (at most 60 slots)
+            n = 0
+            first_ts = -1
+            last_ts = -1
+            run_prev = -1
+            run_len = 0
+            is_continuous = False
+            burst_count = 0
+            first_burst_ts = -1
+            last_burst_ts = -1
+            active_k: List[int] = []
+            active_b: List[int] = []
+
+            for sec in range(start_sec, cur_sec + 1):
+                idx = sec % ring_size
+                if ring_ts[idx] == sec:
+                    b = ring_bytes[idx]
+                    if b > 0:
+                        if n == 0:
+                            first_ts = sec
+                            first_burst_ts = sec
+                            last_burst_ts = sec
+                            burst_count = 1
+                            run_prev = sec
+                            run_len = 1
+                        else:
+                            if sec - run_prev <= 2:
+                                run_prev = sec
+                                run_len += 1
+                                if run_len >= 4:
+                                    is_continuous = True
+                            else:
+                                burst_count += 1
+                                last_burst_ts = sec
+                                run_prev = sec
+                                run_len = 1
+                        last_ts = sec
+                        n += 1
+                        active_k.append(cur_sec - sec)
+                        active_b.append(b)
+
+            if n == 0:
+                return 0
+
+            tau_min = max(3.0, min(float(win) * 0.5, 6.0))
+            tau_max = min(float(eff_horizon) / 3.0, 20.0)
+            if tau_max < tau_min:
+                tau_max = tau_min
+
+            if is_continuous:
+                avg_gap = (last_ts - first_ts) / float(n - 1)
+            elif burst_count >= 2:
+                avg_gap = (last_burst_ts - first_burst_ts) / float(burst_count - 1)
+            else:
+                # Single chunk or single short burst in window: look back for prior active
+                # second (clamped to earliest_start) to distinguish slow-periodic vs fast-stall.
+                prev_ts = -1
+                lookback_floor = cur_sec - ring_size + 1
+                if earliest_start is not None:
+                    lookback_floor = max(lookback_floor, int(earliest_start))
+                for sec in range(start_sec - 1, lookback_floor - 1, -1):
+                    idx = sec % ring_size
+                    if ring_ts[idx] == sec and ring_bytes[idx] > 0:
+                        prev_ts = sec
+                        break
+                if prev_ts >= 0:
+                    avg_gap = float(first_burst_ts - prev_ts)
+                else:
+                    avg_gap = 12.0
+
+            tau = tau_min if avg_gap < tau_min else (tau_max if avg_gap > tau_max else avg_gap)
+            q = math.exp(-1.0 / tau)
+            denom = (1.0 - (q ** w_eff)) / (1.0 - q)
+            num = 0.0
+            for k, b in zip(active_k, active_b):
+                num += b * (q ** k)
+            return max(0, int(num / denom))
 
     def _can_send_enter_notify_locked(self, ts_now: float) -> bool:
         cfg = self.config

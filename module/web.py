@@ -39,7 +39,7 @@ from module.download_stat import (
 from module.dedupe import get_dedupe_service, reason_label
 from module.runtime import runtime
 from module.storage import get_storage, get_storage_backend_name
-from utils.format import format_byte
+from utils.format import format_byte, format_speed
 
 log = logging.getLogger("werkzeug")
 log.setLevel(logging.ERROR)
@@ -252,7 +252,7 @@ def _serialize_completed_records(records, offset: int, limit: int, total: int) -
             "total_size_bytes": rec.total_size,
             "download_progress": "100.0",
             "download_progress_raw": 100.0,
-            "download_speed": "0.00 B/s",
+            "download_speed": format_speed(0),
             "eta": "",
             "save_path": fpath.replace("\\", "/"),
             "status": "completed",
@@ -494,9 +494,11 @@ def web_clear_skipped():
 @_flask_app.route("/get_download_status")
 def get_download_speed():
     """Get download speed"""
+    speed_bps = get_total_download_speed()
     return jsonify(
-        download_speed=format_byte(get_total_download_speed()) + "/s",
-        upload_speed="0.00 B/s"
+        download_speed=format_speed(speed_bps),
+        download_speed_bps=speed_bps,
+        upload_speed=format_speed(0),
     )
 
 
@@ -652,7 +654,7 @@ def get_download_list():
                 last_update = value.get("end_time", 0)
                 if (_now.time() - last_update) > 3.0:
                     raw_speed = 0
-            download_speed = format_byte(raw_speed) + "/s"
+            download_speed = format_speed(raw_speed)
 
             # ETA calculation (use stale-checked speed)
             eta = ""
@@ -749,7 +751,7 @@ def get_download_list():
                 "total_size_bytes": rec.total_size,
                 "download_progress": "0",
                 "download_progress_raw": 0,
-                "download_speed": "0.00 B/s",
+                "download_speed": format_speed(0),
                 "eta": "",
                 "save_path": (rec.save_path or rec.file_name or "").replace("\\", "/"),
                 "status": "paused" if rec.is_paused else "active",

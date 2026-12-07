@@ -20,44 +20,39 @@ class Link:
     topic_id: Optional[int] = None
 
 
-def format_byte(size: float, dot=2):
-    """format byte"""
+_SIZE_UNITS = (
+    "B", "KB", "MB", "GB", "TB", "PB", "EB", "ZB", "YB", "BB", "NB", "DB", "CB"
+)
 
-    # pylint: disable = R0912
-    if 0 <= size < 1:
-        human_size = str(round(size / 0.125, dot)) + "b"
-    elif 1 <= size < 1024:
-        human_size = str(round(size, dot)) + "B"
-    elif math.pow(1024, 1) <= size < math.pow(1024, 2):
-        human_size = str(round(size / math.pow(1024, 1), dot)) + "KB"
-    elif math.pow(1024, 2) <= size < math.pow(1024, 3):
-        human_size = str(round(size / math.pow(1024, 2), dot)) + "MB"
-    elif math.pow(1024, 3) <= size < math.pow(1024, 4):
-        human_size = str(round(size / math.pow(1024, 3), dot)) + "GB"
-    elif math.pow(1024, 4) <= size < math.pow(1024, 5):
-        human_size = str(round(size / math.pow(1024, 4), dot)) + "TB"
-    elif math.pow(1024, 5) <= size < math.pow(1024, 6):
-        human_size = str(round(size / math.pow(1024, 5), dot)) + "PB"
-    elif math.pow(1024, 6) <= size < math.pow(1024, 7):
-        human_size = str(round(size / math.pow(1024, 6), dot)) + "EB"
-    elif math.pow(1024, 7) <= size < math.pow(1024, 8):
-        human_size = str(round(size / math.pow(1024, 7), dot)) + "ZB"
-    elif math.pow(1024, 8) <= size < math.pow(1024, 9):
-        human_size = str(round(size / math.pow(1024, 8), dot)) + "YB"
-    elif math.pow(1024, 9) <= size < math.pow(1024, 10):
-        human_size = str(round(size / math.pow(1024, 9), dot)) + "BB"
-    elif math.pow(1024, 10) <= size < math.pow(1024, 11):
-        human_size = str(round(size / math.pow(1024, 10), dot)) + "NB"
-    elif math.pow(1024, 11) <= size < math.pow(1024, 12):
-        human_size = str(round(size / math.pow(1024, 11), dot)) + "DB"
-    elif math.pow(1024, 12) <= size:
-        human_size = str(round(size / math.pow(1024, 12), dot)) + "CB"
-    else:
+
+def format_byte(size: float, dot: int = 2) -> str:
+    """Format a non-negative byte size as 'X.XX UNIT' (e.g. '0.00 B', '204.80 KB')."""
+    if size < 0 or math.isnan(size):
         raise ValueError(
-            f'format_byte() takes number than or equal to 0, " \
-            " but less than 0 given. {size}'
+            f"format_byte() takes number than or equal to 0, "
+            f"but less than 0 given. {size}"
         )
-    return human_size
+    if math.isinf(size):
+        return f"inf {_SIZE_UNITS[-1]}"
+    prec = max(0, int(dot))
+    val = float(size)
+    unit_idx = 0
+    max_idx = len(_SIZE_UNITS) - 1
+    while val >= 1024.0 and unit_idx < max_idx:
+        val /= 1024.0
+        unit_idx += 1
+    return f"{val:.{prec}f} {_SIZE_UNITS[unit_idx]}"
+
+
+def format_speed(bps: float, dot: int = 2) -> str:
+    """Format a download/upload speed in bytes/sec as 'X.XX UNIT/s' (e.g. '0.00 B/s')."""
+    try:
+        val = float(bps)
+    except (TypeError, ValueError):
+        val = 0.0
+    if not math.isfinite(val) or val <= 0.0:
+        val = 0.0
+    return f"{format_byte(val, dot=dot)}/s"
 
 
 class SearchDateTimeResult:
