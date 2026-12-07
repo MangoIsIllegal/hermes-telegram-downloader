@@ -14,6 +14,7 @@ import logging
 import os
 import threading
 import time
+from collections import deque
 from enum import Enum
 from typing import Iterable, Optional, Sequence
 
@@ -52,16 +53,19 @@ _download_result: dict = {}
 _active_download_keys: set = set()  # set[(cid, mid)] of incomplete, non-placeholder entries
 _dr_fingerprint: dict = {}          # cid -> (id(messages_dict), len(messages_dict)) for O(chats) drift detection
 _task_speed_baselines: dict = {}    # (cid, mid) -> (baseline_byte, baseline_time) one-shot anchor for resume
+_task_speed_samples: dict = {}      # (cid, mid) -> deque[(timestamp, down_byte)] for rolling throughput
 _download_state: DownloadState = DownloadState.Downloading
 _paused_tasks: set = set()
 _downloads_loaded: bool = False
 
 # Per-task live display speed parameters (display-only; never used for rate-limit V3).
-# With 256 KiB get_file chunks, a 64 KB/s task fires a progress callback every ~4s
-# (and even 30 KB/s fires every ~8.5s), so a 10s hard stale cutoff cleanly zeroes
-# stalled/idle tasks without false-zeroing slow active downloads.
+# The UI displays actual throughput over a rolling window of observed byte samples,
+# not a single chunk's delta and not a global EMA.  10 seconds is long enough to
+# span two 256 KiB callbacks on a slow (~30 KB/s) task and short enough that a
+# stalled task falls to zero promptly.
 _TASK_SPEED_MIN_DT_SEC: float = 0.005
-_TASK_SPEED_STALE_SEC: float = 10.0
+_TASK_SPEED_WINDOW_SEC: float = 10.0
+_TASK_SPEED_SAMPLE_MAX: int = 120
 
 
 def _calc_chunk_speed(delta_bytes: int, elapsed_sec: float) -> int:
@@ -69,6 +73,86 @@ def _calc_chunk_speed(delta_bytes: int, elapsed_sec: float) -> int:
     if delta_bytes <= 0 or elapsed_sec <= 0.0:
         return 0
     return max(0, int(delta_bytes / max(elapsed_sec, _TASK_SPEED_MIN_DT_SEC)))
+
+
+def _clear_task_speed_samples_locked(cid: str, mid: str) -> None:
+    """Drop rolling throughput samples for one task (caller must hold _sync_lock)."""
+    _task_speed_samples.pop((_norm_id(cid), _norm_id(mid)), None)
+
+
+def _record_task_speed_sample_locked(cid: str, mid: str, down_byte: int, now: float) -> None:
+    """Append one real progress observation for rolling throughput (caller holds _sync_lock)."""
+    key = (_norm_id(cid), _norm_id(mid))
+    if not key[0] or not key[1]:
+        return
+    samples = _task_speed_samples.get(key)
+    if samples is None:
+        samples = deque()
+        _task_speed_samples[key] = samples
+    try:
+        byte_val = max(0, int(down_byte or 0))
+    except (TypeError, ValueError):
+        byte_val = 0
+    ts = float(now)
+    # A restarted/resumed task can report a lower byte offset; discard the stale
+    # tail instead of producing a negative rate.
+    if samples and byte_val < samples[-1][1]:
+        samples.clear()
+    samples.append((ts, byte_val))
+    cutoff = ts - _TASK_SPEED_WINDOW_SEC
+    while samples and samples[0][0] < cutoff:
+        samples.popleft()
+    while len(samples) > _TASK_SPEED_SAMPLE_MAX:
+        samples.popleft()
+
+
+def _rolling_task_speed_locked(entry: Optional[dict], *, cid: str, mid: str, now: float) -> int:
+    """Actual throughput over the recent observation window (caller holds _sync_lock).
+
+    This is a rolling byte/time measurement, not an EMA and not a single chunk's
+    instantaneous delta. It uses only bytes actually reported by Pyrogram progress
+    callbacks, so it never invents traffic between callbacks.
+    """
+    key = (_norm_id(cid), _norm_id(mid))
+    samples = _task_speed_samples.get(key)
+    if samples is not None:
+        cutoff = now - _TASK_SPEED_WINDOW_SEC
+        while samples and samples[0][0] < cutoff:
+            samples.popleft()
+        if len(samples) >= 2:
+            first_ts, first_byte = samples[0]
+            last_ts, last_byte = samples[-1]
+            dt = last_ts - first_ts
+            delta = last_byte - first_byte
+            if dt > 0.0 and delta > 0:
+                return max(0, int(delta / dt))
+            return 0
+        if len(samples) == 1:
+            # One point is not a throughput window yet. Keep the per-chunk value
+            # only while it is fresh; otherwise there is no current rate.
+            if now - samples[0][0] >= _TASK_SPEED_WINDOW_SEC:
+                return 0
+            try:
+                return max(0, int(entry.get("download_speed", 0) or 0))
+            except (TypeError, ValueError):
+                return 0
+        return 0
+    # Legacy snapshots / tests without sample history fall back to the stored
+    # per-chunk value, still guarded by its last update timestamp.
+    try:
+        raw = max(0, int(entry.get("download_speed", 0) or 0))
+    except (TypeError, ValueError):
+        return 0
+    if raw <= 0:
+        return 0
+    try:
+        end_ts = float(entry.get("end_time", 0) or 0)
+    except (TypeError, ValueError):
+        end_ts = 0.0
+    if end_ts > 0.0 and (now - end_ts) >= _TASK_SPEED_WINDOW_SEC:
+        return 0
+    return raw
+
 
 # L-04(3): Cancelled incomplete tasks with timestamp TTL (7 days) to prevent unbounded growth
 _CANCELLED_TASK_TTL = 7 * 24 * 3600
@@ -162,12 +246,11 @@ def _entry_effective_speed_locked(
     now: Optional[float] = None,
     stale_sec: float = 0.0,
 ) -> int:
-    """Return effective integer download speed (bytes/sec) for one entry (caller must hold _sync_lock).
+    """Return actual throughput (bytes/sec) for one active task (caller holds _sync_lock).
 
-    Uses the task's per-chunk delta/time speed stored on the entry and applies a
-    hard stale threshold (default 10s) so idle/stalled tasks display 0 without
-    global smoothing. Total speed is the exact integer sum of this function across
-    active tasks. Completed / placeholder / paused / cancelled entries always return 0.
+    The rolling window uses real Pyrogram progress samples.  It is not a global
+    EMA; total speed is the exact integer sum of this function across active tasks.
+    Completed / placeholder / paused / cancelled entries always return 0.
     """
     if _download_state == DownloadState.StopDownload:
         return 0
@@ -189,21 +272,7 @@ def _entry_effective_speed_locked(
         or (tid_display and _is_task_cancelled_locked(tid_display, ts_now))
     ):
         return 0
-    try:
-        raw_speed = max(0, int(entry.get("download_speed", 0) or 0))
-    except (TypeError, ValueError):
-        raw_speed = 0
-    if raw_speed <= 0:
-        return 0
-
-    try:
-        end_ts = float(entry.get("end_time", 0) or 0)
-    except (TypeError, ValueError):
-        end_ts = 0.0
-    cutoff = stale_sec if stale_sec > 0.0 else _TASK_SPEED_STALE_SEC
-    if end_ts > 0.0 and (ts_now - end_ts) >= cutoff:
-        return 0
-    return raw_speed
+    return _rolling_task_speed_locked(entry, cid=cid, mid=mid, now=ts_now)
 
 
 def get_entry_download_speed(
@@ -245,6 +314,7 @@ def reset_task_speed_baseline(
     ts_now = time.time() if now is None else float(now)
     with _sync_lock:
         _task_speed_baselines[(cid, mid)] = (max(0, int(baseline_byte or 0)), ts_now)
+        _task_speed_samples[(cid, mid)] = deque([(ts_now, max(0, int(baseline_byte or 0)))])
         entry = _download_result.get(cid, {}).get(mid)
         if entry is not None:
             entry["download_speed"] = 0
@@ -259,6 +329,7 @@ def zero_task_download_speed(chat_id, msg_id) -> None:
         return
     with _sync_lock:
         _task_speed_baselines.pop((cid, mid), None)
+        _task_speed_samples.pop((cid, mid), None)
         entry = _download_result.get(cid, {}).get(mid)
         if entry is not None:
             entry["download_speed"] = 0
@@ -431,6 +502,7 @@ def ensure_placeholder(
         }
         _active_download_keys.discard((cid, mid))
         _task_speed_baselines.pop((cid, mid), None)
+        _task_speed_samples.pop((cid, mid), None)
         _record_dr_fingerprint_locked(cid)
     global_throttle_state.register_active_task(
         f"{cid}_{mid}",
@@ -1236,6 +1308,10 @@ async def update_download_status(
             else:
                 _active_download_keys.discard(key)
                 _task_speed_baselines.pop(key, None)
+        if down_byte < total_size and total_size > 1:
+            _record_task_speed_sample_locked(cid, mid, down_byte, cur_time)
+        else:
+            _task_speed_samples.pop(key, None)
         _record_dr_fingerprint_locked(cid)
 
         # 记录真实文件名供单文件任务卡（含后续取消/完成态）展示
@@ -1339,7 +1415,8 @@ def load_downloads(force: bool = False):
                             "source_chat_title": rec.chat_title or "",
                         }
                         _active_download_keys.discard((cid, mid))
-                _record_dr_fingerprint_locked()
+                        _task_speed_samples.pop((cid, mid), None)
+                        _record_dr_fingerprint_locked(cid)
             _downloads_loaded = True
 
         logger.info(
