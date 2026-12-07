@@ -1687,7 +1687,7 @@ async def _finish_forward_media(
                     from module.group_caption import ensure_group_caption
 
                     await ensure_group_caption(
-                        client, eff_chat_id, src_mgid, eff_msg_id, _bot.app
+                        _bot.client or client, eff_chat_id, src_mgid, eff_msg_id, _bot.app
                     )
                 except Exception:
                     pass
