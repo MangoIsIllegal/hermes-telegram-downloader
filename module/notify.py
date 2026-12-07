@@ -10,14 +10,16 @@
 from __future__ import annotations
 
 import asyncio
+from collections import deque
 import html
 import logging
 import os
 import re
+import threading
 import time
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Deque, Dict, Iterable, List, Optional, Sequence, Tuple
 
 try:
     from loguru import logger
@@ -38,9 +40,10 @@ from utils.format import (
 
 MAX_CARD_CHARS = 3800
 MAX_FAILED_ITEMS = 5
-MIN_EDIT_INTERVAL = 5.0
-KEEPALIVE_INTERVAL = 30.0
-PROGRESS_BUCKET_STEP = 10
+PROGRESS_STEP_PCT = 20
+PROGRESS_BUCKET_STEP = PROGRESS_STEP_PCT
+DEFAULT_EDIT_GLOBAL_PER_MIN = 10
+DEFAULT_EDIT_WINDOW_SEC = 60.0
 MAX_FINAL_RETRIES = 3
 ELAPSED_DISPLAY_MIN_SECONDS = 60.0
 STOP_PANEL_MAX_ITEMS = 8
@@ -2108,6 +2111,238 @@ async def send_html(
         raise
 
 
+# =============================================================================
+# 通知配置与全局编辑闸门（GlobalEditGate：per-chat 滑窗令牌桶 + 全局 FloodWait 420 抑制）
+# =============================================================================
+
+
+@dataclass
+class NotifyConfig:
+    """notify 配置段（旧配置缺省时全部采用安全默认值，零侵入兼容）。"""
+
+    enabled: bool = True
+    edit_global_per_min: int = DEFAULT_EDIT_GLOBAL_PER_MIN
+    card_progress_step_pct: int = PROGRESS_STEP_PCT
+
+    @classmethod
+    def from_dict(cls, raw: Optional[Dict[str, Any]]) -> "NotifyConfig":
+        if not isinstance(raw, dict):
+            return cls()
+
+        def _parse_bool(val: Any, default: bool) -> bool:
+            if val is None:
+                return default
+            if isinstance(val, bool):
+                return val
+            if isinstance(val, str):
+                return val.strip().lower() not in ("false", "0", "no", "off")
+            return bool(val)
+
+        def _parse_int(val: Any, default: int, *, min_val: int = 1, max_val: Optional[int] = None) -> int:
+            if val is None:
+                return default
+            try:
+                v = max(min_val, int(val))
+                return min(max_val, v) if max_val is not None else v
+            except (TypeError, ValueError):
+                return default
+
+        return cls(
+            enabled=_parse_bool(raw.get("enabled"), True),
+            edit_global_per_min=_parse_int(
+                raw.get("edit_global_per_min"),
+                DEFAULT_EDIT_GLOBAL_PER_MIN,
+                min_val=1,
+            ),
+            card_progress_step_pct=_parse_int(
+                raw.get("card_progress_step_pct"),
+                PROGRESS_STEP_PCT,
+                min_val=1,
+                max_val=100,
+            ),
+        )
+
+
+class GlobalEditGate:
+    """进程级单点 EditMessage 闸门（线程安全）。
+
+    1. 滑窗限速：对同一 chat 在 window_sec（默认 60s）内最多允许 max_per_min（默认 10）次编辑。
+    2. 全局 FloodWait 420 抑制：任意路径捕获 EditMessage 420 后立即置 flood_until = now + fw + 1，
+       所有编辑路径（任务卡 / pin_status / forward 错误卡 / 交互面板等）在冷却期间一律跳过编辑。
+    3. 仅约束编辑类 RPC，不阻断 send_message 发送新消息。
+    """
+
+    def __init__(
+        self,
+        *,
+        max_per_min: int = DEFAULT_EDIT_GLOBAL_PER_MIN,
+        window_sec: float = DEFAULT_EDIT_WINDOW_SEC,
+        clock: Callable[[], float] = time.time,
+    ) -> None:
+        self.max_per_min: int = max(1, int(max_per_min))
+        self.window_sec: float = max(1.0, float(window_sec))
+        self._clock: Callable[[], float] = clock
+        self._lock = threading.RLock()
+
+        self.flood_until: float = 0.0
+        self.flood_reason: str = ""
+        self.flood_hits: int = 0
+        self._chat_buckets: Dict[str, Deque[float]] = {}
+
+    @staticmethod
+    def _chat_key(chat_id: Any) -> str:
+        if chat_id in (None, "", 0):
+            return "_global_"
+        return str(chat_id).strip() or "_global_"
+
+    def _now(self, now: Optional[float] = None) -> float:
+        return self._clock() if now is None else float(now)
+
+    def _prune_locked(self, dq: Deque[float], ts: float) -> None:
+        cutoff = ts - self.window_sec
+        while dq and dq[0] <= cutoff:
+            dq.popleft()
+
+    def configure(
+        self,
+        *,
+        max_per_min: Optional[int] = None,
+        window_sec: Optional[float] = None,
+    ) -> None:
+        with self._lock:
+            if max_per_min is not None:
+                self.max_per_min = max(1, int(max_per_min))
+            if window_sec is not None:
+                self.window_sec = max(1.0, float(window_sec))
+
+    def reset(self) -> None:
+        with self._lock:
+            self.flood_until = 0.0
+            self.flood_reason = ""
+            self.flood_hits = 0
+            self._chat_buckets.clear()
+
+    def note_flood_wait(
+        self,
+        sec: float,
+        reason: str = "",
+        *,
+        chat_id: Any = None,
+        now: Optional[float] = None,
+    ) -> float:
+        """记录 EditMessage 420 惩罚，立即关闭全局编辑闸门至 now + sec + 1。"""
+        with self._lock:
+            ts = self._now(now)
+            wait_val = max(1.0, float(sec or 1.0))
+            until = ts + wait_val + 1.0
+            self.flood_hits += 1
+            if until >= self.flood_until:
+                self.flood_until = until
+                if reason:
+                    self.flood_reason = str(reason)
+            elif reason and not self.flood_reason:
+                self.flood_reason = str(reason)
+            return self.flood_until
+
+    def flood_remaining(self, *, now: Optional[float] = None) -> float:
+        with self._lock:
+            ts = self._now(now)
+            return max(0.0, self.flood_until - ts)
+
+    def is_flood_active(self, *, now: Optional[float] = None) -> bool:
+        return self.flood_remaining(now=now) > 0.0
+
+    def retry_after(self, chat_id: Any = None, *, now: Optional[float] = None) -> float:
+        """返回距离下一次允许编辑的预估秒数（0.0 表示立即可用）。"""
+        with self._lock:
+            ts = self._now(now)
+            if ts < self.flood_until:
+                return max(0.0, self.flood_until - ts)
+            key = self._chat_key(chat_id)
+            dq = self._chat_buckets.get(key)
+            if not dq:
+                return 0.0
+            self._prune_locked(dq, ts)
+            if len(dq) < self.max_per_min:
+                return 0.0
+            return max(0.1, (dq[0] + self.window_sec) - ts)
+
+    def should_skip_edit(
+        self,
+        chat_id: Any = None,
+        *,
+        cost: int = 1,
+        consume: bool = False,
+        bypass_rate_limit: bool = False,
+        now: Optional[float] = None,
+    ) -> bool:
+        """检查本次编辑是否应被跳过。
+
+        - 全局 FloodWait 期间（ts < flood_until）始终返回 True（即使 bypass_rate_limit=True）。
+        - 同一 chat 在最近 window_sec 内已达 max_per_min 时返回 True。
+        - 当 consume=True 且放行时，原子扣减预算并返回 False。
+        """
+        eff_cost = max(1, int(cost))
+        with self._lock:
+            ts = self._now(now)
+            if ts < self.flood_until:
+                return True
+            key = self._chat_key(chat_id)
+            dq = self._chat_buckets.get(key)
+            if dq is None:
+                dq = deque()
+                self._chat_buckets[key] = dq
+            self._prune_locked(dq, ts)
+            if not bypass_rate_limit and (len(dq) + eff_cost) > self.max_per_min:
+                return True
+            if consume:
+                for _ in range(eff_cost):
+                    dq.append(ts)
+            return False
+
+    def try_acquire(
+        self,
+        chat_id: Any = None,
+        *,
+        cost: int = 1,
+        bypass_rate_limit: bool = False,
+        now: Optional[float] = None,
+    ) -> bool:
+        """原子申请一次编辑预算；返回 True 表示允许执行，False 表示应跳过。"""
+        return not self.should_skip_edit(
+            chat_id,
+            cost=cost,
+            consume=True,
+            bypass_rate_limit=bypass_rate_limit,
+            now=now,
+        )
+
+    def get_snapshot(self, chat_id: Any = None, *, now: Optional[float] = None) -> Dict[str, Any]:
+        with self._lock:
+            ts = self._now(now)
+            rem = max(0.0, self.flood_until - ts)
+            key = self._chat_key(chat_id)
+            dq = self._chat_buckets.get(key)
+            used = 0
+            if dq is not None:
+                self._prune_locked(dq, ts)
+                used = len(dq)
+            return {
+                "flood_active": rem > 0.0,
+                "flood_remaining": rem,
+                "flood_until": self.flood_until,
+                "flood_reason": self.flood_reason if rem > 0.0 else "",
+                "flood_hits": self.flood_hits,
+                "max_per_min": self.max_per_min,
+                "window_sec": self.window_sec,
+                "used_in_window": used,
+                "remaining_budget": max(0, self.max_per_min - used),
+            }
+
+
+global_edit_gate = GlobalEditGate()
+
+
 async def edit_html(
     bot: Any,
     chat_id: Any,
@@ -2117,11 +2352,26 @@ async def edit_html(
     reply_markup: Any = None,
     disable_web_page_preview: bool = True,
     timeout: float = 30.0,
+    use_gate: bool = True,
+    edit_gate: Optional[GlobalEditGate] = None,
+    bypass_rate_limit: bool = False,
 ) -> Any:
-    """编辑 HTML 消息（支持清空 reply_markup 与纯文本解析降级）。"""
+    """编辑 HTML 消息（统一受 GlobalEditGate 约束，支持清空 reply_markup 与纯文本解析降级）。"""
     if bot is None or chat_id in (None, "", 0) or not message_id:
         return None
     target_chat = int(chat_id) if str(chat_id).lstrip("-").isdigit() else chat_id
+    eff_gate = global_edit_gate if edit_gate is None else edit_gate
+    if use_gate and eff_gate is not None:
+        if eff_gate.should_skip_edit(
+            target_chat,
+            consume=True,
+            bypass_rate_limit=bypass_rate_limit,
+        ):
+            logger.debug(
+                f"edit_html skipped by GlobalEditGate (chat={target_chat} msg={message_id} "
+                f"flood_rem={eff_gate.flood_remaining():.0f}s)"
+            )
+            return None
     kwargs: Dict[str, Any] = {
         "parse_mode": get_html_parse_mode(),
         "reply_markup": reply_markup,
@@ -2134,11 +2384,20 @@ async def edit_html(
         )
     except TypeError:
         kwargs.pop("disable_web_page_preview", None)
-        return await asyncio.wait_for(
-            bot.edit_message_text(target_chat, int(message_id), text, **kwargs),
-            timeout=timeout,
-        )
+        try:
+            return await asyncio.wait_for(
+                bot.edit_message_text(target_chat, int(message_id), text, **kwargs),
+                timeout=timeout,
+            )
+        except Exception as exc2:
+            fw2 = _extract_flood_wait_seconds(exc2)
+            if use_gate and fw2 is not None and eff_gate is not None:
+                eff_gate.note_flood_wait(fw2, f"edit_message FloodWait {fw2}s", chat_id=target_chat)
+            raise
     except Exception as exc:
+        fw = _extract_flood_wait_seconds(exc)
+        if use_gate and fw is not None and eff_gate is not None:
+            eff_gate.note_flood_wait(fw, f"edit_message FloodWait {fw}s", chat_id=target_chat)
         if _is_html_parse_error(exc):
             plain_kwargs = dict(kwargs)
             plain_kwargs["parse_mode"] = get_disabled_parse_mode()
@@ -2149,10 +2408,21 @@ async def edit_html(
                 )
             except TypeError:
                 plain_kwargs.pop("disable_web_page_preview", None)
-                return await asyncio.wait_for(
-                    bot.edit_message_text(target_chat, int(message_id), _strip_html_tags(text), **plain_kwargs),
-                    timeout=timeout,
-                )
+                try:
+                    return await asyncio.wait_for(
+                        bot.edit_message_text(target_chat, int(message_id), _strip_html_tags(text), **plain_kwargs),
+                        timeout=timeout,
+                    )
+                except Exception as exc3:
+                    fw3 = _extract_flood_wait_seconds(exc3)
+                    if use_gate and fw3 is not None and eff_gate is not None:
+                        eff_gate.note_flood_wait(fw3, f"edit_message FloodWait {fw3}s", chat_id=target_chat)
+                    raise
+            except Exception as exc3:
+                fw3 = _extract_flood_wait_seconds(exc3)
+                if use_gate and fw3 is not None and eff_gate is not None:
+                    eff_gate.note_flood_wait(fw3, f"edit_message FloodWait {fw3}s", chat_id=target_chat)
+                raise
         raise
 
 
@@ -2161,29 +2431,45 @@ async def edit_html(
 # =============================================================================
 
 class TaskNotifier:
-    """唯一负责维护任务卡片的发送、节流编辑与终态强制投递。"""
+    """唯一负责维护任务卡片的发送、阈值/阶段驱动编辑与终态强制投递。
+
+    设计铁律（用户定稿）：
+    1. 主防线 = 阈值驱动（node.next_edit_pct 初始 20，每跨 20% 台阶编辑一次）+ 阶段/关键事件驱动；
+    2. 严禁任何周期性/保活式定时编辑，严禁以时间节流作为主防线；
+    3. 全局编辑闸门 GlobalEditGate 仅作保底防雪崩（每 chat 滑窗预算 + 全局 420 抑制）。
+    """
 
     def __init__(
         self,
         *,
-        min_edit_interval: float = MIN_EDIT_INTERVAL,
-        keepalive_interval: float = KEEPALIVE_INTERVAL,
-        progress_bucket_step: int = PROGRESS_BUCKET_STEP,
+        progress_step_pct: int = PROGRESS_STEP_PCT,
+        progress_bucket_step: Optional[int] = None,
         max_final_retries: int = MAX_FINAL_RETRIES,
         flood_wait_hook: Optional[Callable[[int, str], None]] = None,
+        edit_gate: Optional[GlobalEditGate] = None,
         clock: Callable[[], float] = time.time,
         sleep_fn: Callable[[float], Any] = asyncio.sleep,
     ):
-        self.min_edit_interval = float(min_edit_interval)
-        self.keepalive_interval = float(keepalive_interval)
-        self.progress_bucket_step = max(1, int(progress_bucket_step))
+        eff_step = progress_bucket_step if progress_bucket_step is not None else progress_step_pct
+        self.progress_step_pct = max(1, min(100, int(eff_step)))
+        self.progress_bucket_step = self.progress_step_pct
         self.max_final_retries = max(1, int(max_final_retries))
         self._flood_wait_hook = flood_wait_hook
+        self._edit_gate: GlobalEditGate = global_edit_gate if edit_gate is None else edit_gate
         self._clock = clock
         self._sleep = sleep_fn
 
         self._locks: Dict[Tuple[int, str], asyncio.Lock] = {}
         self._pending_final_tasks: Dict[str, asyncio.Task] = {}
+
+    def configure(self, config: NotifyConfig) -> None:
+        """从 NotifyConfig 同步更新进度台阶阈值与全局编辑闸门预算。"""
+        if not isinstance(config, NotifyConfig):
+            return
+        self.progress_step_pct = max(1, min(100, int(config.card_progress_step_pct)))
+        self.progress_bucket_step = self.progress_step_pct
+        if self._edit_gate is not None:
+            self._edit_gate.configure(max_per_min=config.edit_global_per_min)
 
     def _lock_for(self, node: Any) -> asyncio.Lock:
         loop_id = id(asyncio.get_running_loop())
@@ -2209,7 +2495,7 @@ class TaskNotifier:
             self._locks.pop(key, None)
 
     def reset_for_retry(self, node: Any) -> None:
-        """重试复用同一张任务卡时重置终态锁与节流记录。"""
+        """重试复用同一张任务卡时重置终态锁与进度编辑台阶。"""
         node.final_notified = False
         node.card_deleted = False
         node.is_stop_transmission = False
@@ -2218,6 +2504,7 @@ class TaskNotifier:
         node._pre_pause_phase = ""
         node.last_progress_key = None
         node.last_progress_pct = -1
+        node.next_edit_pct = self.progress_step_pct
         node.last_edit_msg = ""
         node.last_keyboard_sig = ""
         node.error_summary = ""
@@ -2225,19 +2512,152 @@ class TaskNotifier:
         node.created_at = self._clock()
         self.cancel_pending_final(getattr(node, "task_id", ""))
 
+    def _next_edit_threshold(self, pct: int) -> int:
+        """计算超过当前进度 pct 的下一个 20% 台阶（0..19->20, 20..39->40, ..., 80..99->100, 100->120）。"""
+        step = self.progress_step_pct
+        p = max(0, int(pct))
+        return ((p // step) + 1) * step
+
+    def _get_node_next_edit_pct(self, node: Any) -> int:
+        raw = getattr(node, "next_edit_pct", None)
+        if raw is None:
+            return self.progress_step_pct
+        try:
+            val = int(raw)
+        except (TypeError, ValueError):
+            return self.progress_step_pct
+        return val if val > 0 else self.progress_step_pct
+
+    def _tracked_progress_pct(self, node: Any, phase: TaskPhase, stats: TaskStats) -> int:
+        """返回用于台阶门槛判定的当前百分比（0..100）。"""
+        if phase is TaskPhase.UPLOADING or stats.is_upload:
+            return max(0, min(100, int(stats.upload_pct)))
+        if _is_listen_node(node):
+            return 0
+        if _is_forward_node(node):
+            if stats.active_count > 0 and stats.total <= 1:
+                return max(0, min(100, int(stats.progress_pct)))
+            if stats.total > 0:
+                return max(0, min(100, int(stats.done * 100 / stats.total)))
+            return max(0, min(100, int(stats.progress_pct)))
+        if not _is_single_download_node(node):
+            if stats.total > 0:
+                active_frac = (stats.progress_pct / 100.0) if stats.active_count > 0 else 0.0
+                return max(0, min(100, int(((stats.done + active_frac) * 100.0) / stats.total)))
+            return max(0, min(100, int(stats.progress_pct)))
+        return max(0, min(100, int(stats.progress_pct)))
+
+    def _advance_next_edit_pct(
+        self,
+        node: Any,
+        phase: TaskPhase,
+        tracked_pct: int,
+        *,
+        phase_changed: bool,
+    ) -> None:
+        if phase in (TaskPhase.RUNNING, TaskPhase.UPLOADING):
+            nxt = self._next_edit_threshold(tracked_pct)
+            if phase_changed:
+                node.next_edit_pct = nxt
+            else:
+                node.next_edit_pct = max(self._get_node_next_edit_pct(node), nxt)
+        elif phase in (TaskPhase.QUEUED, TaskPhase.SCANNING):
+            node.next_edit_pct = self.progress_step_pct
+
     def compute_progress_key(self, node: Any, phase: TaskPhase, stats: TaskStats) -> Any:
-        step = self.progress_bucket_step
+        step = self.progress_step_pct
         if phase is TaskPhase.UPLOADING or stats.is_upload:
             return ("upload", stats.upload_kind, stats.upload_pct // step)
-        if _is_forward_node(node):
+        if _is_forward_node(node) or _is_listen_node(node):
             sub_pct = (stats.progress_pct // step) if stats.active_count > 0 else -1
             return ("forward", stats.done, sub_pct)
         if not _is_single_download_node(node):
             return ("batch", stats.done, stats.progress_pct // step)
         return ("download", stats.progress_pct // step, 0 if stats.is_placeholder else 1)
 
+    def _should_edit_progress(
+        self,
+        node: Any,
+        phase: TaskPhase,
+        stats: TaskStats,
+        prog_key: Any,
+        tracked_pct: int,
+    ) -> bool:
+        """同阶段非强刷判定：仅在跨过 node.next_edit_pct 台阶（默认 20%）或关键事件时放行。"""
+        prev_key = getattr(node, "last_progress_key", None)
+        next_pct = self._get_node_next_edit_pct(node)
+
+        if phase is TaskPhase.UPLOADING or stats.is_upload:
+            prev_kind = (
+                prev_key[1]
+                if isinstance(prev_key, tuple) and len(prev_key) >= 2 and prev_key[0] == "upload"
+                else None
+            )
+            if prev_kind is not None and prev_kind != stats.upload_kind:
+                return True
+            return tracked_pct >= next_pct
+
+        if _is_listen_node(node):
+            prev_done = (
+                prev_key[1]
+                if isinstance(prev_key, tuple) and len(prev_key) >= 2 and prev_key[0] == "forward"
+                else -1
+            )
+            return int(stats.done) != prev_done
+
+        if _is_forward_node(node):
+            prev_done = (
+                prev_key[1]
+                if isinstance(prev_key, tuple) and len(prev_key) >= 2 and prev_key[0] == "forward"
+                else -1
+            )
+            if stats.active_count > 0 and stats.total <= 1:
+                return tracked_pct >= next_pct
+            if stats.total > 0 and stats.total > stats.done:
+                return tracked_pct >= next_pct
+            # 开放式转发（总数随转发数动态增长）按条目事件推进
+            return int(stats.done) != prev_done
+
+        if not _is_single_download_node(node):
+            if stats.total > 0:
+                return tracked_pct >= next_pct
+            prev_done = (
+                prev_key[1]
+                if isinstance(prev_key, tuple) and len(prev_key) >= 2 and prev_key[0] == "batch"
+                else -1
+            )
+            return int(stats.done) != prev_done
+
+        # 单文件下载：占位符解析出真实文件名是一次性关键事件
+        prev_ph = (
+            prev_key[2]
+            if isinstance(prev_key, tuple) and len(prev_key) >= 3 and prev_key[0] == "download"
+            else -1
+        )
+        cur_ph = 0 if stats.is_placeholder else 1
+        if prev_ph == 0 and cur_ph == 1:
+            return True
+        return tracked_pct >= next_pct
+
     def _target_chat_id(self, node: Any) -> Any:
         return getattr(node, "reply_chat_id", 0) or getattr(node, "from_user_id", 0)
+
+    def _record_edit_flood_wait(
+        self,
+        node: Any,
+        wait_seconds: int,
+        reason: str,
+        *,
+        chat_id: Any = None,
+        now: Optional[float] = None,
+    ) -> None:
+        ts = self._clock() if now is None else float(now)
+        until = ts + max(1, int(wait_seconds)) + 1.0
+        if node is not None:
+            node.flood_wait_until = max(float(getattr(node, "flood_wait_until", 0.0) or 0.0), until)
+        if self._edit_gate is not None:
+            self._edit_gate.note_flood_wait(wait_seconds, reason, chat_id=chat_id, now=ts)
+        self._maybe_propagate_flood_wait(wait_seconds, reason)
 
     def _maybe_propagate_flood_wait(self, wait_seconds: int, reason: str) -> None:
         # 仅当 Bot 端限速 >= 30s 才联动全局冷却，避免轻度编辑限流误伤 user client 下载
@@ -2252,7 +2672,17 @@ class TaskNotifier:
         try:
             from module.pyrogram_extension import _unified_flood_wait
 
-            until = self._clock() + wait_seconds + 1
+            now = self._clock()
+            until = now + wait_seconds + 1
+            was_active = now < float(_unified_flood_wait.get("until", 0.0) or 0.0)
+            if not was_active or float(_unified_flood_wait.get("started_at", 0.0) or 0.0) <= 0.0:
+                _unified_flood_wait["started_at"] = now
+                _unified_flood_wait["wait_seconds"] = float(wait_seconds)
+            else:
+                _unified_flood_wait["wait_seconds"] = max(
+                    float(_unified_flood_wait.get("wait_seconds", 0.0) or 0.0),
+                    float(wait_seconds),
+                )
             if until > _unified_flood_wait.get("until", 0.0):
                 _unified_flood_wait["until"] = until
                 _unified_flood_wait["reason"] = reason
@@ -2274,42 +2704,71 @@ class TaskNotifier:
         """发送初始任务卡并记录 reply_message_id / reply_chat_id / 状态签名。
 
         若传入 existing_message（如转发 Ack 占位卡），优先原地 edit_html 复用原卡以保证一任务一卡；
+        若编辑闸门关闭或触发 FloodWait 420，则保留原占位卡静默跳过编辑（不阻断任务入队）；
         仅当原卡被用户删除/不可编辑时降级 send_html 补发。
         """
+        now = self._clock()
         eff_stats = stats if stats is not None else TaskStats()
-        text = render_task_card(node, phase, eff_stats, lang=lang, now=self._clock())
+        text = render_task_card(node, phase, eff_stats, lang=lang, now=now)
         markup = build_task_keyboard(node, phase, lang=lang)
 
         existing_msg_id = getattr(existing_message, "id", 0) if existing_message is not None else 0
         existing_chat_obj = getattr(existing_message, "chat", None) if existing_message is not None else None
         existing_chat_id = getattr(existing_chat_obj, "id", None) or chat_id
 
+        edit_skipped = False
         if existing_msg_id:
-            try:
-                edited = await edit_html(
-                    bot,
-                    existing_chat_id,
-                    int(existing_msg_id),
-                    text,
-                    reply_markup=markup,
+            if self._edit_gate is not None and not self._edit_gate.try_acquire(existing_chat_id, now=now):
+                logger.info(
+                    f"send_initial_card: edit skipped by GlobalEditGate for existing card {existing_msg_id} "
+                    f"(flood_rem={self._edit_gate.flood_remaining(now=now):.0f}s)"
                 )
-                sent = edited if (edited is not None and getattr(edited, "id", 0)) else existing_message
-            except Exception as exc:
-                if _is_exception_named(exc, ("MessageNotModified",)):
-                    sent = existing_message
-                elif _is_message_deleted_error(exc):
-                    logger.info(
-                        f"send_initial_card: existing card {existing_msg_id} unavailable ({exc}), falling back to send_html"
-                    )
-                    sent = await send_html(
+                sent = existing_message
+                edit_skipped = True
+            else:
+                try:
+                    edited = await edit_html(
                         bot,
-                        chat_id,
+                        existing_chat_id,
+                        int(existing_msg_id),
                         text,
-                        reply_to_message_id=reply_to_message_id,
                         reply_markup=markup,
+                        use_gate=False,
+                        edit_gate=self._edit_gate,
                     )
-                else:
-                    raise
+                    sent = edited if (edited is not None and getattr(edited, "id", 0)) else existing_message
+                except Exception as exc:
+                    if _is_exception_named(exc, ("MessageNotModified",)):
+                        sent = existing_message
+                    elif _is_message_deleted_error(exc):
+                        logger.info(
+                            f"send_initial_card: existing card {existing_msg_id} unavailable ({exc}), falling back to send_html"
+                        )
+                        sent = await send_html(
+                            bot,
+                            chat_id,
+                            text,
+                            reply_to_message_id=reply_to_message_id,
+                            reply_markup=markup,
+                        )
+                    else:
+                        fw_sec = _extract_flood_wait_seconds(exc)
+                        if fw_sec is not None:
+                            self._record_edit_flood_wait(
+                                node,
+                                fw_sec,
+                                f"send_initial_card edit FloodWait {fw_sec}s",
+                                chat_id=existing_chat_id,
+                                now=now,
+                            )
+                            logger.warning(
+                                f"TaskNotifier send_initial_card edit FloodWait {fw_sec}s for {_display_id(node)}; "
+                                f"keeping existing card {existing_msg_id}"
+                            )
+                            sent = existing_message
+                            edit_skipped = True
+                        else:
+                            raise
         else:
             sent = await send_html(
                 bot,
@@ -2324,13 +2783,26 @@ class TaskNotifier:
             sent_chat = getattr(sent, "chat", None)
             node.reply_chat_id = getattr(sent_chat, "id", None) or existing_chat_id or chat_id
             node.phase = phase.value
-            node.last_edit_msg = text
-            node.last_keyboard_sig = keyboard_signature(markup)
-            node.last_card_edit_time = self._clock()
-            node.last_reply_time = node.last_card_edit_time
-            node.last_progress_key = self.compute_progress_key(node, phase, eff_stats)
             node.card_deleted = False
             node.final_notified = False
+            if edit_skipped:
+                # 卡片尚未更新为最新文本：保留空签名，待闸门恢复后允许刷新覆盖旧 Ack 文案
+                node.last_edit_msg = ""
+                node.last_keyboard_sig = ""
+                node.last_card_edit_time = 0.0
+                node.last_reply_time = now
+                node.last_progress_key = None
+                node.last_progress_pct = -1
+                node.next_edit_pct = self.progress_step_pct
+            else:
+                init_pct = self._tracked_progress_pct(node, phase, eff_stats)
+                node.last_edit_msg = text
+                node.last_keyboard_sig = keyboard_signature(markup)
+                node.last_card_edit_time = self._clock()
+                node.last_reply_time = node.last_card_edit_time
+                node.last_progress_key = self.compute_progress_key(node, phase, eff_stats)
+                node.last_progress_pct = init_pct
+                node.next_edit_pct = self._next_edit_threshold(init_pct)
         return sent
 
     async def on_progress(
@@ -2339,23 +2811,31 @@ class TaskNotifier:
         *,
         force: bool = False,
         bot: Any = None,
+        progress_pct: Optional[int] = None,
     ) -> bool:
-        """高频进度回调快速入口：O(1) 预过滤后委托 refresh_task_card，绝不在外部改写节流状态。"""
+        """高频进度回调快速入口：O(1) 阈值预过滤（无时间节流）后委托 refresh_task_card。"""
         if getattr(node, "final_notified", False):
             return False
         if getattr(node, "card_deleted", False) or not getattr(node, "reply_message_id", 0):
             return False
+        now = self._clock()
+        chat_id = self._target_chat_id(node)
+        if self._edit_gate is not None and self._edit_gate.is_flood_active(now=now):
+            return False
         if not force:
-            now = self._clock()
             if now < float(getattr(node, "flood_wait_until", 0.0) or 0.0):
                 return False
-            last_edit = float(getattr(node, "last_card_edit_time", 0.0) or 0.0)
-            cur_phase = str(getattr(node, "phase", "") or "")
-            if (
-                cur_phase in (TaskPhase.RUNNING.value, TaskPhase.UPLOADING.value)
-                and last_edit > 0
-                and (now - last_edit) < self.min_edit_interval
-            ):
+            if progress_pct is not None:
+                cur_phase = str(getattr(node, "phase", "") or "")
+                if (
+                    cur_phase in (TaskPhase.RUNNING.value, TaskPhase.UPLOADING.value)
+                    and _is_single_download_node(node)
+                    and not _is_forward_node(node)
+                    and not _is_listen_node(node)
+                    and int(progress_pct) < self._get_node_next_edit_pct(node)
+                ):
+                    return False
+            if self._edit_gate is not None and self._edit_gate.should_skip_edit(chat_id, consume=False, now=now):
                 return False
         return await self.refresh_task_card(node, force=force, bot=bot)
 
@@ -2402,19 +2882,19 @@ class TaskNotifier:
                 or node_finished
             )
 
-            # 非终态快速守卫：先检查卡片有效性、FloodWait 与最小编辑间隔，避免无意义的失败表查询
+            # 非终态快速守卫：先检查卡片有效性、全局编辑闸门、FloodWait 与最小编辑间隔，避免无意义的失败表查询
             if not likely_terminal:
                 if getattr(node, "card_deleted", False) or not getattr(node, "reply_message_id", 0):
                     return False
                 if now < float(getattr(node, "flood_wait_until", 0.0) or 0.0):
+                    return False
+                if self._edit_gate is not None and self._edit_gate.is_flood_active(now=now):
                     return False
 
             if download_result is None:
                 download_result, _ = await self._default_snapshots(need_dl=True, need_failed=False)
 
             prev_phase = str(getattr(node, "phase", "") or "")
-            last_edit_ts = float(getattr(node, "last_card_edit_time", 0.0) or 0.0)
-            elapsed_since_edit = now - last_edit_ts
 
             quick_stats: Optional[TaskStats] = None
             quick_phase: Optional[TaskPhase] = None
@@ -2428,7 +2908,9 @@ class TaskNotifier:
                     is_paused=bool(paused_flag),
                 )
                 if not force and quick_phase.value == prev_phase:
-                    if last_edit_ts > 0 and elapsed_since_edit < self.min_edit_interval:
+                    q_key = self.compute_progress_key(node, quick_phase, quick_stats)
+                    q_pct = self._tracked_progress_pct(node, quick_phase, quick_stats)
+                    if not self._should_edit_progress(node, quick_phase, quick_stats, q_key, q_pct):
                         return False
 
             if failed_downloads is None:
@@ -2486,16 +2968,17 @@ class TaskNotifier:
 
             if now < float(getattr(node, "flood_wait_until", 0.0) or 0.0):
                 return False
+            if self._edit_gate is not None and self._edit_gate.is_flood_active(now=now):
+                return False
 
             phase_changed = phase.value != prev_phase
             prog_key = self.compute_progress_key(node, phase, stats)
+            tracked_pct = self._tracked_progress_pct(node, phase, stats)
 
+            # 主防线（阈值/阶段驱动，无时间节流、无周期保活）：
+            # 普通同阶段进度回调未跨过 node.next_edit_pct 台阶时直接返回 False
             if not force and not phase_changed:
-                if last_edit_ts > 0 and elapsed_since_edit < self.min_edit_interval:
-                    return False
-                progress_changed = prog_key != getattr(node, "last_progress_key", None)
-                keepalive_due = last_edit_ts > 0 and elapsed_since_edit >= self.keepalive_interval
-                if not progress_changed and not keepalive_due:
+                if not self._should_edit_progress(node, phase, stats, prog_key, tracked_pct):
                     return False
 
             if text == getattr(node, "last_edit_msg", "") and kb_sig == getattr(node, "last_keyboard_sig", ""):
@@ -2505,6 +2988,16 @@ class TaskNotifier:
                     node._pre_pause_phase = ""
                 node.phase = phase.value
                 node.last_progress_key = prog_key
+                node.last_progress_pct = tracked_pct
+                self._advance_next_edit_pct(node, phase, tracked_pct, phase_changed=phase_changed)
+                return False
+
+            # 保底防雪崩：全局编辑预算闸门（合并所有任务到同一 chat 桶；超出则跳过本次卡片更新，不推进台阶）
+            if self._edit_gate is not None and not self._edit_gate.try_acquire(chat_id, now=now):
+                logger.debug(
+                    f"TaskNotifier edit skipped by GlobalEditGate for task {_display_id(node)} "
+                    f"(chat={chat_id} flood_rem={self._edit_gate.flood_remaining(now=now):.0f}s)"
+                )
                 return False
 
             try:
@@ -2514,6 +3007,8 @@ class TaskNotifier:
                     int(node.reply_message_id),
                     text,
                     reply_markup=markup,
+                    use_gate=False,
+                    edit_gate=self._edit_gate,
                 )
                 if phase is TaskPhase.PAUSED and prev_phase and prev_phase != TaskPhase.PAUSED.value:
                     node._pre_pause_phase = prev_phase
@@ -2525,7 +3020,8 @@ class TaskNotifier:
                 node.last_progress_key = prog_key
                 node.last_card_edit_time = now
                 node.last_reply_time = now
-                node.last_progress_pct = stats.progress_pct
+                node.last_progress_pct = tracked_pct
+                self._advance_next_edit_pct(node, phase, tracked_pct, phase_changed=phase_changed)
                 return True
             except Exception as exc:
                 if _is_exception_named(exc, ("MessageNotModified",)):
@@ -2538,14 +3034,21 @@ class TaskNotifier:
                     node.last_keyboard_sig = kb_sig
                     node.last_progress_key = prog_key
                     node.last_card_edit_time = now
+                    node.last_progress_pct = tracked_pct
+                    self._advance_next_edit_pct(node, phase, tracked_pct, phase_changed=phase_changed)
                     return False
                 if _is_exception_named(exc, ("MessageIdInvalid", "MessageDeleteForbidden")):
                     node.card_deleted = True
                     return False
                 fw_sec = _extract_flood_wait_seconds(exc)
                 if fw_sec is not None:
-                    node.flood_wait_until = now + fw_sec + 1
-                    self._maybe_propagate_flood_wait(fw_sec, f"edit_message FloodWait {fw_sec}s")
+                    self._record_edit_flood_wait(
+                        node,
+                        fw_sec,
+                        f"edit_message FloodWait {fw_sec}s",
+                        chat_id=chat_id,
+                        now=now,
+                    )
                     logger.warning(f"TaskNotifier edit FloodWait {fw_sec}s for task {_display_id(node)}")
                     return False
                 if isinstance(exc, (asyncio.TimeoutError, TimeoutError)):
@@ -2583,11 +3086,18 @@ class TaskNotifier:
         if pending and not pending.done():
             return False
 
-        # 若仍处于 FloodWait 冷却期，直接入补偿队列
-        cooldown = float(getattr(node, "flood_wait_until", 0.0) or 0.0) - now
+        # 若仍处于节点或全局编辑 FloodWait 冷却期，直接入补偿队列并等到真实到期（绝不提前撞 420）
+        use_send_initial = getattr(node, "card_deleted", False) or not getattr(node, "reply_message_id", 0)
+        node_cooldown = max(0.0, float(getattr(node, "flood_wait_until", 0.0) or 0.0) - now)
+        gate_cooldown = (
+            self._edit_gate.flood_remaining(now=now)
+            if (not use_send_initial and self._edit_gate is not None)
+            else 0.0
+        )
+        cooldown = max(node_cooldown, gate_cooldown)
         if cooldown > 0:
             scheduled = self._schedule_final_retry(
-                bot, chat_id, node, phase, text, markup, kb_sig, min(cooldown + 1.0, 120.0), attempt=1
+                bot, chat_id, node, phase, text, markup, kb_sig, cooldown + 1.0, attempt=1
             )
             if scheduled is None:
                 self.release_task(getattr(node, "task_id", ""))
@@ -2624,6 +3134,12 @@ class TaskNotifier:
     ) -> Tuple[bool, Optional[float]]:
         """执行一次终态投递。返回 (succeeded, retry_delay_or_None)。"""
         use_send = getattr(node, "card_deleted", False) or not getattr(node, "reply_message_id", 0)
+        now = self._clock()
+        if not use_send and self._edit_gate is not None:
+            if self._edit_gate.is_flood_active(now=now):
+                return False, self._edit_gate.flood_remaining(now=now) + 1.0
+            if not self._edit_gate.try_acquire(chat_id, now=now):
+                return False, max(1.0, self._edit_gate.retry_after(chat_id, now=now) + 0.5)
         try:
             if use_send:
                 sent = await send_html(bot, chat_id, text, reply_markup=markup)
@@ -2631,7 +3147,15 @@ class TaskNotifier:
                     node.reply_message_id = getattr(sent, "id", 0) or node.reply_message_id
                     node.card_deleted = False
                 return True, None
-            await edit_html(bot, chat_id, int(node.reply_message_id), text, reply_markup=markup)
+            await edit_html(
+                bot,
+                chat_id,
+                int(node.reply_message_id),
+                text,
+                reply_markup=markup,
+                use_gate=False,
+                edit_gate=self._edit_gate,
+            )
             return True, None
         except Exception as exc:
             if _is_exception_named(exc, ("MessageNotModified",)):
@@ -2650,17 +3174,22 @@ class TaskNotifier:
                     if fw is not None:
                         node.flood_wait_until = self._clock() + fw + 1
                         self._maybe_propagate_flood_wait(fw, f"final send FloodWait {fw}s")
-                        return False, min(float(fw + 1), 120.0)
+                        return False, float(fw + 1)
                     if isinstance(send_exc, (asyncio.TimeoutError, TimeoutError)):
                         return False, 5.0
                     logger.warning(f"TaskNotifier final fallback send failed for {_display_id(node)}: {send_exc}")
                     return False, None
             fw_sec = _extract_flood_wait_seconds(exc)
             if fw_sec is not None:
-                node.flood_wait_until = self._clock() + fw_sec + 1
-                self._maybe_propagate_flood_wait(fw_sec, f"final edit FloodWait {fw_sec}s")
+                self._record_edit_flood_wait(
+                    node,
+                    fw_sec,
+                    f"final edit FloodWait {fw_sec}s",
+                    chat_id=chat_id,
+                    now=self._clock(),
+                )
                 logger.warning(f"TaskNotifier final edit FloodWait {fw_sec}s for {_display_id(node)}, scheduling retry")
-                return False, min(float(fw_sec + 1), 120.0)
+                return False, float(fw_sec + 1)
             if isinstance(exc, (asyncio.TimeoutError, TimeoutError)):
                 logger.warning(f"TaskNotifier final edit timeout for {_display_id(node)}, scheduling retry")
                 return False, 5.0

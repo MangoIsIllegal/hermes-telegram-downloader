@@ -37,6 +37,7 @@ from module.language import Language, get_language, set_language
 from module.notify import (
     MAX_CARD_CHARS,
     FailedItem,
+    GlobalEditGate,
     TaskNotifier,
     TaskPhase,
     TaskStats,
@@ -772,20 +773,35 @@ class TestComputeTaskStats(unittest.TestCase):
         self.assertIn("&quot;quoted&quot;", batch_fail_card)
 
 
+
+def _reset_global_edit_gate():
+    """测试隔离：全局编辑闸门是模块级单例，跨用例必须清零预算与罚期。"""
+    try:
+        from module import notify as _nf
+        gate = getattr(_nf, "global_edit_gate", None)
+        if gate is not None:
+            gate.reset()
+    except Exception:
+        pass
+
+
 class TestTaskNotifierAndThrottle(unittest.TestCase):
     """节流、转发/上传进度刷新、FloodWait 补偿、MessageIdInvalid 补发、限速去重测试。"""
 
     def setUp(self):
+        _reset_global_edit_gate()
         set_language(Language.ZH)
 
-    def test_download_progress_10pct_bucket_5s_interval_and_30s_keepalive(self):
+    def test_download_progress_20pct_step_threshold_and_no_keepalive(self):
         async def _run():
             now = [1000.0]
             bot = _FakeBotClient()
-            notifier = TaskNotifier(clock=lambda: now[0])
+            gate = GlobalEditGate(max_per_min=10, clock=lambda: now[0])
+            notifier = TaskNotifier(edit_gate=gate, clock=lambda: now[0])
             node = _FakeNode(bot=bot, task_id=401, task_id_display="1205-20")
             await notifier.send_initial_card(bot, 9001, node, TaskPhase.QUEUED)
             self.assertEqual(len(bot.sent), 1)
+            self.assertEqual(node.next_edit_pct, 20)
 
             def _dl(pct, speed=2 * 1024 * 1024):
                 return {
@@ -801,37 +817,41 @@ class TestTaskNotifierAndThrottle(unittest.TestCase):
                     }
                 }
 
-            # 阶段跃迁 Queued -> Running 立即刷新（忽略 5s 间隔）
+            # 阶段跃迁 Queued -> Running 立即刷新，next_edit_pct 保持 20
             ok1 = await notifier.refresh_task_card(node, download_result=_dl(0), failed_downloads=[])
             self.assertTrue(ok1)
             self.assertEqual(len(bot.edited), 1)
+            self.assertEqual(node.next_edit_pct, 20)
 
-            # 2s 后到 5%（仍在 5s 内且同 0% bucket）-> 跳过
+            # 进度 5% / 12% / 18% 未跨 20% 台阶 -> 无论经过多久（哪怕 600s 速度变化）均不得编辑（无周期保活！）
             now[0] += 2.0
             self.assertFalse(await notifier.refresh_task_card(node, download_result=_dl(5), failed_downloads=[]))
-
-            # 6s 后到 12%（跨越 10% bucket 且 >= 5s）-> 刷新！（验证不会自我吞进度）
-            now[0] += 4.0
-            self.assertTrue(await notifier.refresh_task_card(node, download_result=_dl(12), failed_downloads=[]))
-            self.assertEqual(len(bot.edited), 2)
-            self.assertIn("12%", bot.edited[-1]["text"])
-
-            # 6s 后到 18%（同 10% bucket 且未满 30s）-> 跳过
-            now[0] += 6.0
-            self.assertFalse(await notifier.refresh_task_card(node, download_result=_dl(18), failed_downloads=[]))
-
-            # 再过 25s（累计 31s >= 30s 保活）仍在 18% 但速度变化 -> 保活刷新！
-            now[0] += 25.0
-            self.assertTrue(
+            now[0] += 60.0
+            self.assertFalse(await notifier.refresh_task_card(node, download_result=_dl(12), failed_downloads=[]))
+            now[0] += 600.0
+            self.assertFalse(
                 await notifier.refresh_task_card(node, download_result=_dl(18, speed=1024 * 1024), failed_downloads=[])
             )
-            self.assertEqual(len(bot.edited), 3)
+            self.assertEqual(len(bot.edited), 1)
 
-            # 再过 6s 到 25%（跨 20% bucket）-> 刷新！
-            now[0] += 6.0
-            self.assertTrue(await notifier.refresh_task_card(node, download_result=_dl(25), failed_downloads=[]))
-            self.assertEqual(len(bot.edited), 4)
-            self.assertIn("25%", bot.edited[-1]["text"])
+            # 跨过 20% 台阶（哪怕距上次回调仅 1s，无时间节流阻拦）-> 立即刷新，next_edit_pct 推进至 40
+            now[0] += 1.0
+            self.assertTrue(await notifier.refresh_task_card(node, download_result=_dl(20), failed_downloads=[]))
+            self.assertEqual(len(bot.edited), 2)
+            self.assertIn("20%", bot.edited[-1]["text"])
+            self.assertEqual(node.next_edit_pct, 40)
+
+            # 25%..39% 不编辑
+            now[0] += 300.0
+            self.assertFalse(await notifier.refresh_task_card(node, download_result=_dl(39), failed_downloads=[]))
+            self.assertEqual(len(bot.edited), 2)
+
+            # 跨过 40% 台阶 -> 刷新，next_edit_pct 推进至 60
+            now[0] += 1.0
+            self.assertTrue(await notifier.refresh_task_card(node, download_result=_dl(42), failed_downloads=[]))
+            self.assertEqual(len(bot.edited), 3)
+            self.assertIn("42%", bot.edited[-1]["text"])
+            self.assertEqual(node.next_edit_pct, 60)
 
         asyncio.run(_run())
 
@@ -1102,6 +1122,7 @@ class TestBotCallbacksAndCardPersistence(unittest.TestCase):
     """集成测试：回调交互、旧按钮兼容、ListenForward 停止、reply_message_id 重启复用旧卡。"""
 
     def setUp(self):
+        _reset_global_edit_gate()
         # 复用 round6 的轻量化可选依赖桩，确保无 pyrogram 环境也可测试 module.bot
         from scripts.test_round6_regressions import _ensure_optional_runtime_stubs
 

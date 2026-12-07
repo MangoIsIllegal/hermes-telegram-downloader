@@ -51,11 +51,13 @@ from module.download_stat import (
 from module.filter import Filter
 from module.notify import (
     TaskPhase,
+    _extract_flood_wait_seconds,
     _is_message_deleted_error,
     build_source_link,
     build_stop_panel,
     edit_html,
     get_bot_commands_spec,
+    global_edit_gate,
     humanize_error,
     notify_text,
     render_ad_result,
@@ -382,13 +384,13 @@ class DownloadBot:
         return None
 
     async def update_reply_message(self):
-        """Update reply message"""
+        """Task lifecycle watchdog (stopped/finished/1h-zombie cleanup).
+
+        Progress edits are strictly event/threshold-driven via TaskNotifier.on_progress()
+        and refresh_task_card(); this loop MUST NOT periodically poll/edit running cards.
+        """
         while self.is_running:
             try:
-                for key, value in self.task_node.copy().items():
-                    if value.is_running and not value.is_finish():
-                        await report_bot_status(self.bot, value)
-
                 pending_ids_cache = None
 
                 for key, value in self.task_node.copy().items():
@@ -1744,6 +1746,13 @@ async def _finish_forward_media(
                 getattr(getattr(ack_message, "chat", None), "id", None)
                 or message.from_user.id
             )
+            if global_edit_gate.should_skip_edit(ack_chat_id, consume=True):
+                logger.info(
+                    f"Forward error card edit skipped by GlobalEditGate "
+                    f"(chat={ack_chat_id} msg={ack_message.id} "
+                    f"flood_rem={global_edit_gate.flood_remaining():.0f}s)"
+                )
+                return
             try:
                 await edit_html(
                     ack_bot,
@@ -1751,9 +1760,17 @@ async def _finish_forward_media(
                     int(ack_message.id),
                     err_text,
                     reply_markup=None,
+                    use_gate=False,
                 )
                 return
             except Exception as edit_err:
+                fw_sec = _extract_flood_wait_seconds(edit_err)
+                if fw_sec is not None:
+                    global_edit_gate.note_flood_wait(
+                        fw_sec,
+                        f"forward error card edit FloodWait {fw_sec}s",
+                        chat_id=ack_chat_id,
+                    )
                 logger.warning(f"Forward error card edit failed: {edit_err}")
                 if _is_message_deleted_error(edit_err):
                     try:
@@ -3450,9 +3467,19 @@ async def _clear_query_keyboard(client: pyrogram.Client, query: pyrogram.types.C
     try:
         msg = getattr(query, "message", None)
         if msg is not None and getattr(msg, "chat", None) is not None:
+            if global_edit_gate.should_skip_edit(msg.chat.id, consume=True):
+                return
             await client.edit_message_reply_markup(msg.chat.id, msg.id, reply_markup=None)
-    except Exception:
-        pass
+    except Exception as exc:
+        fw_sec = _extract_flood_wait_seconds(exc)
+        if fw_sec is not None:
+            msg = getattr(query, "message", None)
+            cid = getattr(getattr(msg, "chat", None), "id", None) if msg is not None else None
+            global_edit_gate.note_flood_wait(
+                fw_sec,
+                f"edit_reply_markup FloodWait {fw_sec}s",
+                chat_id=cid,
+            )
 
 
 async def _handle_card_retry_callback(

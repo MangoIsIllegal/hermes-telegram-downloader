@@ -132,3 +132,9 @@ rate_limit:
   pin_status:
     enabled: true                     # 是否启用限速置顶状态标记（默认 true；false=仅保留原普通消息）
     keep_after_recover_sec: 60        # 恢复后保留「✅ 已恢复」置顶的秒数（默认 60；0=恢复立即撤顶并删除）
+
+# Bot 通知与全局 EditMessage 频率闸门（缺省本段时全部按以下默认值生效，兼容旧配置）
+notify:
+  enabled: true                       # 全局通知开关（默认 true）
+  edit_global_per_min: 10             # 全局编辑闸门保底：同一 chat 每 60s 最多允许的 EditMessage 次数（默认 10，超出自动跳过）
+  card_progress_step_pct: 20          # 单任务卡进度编辑台阶（百分比，默认 20；仅跨 20%/40%/60%/80% 台阶或阶段/关键事件时编辑，无周期保活编辑）

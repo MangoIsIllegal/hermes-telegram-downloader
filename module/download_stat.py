@@ -923,17 +923,24 @@ async def update_download_status(
         except Exception as e:
             logger.warning(f"Failed to mark_downloading for task {node.task_id}: {e}")
 
-    # 进度更新统一交由 TaskNotifier 节流控制（禁止外部改写 last_progress_pct 或误传 immediate_reply=True）
+    # 进度更新统一交由 TaskNotifier 阈值/阶段驱动（禁止外部改写 last_progress_pct 或误传 immediate_reply=True）
     if node.bot:
         from module.notify import task_notifier
+        cur_pct = (
+            max(0, min(100, int(down_byte * 100 / total_size)))
+            if total_size > 1
+            else 0
+        )
         if _placeholder_resolved:
+            if down_byte > 0:
+                node.initial_progress_reported = True
             await task_notifier.on_progress(node, force=True)
         elif down_byte > 0:
             if not node.initial_progress_reported:
                 node.initial_progress_reported = True
-                await task_notifier.on_progress(node, force=True)
-            else:
-                await task_notifier.on_progress(node)
+            # 若仍处于 QUEUED/SCANNING，refresh_task_card 会因 phase_changed 自动编辑一次；
+            # 若已是 RUNNING，则严格按 node.next_edit_pct (20% 台阶) O(1) 过滤
+            await task_notifier.on_progress(node, progress_pct=cur_pct)
 
 
 def save_downloads():

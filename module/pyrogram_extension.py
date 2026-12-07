@@ -1495,6 +1495,7 @@ async def update_cloud_upload_stat(
         speed=speed,
         eta=eta,
     )
+    node.last_reply_time = time.time()
     if getattr(node, "bot", None):
         await task_notifier.on_progress(node, force=is_new)
 
@@ -1548,8 +1549,16 @@ async def update_upload_stat(
             upload_speed=upload_size / (duration if duration > 0 else 1),
         )
         node.upload_stat_dict[message_id] = upload_stat
+    node.last_reply_time = cur_time
     if getattr(node, "bot", None):
-        await task_notifier.on_progress(node, force=is_new)
+        up_pct = (
+            max(0, min(100, int(upload_size * 100 / total_size)))
+            if total_size > 0
+            else 0
+        )
+        await task_notifier.on_progress(
+            node, force=is_new, progress_pct=None if is_new else up_pct
+        )
 
 
 # pylint: enable=W0201
@@ -1610,12 +1619,35 @@ async def forward_messages(
             )
 
     if caption and not is_iterable and forwarded_messages:
-        await client.edit_message_caption(
-            chat_id,
-            forwarded_messages[0].id,
-            caption=caption,
-            caption_entities=caption_entities,
-        )
+        is_bot_client = bool(getattr(client, "is_bot", False))
+        if is_bot_client:
+            from module.notify import _extract_flood_wait_seconds, global_edit_gate
+
+            if global_edit_gate.should_skip_edit(chat_id, consume=True):
+                return forwarded_messages[0]
+            try:
+                await client.edit_message_caption(
+                    chat_id,
+                    forwarded_messages[0].id,
+                    caption=caption,
+                    caption_entities=caption_entities,
+                )
+            except Exception as exc:
+                fw_sec = _extract_flood_wait_seconds(exc)
+                if fw_sec is not None:
+                    global_edit_gate.note_flood_wait(
+                        fw_sec,
+                        f"edit_caption FloodWait {fw_sec}s",
+                        chat_id=chat_id,
+                    )
+                raise
+        else:
+            await client.edit_message_caption(
+                chat_id,
+                forwarded_messages[0].id,
+                caption=caption,
+                caption_entities=caption_entities,
+            )
 
     return types.List(forwarded_messages) if is_iterable else forwarded_messages[0]
 

@@ -166,6 +166,7 @@ class TaskNode:
         self.last_reply_time = time.time()
         self.last_edit_msg: str = ""
         self.last_progress_pct: int = -1  # Last reported progress percentage (0-100), -1 = never reported
+        self.next_edit_pct: int = 20  # Next progress percentage step threshold that triggers a card edit
         self.initial_progress_reported: bool = False  # Whether first progress report has been sent
         self.flood_wait_until: float = 0  # Non-blocking FLOOD_WAIT cooldown
         self.total_download_byte = 0
@@ -523,16 +524,26 @@ class Application:
             _config.get("rate_limit") if isinstance(_config.get("rate_limit"), dict) else None
         )
         notify_cfg = _config.get("notify")
-        if isinstance(notify_cfg, dict) and "enabled" in notify_cfg:
-            raw_ne = notify_cfg.get("enabled")
-            if isinstance(raw_ne, bool):
-                self.notify_enabled = raw_ne
-            elif isinstance(raw_ne, str):
-                self.notify_enabled = raw_ne.strip().lower() not in ("false", "0", "no", "off")
+        try:
+            from module.notify import NotifyConfig, global_edit_gate, task_notifier
+
+            self.notify_config = NotifyConfig.from_dict(
+                notify_cfg if isinstance(notify_cfg, dict) else None
+            )
+            self.notify_enabled = self.notify_config.enabled
+            global_edit_gate.configure(max_per_min=self.notify_config.edit_global_per_min)
+            task_notifier.configure(self.notify_config)
+        except Exception:
+            if isinstance(notify_cfg, dict) and "enabled" in notify_cfg:
+                raw_ne = notify_cfg.get("enabled")
+                if isinstance(raw_ne, bool):
+                    self.notify_enabled = raw_ne
+                elif isinstance(raw_ne, str):
+                    self.notify_enabled = raw_ne.strip().lower() not in ("false", "0", "no", "off")
+                else:
+                    self.notify_enabled = bool(raw_ne)
             else:
-                self.notify_enabled = bool(raw_ne)
-        else:
-            self.notify_enabled = True
+                self.notify_enabled = True
         global_throttle_state.configure(self.rate_limit)
         try:
             from module.pin_status import throttle_pin_manager

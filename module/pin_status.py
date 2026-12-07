@@ -29,11 +29,13 @@ except ImportError:  # pragma: no cover - stdlib fallback for unit tests
 
 from module.language import Language, get_language
 from module.notify import (
+    GlobalEditGate,
     _extract_flood_wait_seconds,
     _is_exception_named,
     _is_message_deleted_error,
     edit_html,
     esc,
+    global_edit_gate,
     send_html,
 )
 from module.throttle import PinStatusConfig
@@ -336,11 +338,13 @@ class ThrottlePinManager:
         config: Optional[PinStatusConfig] = None,
         *,
         notify_enabled: bool = True,
+        edit_gate: Optional[GlobalEditGate] = None,
         clock: Callable[[], float] = time.time,
         sleep_fn: Callable[[float], Any] = asyncio.sleep,
     ) -> None:
         self.config: PinStatusConfig = config or PinStatusConfig()
         self.notify_enabled: bool = bool(notify_enabled)
+        self._edit_gate: GlobalEditGate = global_edit_gate if edit_gate is None else edit_gate
         self._clock = clock
         self._sleep_fn = sleep_fn
 
@@ -357,6 +361,11 @@ class ThrottlePinManager:
         self.pending_unpin_chat_id: int = 0
         self.pin_backoff_until: float = 0.0
         self._startup_reconciled: bool = False
+
+        # 灾后单次自愈动作（因闸门跳过恢复 edit/unpin 时登记，flood 到期后一次性补执行，不做周期轮询）
+        self.pending_action: Optional[Dict[str, Any]] = None
+        self._pending_action_task: Optional[asyncio.Task] = None
+        self._pending_action_deadline: float = 0.0
 
         # 恢复延迟清理任务与截止时间
         self._recover_task: Optional[asyncio.Task] = None
@@ -403,9 +412,26 @@ class ThrottlePinManager:
                 except Exception:
                     pass
 
+    def _cancel_pending_action_task(self) -> None:
+        task = self._pending_action_task
+        self._pending_action_task = None
+        self._pending_action_deadline = 0.0
+        self.pending_action = None
+        if task is not None and not task.done():
+            try:
+                cur = asyncio.current_task()
+            except RuntimeError:
+                cur = None
+            if task is not cur:
+                try:
+                    task.cancel()
+                except Exception:
+                    pass
+
     def reset(self) -> None:
         """重置全部内存态并取消任何挂起清理定时器。"""
         self._cancel_recover_task()
+        self._cancel_pending_action_task()
         self.phase = "idle"
         self.active_trigger_reason = ""
         self.pinned_msg_id = 0
@@ -418,14 +444,33 @@ class ThrottlePinManager:
         self.pin_backoff_until = 0.0
         self._startup_reconciled = False
 
-    def _note_bot_flood_backoff(self, exc: BaseException) -> None:
+    def _gate_wait_remaining(self, now: float) -> float:
+        pin_rem = max(0.0, self.pin_backoff_until - now)
+        gate_rem = self._edit_gate.flood_remaining(now=now) if self._edit_gate is not None else 0.0
+        return max(pin_rem, gate_rem)
+
+    def _note_bot_flood_backoff(
+        self,
+        exc: BaseException,
+        *,
+        is_edit: bool = False,
+        chat_id: Any = None,
+    ) -> None:
         wait = _extract_flood_wait_seconds(exc)
         if wait is not None:
             now = self._clock()
             self.pin_backoff_until = max(self.pin_backoff_until, now + wait + 5.0)
+            if is_edit and self._edit_gate is not None:
+                self._edit_gate.note_flood_wait(
+                    wait,
+                    f"pin_status edit FloodWait {wait}s",
+                    chat_id=chat_id,
+                    now=now,
+                )
 
     def _clear_episode_state(self) -> None:
         self._cancel_recover_task()
+        self._cancel_pending_action_task()
         self.phase = "idle"
         self.active_trigger_reason = ""
         self.pinned_msg_id = 0
@@ -433,6 +478,112 @@ class ThrottlePinManager:
         self.pin_degraded = False
         self.episode_started_at = 0.0
         self.last_rendered_text = ""
+
+    def _schedule_pending_action(
+        self,
+        action: Dict[str, Any],
+        delay: float,
+        *,
+        now: Optional[float] = None,
+    ) -> None:
+        """登记单次灾后自愈动作，在 flood 到期后一次性补执行（不做周期轮询）。"""
+        ts = self._clock() if now is None else float(now)
+        eff_delay = max(0.0, float(delay))
+        target_deadline = ts + eff_delay
+        msg_id = int(action.get("msg_id", 0) or 0)
+        kind = str(action.get("kind", "") or "")
+
+        # 若已存在同一张卡的挂起单次任务且到期时间足以覆盖当前 flood，直接复用，避免重复重建
+        if (
+            self.pending_action is not None
+            and self._pending_action_task is not None
+            and not self._pending_action_task.done()
+            and int(self.pending_action.get("msg_id", 0) or 0) == msg_id
+            and str(self.pending_action.get("kind", "") or "") == kind
+            and target_deadline <= self._pending_action_deadline + 1.0
+        ):
+            return
+
+        self._cancel_pending_action_task()
+        stored = dict(action)
+        self.pending_action = stored
+        self._pending_action_deadline = target_deadline
+
+        async def _run_once() -> None:
+            try:
+                if eff_delay > 0:
+                    await self._sleep_fn(eff_delay)
+                async with self._get_lock():
+                    if self.pending_action is not stored:
+                        return
+                    self.pending_action = None
+                    self._pending_action_task = None
+                    self._pending_action_deadline = 0.0
+                    await self._execute_pending_action_locked(stored)
+            except asyncio.CancelledError:
+                return
+            except Exception as exc:
+                logger.warning(f"[THROTTLE_PIN] pending recovery action error: {exc}")
+
+        try:
+            loop = asyncio.get_running_loop()
+            self._pending_action_task = loop.create_task(_run_once())
+        except RuntimeError:
+            self._pending_action_task = None
+
+    async def _execute_pending_action_locked(self, action: Dict[str, Any]) -> str:
+        """在持锁状态下执行单次灾后自愈动作（保证不残留「限速中」旧卡）。"""
+        bot = action.get("bot")
+        chat_id = int(action.get("chat_id", 0) or 0)
+        msg_id = int(action.get("msg_id", 0) or 0)
+        kind = str(action.get("kind", "") or "")
+        delete_msg = action.get("delete_msg")
+
+        if bot is None or not chat_id or not msg_id:
+            return "noop"
+        if self.pinned_msg_id and self.pinned_msg_id != msg_id:
+            return "noop"
+
+        if kind == "unpin":
+            await self._unpin_and_delete(bot, chat_id, msg_id, delete_msg=delete_msg)
+            self._clear_episode_state()
+            logger.info(
+                f"[THROTTLE_PIN] post-flood deferred unpin done chat={chat_id} msg_id={msg_id}"
+            )
+            return "unpinned"
+
+        if kind == "recover":
+            keep_sec = max(0, int(action.get("keep_sec", 0) or 0))
+            rec_text = str(action.get("text", "") or "")
+            if keep_sec <= 0 or not rec_text:
+                await self._unpin_and_delete(bot, chat_id, msg_id, delete_msg=delete_msg)
+                self._clear_episode_state()
+                logger.info(
+                    f"[THROTTLE_PIN] post-flood deferred cleanup done chat={chat_id} msg_id={msg_id}"
+                )
+                return "unpinned"
+
+            res = await self._edit_existing(bot, chat_id, msg_id, rec_text)
+            if res in ("ok", "unchanged"):
+                self.phase = "recovering"
+                self.active_trigger_reason = ""
+                self._schedule_delayed_cleanup(bot, chat_id, msg_id, keep_sec)
+                logger.info(
+                    f"[THROTTLE_PIN] post-flood deferred recovery edit done chat={chat_id} msg_id={msg_id}"
+                )
+                return "recovering"
+            if res == "deleted":
+                self._clear_episode_state()
+                return "unpinned"
+            # 若补编辑仍受限/失败，直接撤顶删除，确保绝不残留「限速中」旧卡
+            await self._unpin_and_delete(bot, chat_id, msg_id, delete_msg=delete_msg)
+            self._clear_episode_state()
+            logger.info(
+                f"[THROTTLE_PIN] post-flood deferred edit fallback unpin done chat={chat_id} msg_id={msg_id}"
+            )
+            return "unpinned"
+
+        return "noop"
 
     async def _pin_message(
         self,
@@ -606,11 +757,26 @@ class ThrottlePinManager:
         *,
         timeout: float = 15.0,
     ) -> str:
-        """原地编辑置顶消息，返回 'ok' | 'unchanged' | 'deleted' | 'error'。"""
+        """原地编辑置顶消息，返回 'ok' | 'unchanged' | 'gated' | 'deleted' | 'error'。"""
         if text == self.last_rendered_text:
             return "unchanged"
+        now = self._clock()
+        if self._edit_gate is not None and not self._edit_gate.try_acquire(chat_id, now=now):
+            logger.debug(
+                f"[THROTTLE_PIN] edit skipped by GlobalEditGate (chat={chat_id} msg={message_id} "
+                f"flood_rem={self._edit_gate.flood_remaining(now=now):.0f}s)"
+            )
+            return "gated"
         try:
-            await edit_html(bot, chat_id, int(message_id), text, timeout=timeout)
+            await edit_html(
+                bot,
+                chat_id,
+                int(message_id),
+                text,
+                timeout=timeout,
+                use_gate=False,
+                edit_gate=self._edit_gate,
+            )
             self.last_rendered_text = text
             return "ok"
         except Exception as exc:
@@ -620,7 +786,7 @@ class ThrottlePinManager:
             if _is_message_deleted_error(exc):
                 logger.info(f"[THROTTLE_PIN] pinned msg={message_id} was deleted externally; will recreate if still throttled")
                 return "deleted"
-            self._note_bot_flood_backoff(exc)
+            self._note_bot_flood_backoff(exc, is_edit=True, chat_id=chat_id)
             logger.warning(f"[THROTTLE_PIN] edit_html failed (chat={chat_id} msg={message_id}): {exc}")
             return "error"
 
@@ -689,6 +855,21 @@ class ThrottlePinManager:
                 await self._sleep_fn(keep_sec)
                 async with self._get_lock():
                     if self.phase != "recovering" or self.pinned_msg_id != msg_id:
+                        return
+                    now_ts = self._clock()
+                    wait_rem = self._gate_wait_remaining(now_ts)
+                    if wait_rem > 0:
+                        self._schedule_pending_action(
+                            {
+                                "kind": "unpin",
+                                "bot": bot,
+                                "chat_id": chat_id,
+                                "msg_id": msg_id,
+                                "delete_msg": self.config.delete_on_recover,
+                            },
+                            delay=wait_rem + 1.0,
+                            now=now_ts,
+                        )
                         return
                     await self._unpin_and_delete(bot, chat_id, msg_id)
                     self._clear_episode_state()
@@ -854,8 +1035,8 @@ class ThrottlePinManager:
         async with self._get_lock():
             now = self._clock()
 
-            # 断连自愈：若有挂起的撤顶补偿任务，先补撤
-            if self.pending_unpin_msg_id and now >= self.pin_backoff_until:
+            # 断连自愈：若有挂起的撤顶补偿任务且无 flood 冷却，先补撤
+            if self.pending_unpin_msg_id and self._gate_wait_remaining(now) <= 0:
                 await self._flush_pending_unpin(bot, now=now)
 
             desired = self._compute_desired_state(
@@ -865,12 +1046,30 @@ class ThrottlePinManager:
             )
             new_trigger = str(th.get("trigger_reason", "") or "low_throughput") if desired == "silent" else ""
 
+            # 若重新进入/保持限速态，撤销任何未执行的灾后恢复补偿，避免误撤新卡
+            if desired in ("silent", "flood") and self.pending_action is not None:
+                self._cancel_pending_action_task()
+
             # 特例铁律：idle_reset 强制静默立即撤顶（绝不展示「✅ 已恢复」）
             if action_hint == "idle_reset" and desired == "idle":
                 self._cancel_recover_task()
                 if self.pinned_msg_id and not self.pin_degraded:
                     msg_id = self.pinned_msg_id
                     chat_for_pin = self.pinned_chat_id or target_chat
+                    wait_rem = self._gate_wait_remaining(now)
+                    if wait_rem > 0:
+                        self._schedule_pending_action(
+                            {
+                                "kind": "unpin",
+                                "bot": bot,
+                                "chat_id": chat_for_pin,
+                                "msg_id": msg_id,
+                                "delete_msg": True,
+                            },
+                            delay=wait_rem + 1.0,
+                            now=now,
+                        )
+                        return "deferred"
                     await self._unpin_and_delete(bot, chat_for_pin, msg_id)
                     self._clear_episode_state()
                     return "unpinned"
@@ -878,6 +1077,62 @@ class ThrottlePinManager:
                     self._clear_episode_state()
                     return "cleared_degraded"
                 return "noop"
+
+            # 恢复态遇 FloodWait 闸门或独立退避期：不打 API，登记单次灾后自愈延迟任务
+            wait_rem = self._gate_wait_remaining(now)
+            if (
+                desired == "idle"
+                and (
+                    self.phase in ("silent", "flood")
+                    or (self.phase == "recovering" and self._recover_deadline > 0 and now >= self._recover_deadline)
+                )
+                and wait_rem > 0
+            ):
+                if self.pin_degraded:
+                    self._clear_episode_state()
+                    return "cleared_degraded"
+                if not self.pinned_msg_id:
+                    self._clear_episode_state()
+                    return "noop"
+                msg_id = self.pinned_msg_id
+                chat_for_pin = self.pinned_chat_id or target_chat
+                keep_sec = max(0, int(self.config.keep_after_recover_sec))
+                if self.phase == "recovering" or keep_sec <= 0:
+                    self._schedule_pending_action(
+                        {
+                            "kind": "unpin",
+                            "bot": bot,
+                            "chat_id": chat_for_pin,
+                            "msg_id": msg_id,
+                            "delete_msg": self.config.delete_on_recover,
+                        },
+                        delay=wait_rem + 1.0,
+                        now=now,
+                    )
+                else:
+                    duration_sec = (
+                        max(0.0, now - self.episode_started_at) if self.episode_started_at > 0 else 0.0
+                    )
+                    rec_text = render_pin_recovered(
+                        duration_sec=duration_sec,
+                        avg_kbps=exit_avg_kbps,
+                        keep_sec=keep_sec,
+                        lang=lang,
+                    )
+                    self._schedule_pending_action(
+                        {
+                            "kind": "recover",
+                            "bot": bot,
+                            "chat_id": chat_for_pin,
+                            "msg_id": msg_id,
+                            "text": rec_text,
+                            "keep_sec": keep_sec,
+                            "delete_msg": self.config.delete_on_recover,
+                        },
+                        delay=wait_rem + 1.0,
+                        now=now,
+                    )
+                return "deferred"
 
             # 独立 Bot FloodWait 退避期内不打 API
             if now < self.pin_backoff_until:
@@ -914,6 +1169,8 @@ class ThrottlePinManager:
                         self.active_trigger_reason = new_trigger
                         self.episode_started_at = started_at
                         return "edited"
+                    if res == "gated":
+                        return "noop"
                     if res == "deleted":
                         self._clear_episode_state()
                         return await self._send_and_pin(
@@ -963,7 +1220,7 @@ class ThrottlePinManager:
             ):
                 return "noop"
 
-            # C2: 内部升级 / 降级 / 静默原因变化 -> 原地 edit 一次
+            # C2: 内部升级 / 降级 / 静默原因变化 -> 原地 edit 一次（受全局编辑闸门约束）
             if desired in ("silent", "flood"):
                 text = self._render_active_text(
                     desired, flood_snapshot=fw, throttle_snapshot=th, now=now, lang=lang
@@ -984,6 +1241,8 @@ class ThrottlePinManager:
                         self.phase = desired
                         self.active_trigger_reason = new_trigger
                         return "edited"
+                    if res == "gated":
+                        return "noop"
                     if res == "deleted":
                         # 用户手动删除了置顶卡 -> 自动重建并重新置顶
                         old_start = self.episode_started_at or now
@@ -1040,6 +1299,27 @@ class ThrottlePinManager:
             if res == "deleted":
                 self._clear_episode_state()
                 return "unpinned"
+            if res == "gated":
+                retry_delay = (
+                    self._edit_gate.retry_after(chat_for_pin, now=now)
+                    if self._edit_gate is not None
+                    else 5.0
+                ) + 1.0
+                self._schedule_pending_action(
+                    {
+                        "kind": "recover",
+                        "bot": bot,
+                        "chat_id": chat_for_pin,
+                        "msg_id": msg_id,
+                        "text": rec_text,
+                        "keep_sec": keep_sec,
+                        "delete_msg": self.config.delete_on_recover,
+                    },
+                    delay=retry_delay,
+                    now=now,
+                )
+                return "deferred"
+            self._cancel_pending_action_task()
             self.phase = "recovering"
             self.active_trigger_reason = ""
             self._schedule_delayed_cleanup(bot, chat_for_pin, msg_id, keep_sec)
@@ -1059,6 +1339,7 @@ class ThrottlePinManager:
             chat_id = self.pinned_chat_id
             degraded = self.pin_degraded
             self._cancel_recover_task()
+            self._cancel_pending_action_task()
 
             should_cleanup = (
                 bot is not None
