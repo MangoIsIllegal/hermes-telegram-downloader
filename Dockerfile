@@ -3,12 +3,11 @@ FROM python:3.11.9-alpine AS build
 WORKDIR /app
 
 # Build deps for pip packages that need compilation
-RUN sed -i 's@dl-cdn.alpinelinux.org@mirrors.aliyun.com/alpine@g' /etc/apk/repositories && \
-    apk add --no-cache --virtual .build-deps gcc musl-dev
+RUN apk add --no-cache --virtual .build-deps gcc musl-dev
 
 # Install python deps
 COPY requirements.txt /app/
-RUN pip install --no-cache-dir --timeout 120 --retries 8 -i https://pypi.tuna.tsinghua.edu.cn/simple -r requirements.txt
+RUN pip install --no-cache-dir --timeout 120 --retries 8 -r requirements.txt
 
 # Install rclone (runtime binary)
 RUN apk add --no-cache rclone
@@ -19,8 +18,7 @@ FROM python:3.11.9-alpine AS runtime
 WORKDIR /app
 
 # Runtime timezone data (for TZ=Asia/Shanghai) and CA certificates (for rclone HTTPS)
-RUN sed -i 's@dl-cdn.alpinelinux.org@mirrors.aliyun.com/alpine@g' /etc/apk/repositories && \
-    apk add --no-cache tzdata ca-certificates
+RUN apk add --no-cache tzdata ca-certificates
 
 # Copy installed deps from build stage
 COPY --from=build /usr/local/lib/python3.11/site-packages /usr/local/lib/python3.11/site-packages
