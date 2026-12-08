@@ -401,10 +401,10 @@ class TestPinStatus(unittest.TestCase):
                 ),
                 lang=Language.ZH,
             )
+            # 简化文案下 reason 变化渲染文本相同 -> 逻辑态 edited 但不发 API（unchanged）
             self.assertEqual(act2, "edited")
-            self.assertEqual(len(bot.edited), 1)
-            self.assertEqual(bot.edited[0]["message_id"], msg_id)
-            self.assertIn("限速开始时间", bot.edited[0]["text"])
+            self.assertEqual(len(bot.edited), 0)
+            self.assertIn("限速开始时间", bot.sent[0]["text"])
             self.assertEqual(len(bot.sent), 1)
             self.assertEqual(len(bot.pinned), 1)
 
@@ -418,9 +418,9 @@ class TestPinStatus(unittest.TestCase):
             )
             self.assertEqual(act3, "edited")
             self.assertEqual(mgr.phase, "flood")
-            self.assertEqual(len(bot.edited), 2)
-            self.assertEqual(bot.edited[1]["message_id"], msg_id)
-            self.assertIn("官方冷却", bot.edited[1]["text"])
+            self.assertEqual(len(bot.edited), 1)
+            self.assertEqual(bot.edited[0]["message_id"], msg_id)
+            self.assertIn("官方冷却", bot.edited[0]["text"])
             self.assertEqual(len(bot.sent), 1)
             self.assertEqual(len(bot.pinned), 1)
 
@@ -434,9 +434,9 @@ class TestPinStatus(unittest.TestCase):
             )
             self.assertEqual(act4, "edited")
             self.assertEqual(mgr.phase, "silent")
-            self.assertEqual(len(bot.edited), 3)
-            self.assertEqual(bot.edited[2]["message_id"], msg_id)
-            self.assertIn("限速开始时间", bot.edited[2]["text"])
+            self.assertEqual(len(bot.edited), 2)
+            self.assertEqual(bot.edited[1]["message_id"], msg_id)
+            self.assertIn("限速开始时间", bot.edited[1]["text"])
             self.assertEqual(len(bot.sent), 1)
             self.assertEqual(len(bot.pinned), 1)
 

@@ -458,11 +458,10 @@ class TestTaskStarvation(unittest.TestCase):
             task_starvation_sustain=35,
             lang=Language.EN,
         )
-        self.assertIn("4/5 任务持续无数据", zh)
-        self.assertIn("任务饿死型限速", zh)
+        self.assertIn("4/5", zh)
+        self.assertIn("无数据", zh)
         self.assertNotIn("—", zh)
         self.assertIn("4/5 tasks stalled", en)
-        self.assertIn("Task Starvation", en)
         self.assertNotIn("—", en)
 
         # Fallback enter notify rendering
@@ -527,7 +526,7 @@ class TestTaskStarvation(unittest.TestCase):
                 lang=Language.ZH,
             )
             self.assertEqual(act1, "pinned")
-            self.assertIn("零速尖峰形态", bot.sent[-1]["text"])
+            self.assertIn("限速中", bot.sent[-1]["text"])
 
             # Now task_1 runs at 250 KB/s while task_2..5 starve for 60s -> stays throttled & upgrades to task_starvation
             for t in range(131, 220):
@@ -548,7 +547,8 @@ class TestTaskStarvation(unittest.TestCase):
                 lang=Language.ZH,
             )
             self.assertEqual(act2, "edited")
-            self.assertIn("4/5 任务持续无数据", bot.edited[-1]["text"])
+            self.assertIn("4/5", bot.edited[-1]["text"])
+            self.assertIn("无数据", bot.edited[-1]["text"])
 
             # FloodWait 420 overrides task_starvation
             now_box[0] = 225.0
