@@ -119,6 +119,12 @@ rate_limit:
   stall_enter_sustain_sec: 30         # 零速形态需持续满足的时长（秒，默认 30；偶发尖峰不重置计时）
   stall_spike_grace_sec: 10           # 跨桶尖峰引起短时临界波动时的计时宽限（秒，默认 10）
   stall_reset_zero_bucket_ratio: 0.40 # 立即清零持续计时的零速桶占比下界（默认 0.40，低于此值视为连续流恢复）
+  # V3.1 任务饿死（Starvation）并列主判定：多任务并发时单连接吃满而其余连接长期 0 字节
+  min_active_tasks_starvation: 2      # 启用任务饿死判定的最小合格活跃任务数（最小为 2，单任务永不触发）
+  starve_gap_sec: 30                  # 单任务连续无字节回调超过该秒数计入饿死（默认 30）
+  starve_ratio_threshold: 0.60        # 触发任务饿死的最小饿死任务占比（starved/eligible，默认 0.60）
+  starve_sustain_sec: 30              # 饿死占比需持续满足的时长（秒，默认 30；偶发单块尖峰不重置）
+  starve_exit_ratio: 0.20             # 恢复退出要求饿死占比 <= 该值并与 exit_avg_kbps 并行取更严（默认 0.20）
   exit_window_sec: 60                 # 恢复退出判定窗口（秒，默认 60）
   exit_avg_kbps: 200                  # 恢复退出均速门槛（KB/s，60s 累计 >= 12MB）
   exit_stable_sec: 60                 # 恢复门槛需连续稳定保持时长（秒）

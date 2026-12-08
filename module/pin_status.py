@@ -178,9 +178,12 @@ def render_pin_silent(
     zero_bucket_ratio: float = 0.0,
     p50_kbps: float = 0.0,
     stall_sustain_sec: float = 0.0,
+    starve_ratio: float = 0.0,
+    starved_tasks: int = 0,
+    task_starvation_sustain: float = 0.0,
     lang: Optional[Language] = None,
 ) -> str:
-    """模板 2A（持续低速） / 模板 2B（长时间无进度） / 模板 2C（零速+尖峰形态）：全局静默限速（置顶时刻快照值）。"""
+    """模板 2A（持续低速） / 模板 2B（长时间无进度） / 模板 2C（零速+尖峰形态） / 模板 2D（任务饿死型限速）：全局静默限速（置顶时刻快照值）。"""
     en = _is_en(lang)
     elapsed_str = _format_duration(max(0.0, float(elapsed_sec or 0.0)), en=en)
     start_str = _format_clock_hhmmss(started_at)
@@ -190,11 +193,15 @@ def render_pin_silent(
     exit_val = max(1.0, float(exit_threshold_kbps or 200.0))
     win_str = _format_duration(max(10, int(window_sec or 120)), en=en)
     no_prog_str = _format_duration(max(1.0, float(no_progress_sec or 0.0)), en=en)
+    is_starvation = trigger_reason == "task_starvation"
     is_no_progress = trigger_reason == "no_progress"
     is_stall = trigger_reason == "stall_pattern"
     zbr_pct = max(0.0, min(1.0, float(zero_bucket_ratio or 0.0))) * 100.0
     p50_val = max(0.0, float(p50_kbps or 0.0))
     stall_str = _format_duration(max(0.0, float(stall_sustain_sec or 0.0)), en=en)
+    starved_n = max(0, int(starved_tasks or 0))
+    starve_pct = max(0.0, min(1.0, float(starve_ratio or 0.0))) * 100.0
+    starve_sustain_str = _format_duration(max(0.0, float(task_starvation_sustain or 0.0)), en=en)
 
     if en:
         tasks_text = (
@@ -202,17 +209,33 @@ def render_pin_silent(
             if tasks_n > 0
             else "Queue idle (grace period)"
         )
+        if is_starvation:
+            starve_line_en = (
+                f" · {starved_n}/{tasks_n} tasks stalled for {esc(starve_sustain_str)}"
+                if tasks_n > 0
+                else f" · multiple tasks stalled for {esc(starve_sustain_str)}"
+            )
+        else:
+            starve_line_en = ""
         lines = [
             f"<b>{PIN_HEADER_EN}</b>",
-            f"⏳ <b>Rate limited</b>: rate-limit start: {esc(start_str)} · active tasks: {tasks_n}",
+            f"⏳ <b>Rate limited</b>: rate-limit start: {esc(start_str)} · active tasks: {tasks_n}{starve_line_en}",
             "",
             f"Hint: auto-clears after sustaining above {exit_val:.0f} KB/s",
             f"{PIN_STATUS_SENTINEL}",
         ]
     else:
+        if is_starvation:
+            starve_line_zh = (
+                f"（{starved_n}/{tasks_n} 任务持续 {esc(starve_sustain_str)} 无数据）"
+                if tasks_n > 0
+                else f"（多任务持续 {esc(starve_sustain_str)} 无数据）"
+            )
+        else:
+            starve_line_zh = ""
         lines = [
             f"<b>{PIN_HEADER_ZH}</b>",
-            f"⏳ <b>限速中</b>:限速开始时间：{esc(start_str)} 活跃任务：{tasks_n} 个",
+            f"⏳ <b>限速中</b>:限速开始时间：{esc(start_str)} 活跃任务：{tasks_n} 个{starve_line_zh}",
             "",
             f"提示：稳定恢复至 {exit_val:.0f} KB/s 以上后自动解除",
             f"{PIN_STATUS_SENTINEL}",
@@ -954,6 +977,9 @@ class ThrottlePinManager:
             zero_bucket_ratio=float(throttle_snapshot.get("zero_bucket_ratio", 0.0) or 0.0),
             p50_kbps=float(throttle_snapshot.get("p50_kbps", 0.0) or 0.0),
             stall_sustain_sec=float(throttle_snapshot.get("stall_sustain_sec", 0.0) or 0.0),
+            starve_ratio=float(throttle_snapshot.get("starve_ratio", 0.0) or 0.0),
+            starved_tasks=int(throttle_snapshot.get("starved_tasks", 0) or 0),
+            task_starvation_sustain=float(throttle_snapshot.get("task_starvation_sustain", 0.0) or 0.0),
             lang=lang,
         )
 

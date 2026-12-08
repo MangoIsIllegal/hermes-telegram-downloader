@@ -550,6 +550,12 @@ def get_flood_wait():
             "stall_sustain_sec": int(snap.get("stall_sustain_sec", 0)),
             "stall_zero_bucket_threshold": float(snap.get("stall_zero_bucket_threshold", 0.6)),
             "stall_p50_threshold_kbps": float(snap.get("stall_p50_threshold_kbps", 5.0)),
+            "starve_ratio": float(snap.get("starve_ratio", 0.0)),
+            "starved_tasks": int(snap.get("starved_tasks", 0)),
+            "task_starvation_sustain": int(snap.get("task_starvation_sustain", 0)),
+            "starve_gap_sec": int(snap.get("starve_gap_sec", 30)),
+            "starve_ratio_threshold": float(snap.get("starve_ratio_threshold", 0.6)),
+            "starve_exit_ratio": float(snap.get("starve_exit_ratio", 0.2)),
             "shadow_mode": bool(snap.get("shadow_mode", False)),
         },
     )

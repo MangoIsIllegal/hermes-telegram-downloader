@@ -125,6 +125,13 @@ class RateLimitConfig:
     stall_enter_sustain_sec: float = 30.0
     stall_spike_grace_sec: float = 10.0
     stall_reset_zero_bucket_ratio: float = 0.40
+    # V3.1 per-task starvation parameters (parallel to global stall_pattern; eligible >= 2 only)
+    min_active_tasks_starvation: int = 2
+    starve_gap_sec: float = 30.0
+    starve_ratio_threshold: float = 0.60
+    starve_sustain_sec: float = 30.0
+    starve_exit_ratio: float = 0.20
+    starve_spike_grace_sec: float = 10.0
     exit_window_sec: int = 60
     exit_avg_kbps: float = 200.0
     exit_bytes_threshold: Optional[int] = None
@@ -180,6 +187,18 @@ class RateLimitConfig:
             stall_zratio,
             _as_float(data.get("stall_reset_zero_bucket_ratio"), 0.40, minimum=0.0),
         )
+        starve_min_raw = data.get("min_active_tasks_starvation")
+        if starve_min_raw is None:
+            starve_min_raw = data.get("starve_min_tasks")
+        starve_min_tasks = _as_int(starve_min_raw, 2, minimum=2)
+        starve_ratio_thr = min(
+            1.0,
+            _as_float(data.get("starve_ratio_threshold"), 0.60, minimum=0.0),
+        )
+        starve_exit_r = min(
+            starve_ratio_thr,
+            _as_float(data.get("starve_exit_ratio"), 0.20, minimum=0.0),
+        )
         return cls(
             enabled=_as_bool(data.get("enabled"), True),
             shadow_mode=_as_bool(data.get("shadow_mode"), False),
@@ -208,6 +227,16 @@ class RateLimitConfig:
                 data.get("stall_spike_grace_sec"), 10.0, minimum=0.0
             ),
             stall_reset_zero_bucket_ratio=stall_reset_zratio,
+            min_active_tasks_starvation=starve_min_tasks,
+            starve_gap_sec=_as_float(data.get("starve_gap_sec"), 30.0, minimum=5.0),
+            starve_ratio_threshold=starve_ratio_thr,
+            starve_sustain_sec=_as_float(
+                data.get("starve_sustain_sec"), 30.0, minimum=0.0
+            ),
+            starve_exit_ratio=starve_exit_r,
+            starve_spike_grace_sec=_as_float(
+                data.get("starve_spike_grace_sec"), 10.0, minimum=0.0
+            ),
             exit_window_sec=_as_int(data.get("exit_window_sec"), 60, minimum=10),
             exit_avg_kbps=_as_float(data.get("exit_avg_kbps"), 200.0, minimum=1.0),
             exit_bytes_threshold=(
@@ -246,6 +275,10 @@ class ActiveTaskMeta:
     baseline_initialized: bool = False
     paused: bool = False
     completed: bool = False
+    # Per-task starvation state (single isolated chunk spike after >starve_gap_sec drought does not un-starve)
+    starved: bool = False
+    _last_progress_sec: int = -1
+    _starve_recovery_hits: int = 0
     # 12 x 10s sub-buckets for O(1) per-task diagnostics & high-speed veto
     _sub_bytes: List[int] = field(default_factory=lambda: [0] * 12)
     _sub_ts: List[int] = field(default_factory=lambda: [-1] * 12)
@@ -293,6 +326,9 @@ class ThrottleDecision:
     shadow: bool = False
     p50_kbps: float = 0.0
     stall_sustain_sec: float = 0.0
+    starve_ratio: float = 0.0
+    starved_tasks: int = 0
+    task_starvation_sustain: float = 0.0
 
 
 class GlobalThrottleState:
@@ -334,6 +370,8 @@ class GlobalThrottleState:
         self.no_progress_since: float = 0.0
         self.stall_sustain_since: float = 0.0
         self.stall_non_match_since: float = 0.0
+        self.starve_sustain_since: float = 0.0
+        self.starve_non_match_since: float = 0.0
         self.exit_stable_since: float = 0.0
         self.idle_since: float = 0.0
         self.cooldown_until: float = 0.0
@@ -350,6 +388,9 @@ class GlobalThrottleState:
         self.last_eval_zero_bucket_ratio: float = 0.0
         self.last_eval_p50_kbps: float = 0.0
         self.last_eval_stall_sustain_sec: float = 0.0
+        self.last_eval_starve_ratio: float = 0.0
+        self.last_eval_starved_tasks: int = 0
+        self.last_eval_starve_sustain_sec: float = 0.0
         self.last_eval_active_tasks: int = 0
         self.last_active_time: float = 0.0
 
@@ -411,6 +452,8 @@ class GlobalThrottleState:
             self.no_progress_since = 0.0
             self.stall_sustain_since = 0.0
             self.stall_non_match_since = 0.0
+            self.starve_sustain_since = 0.0
+            self.starve_non_match_since = 0.0
             self.exit_stable_since = 0.0
             self.idle_since = 0.0
             self.cooldown_until = 0.0
@@ -427,6 +470,9 @@ class GlobalThrottleState:
             self.last_eval_zero_bucket_ratio = 0.0
             self.last_eval_p50_kbps = 0.0
             self.last_eval_stall_sustain_sec = 0.0
+            self.last_eval_starve_ratio = 0.0
+            self.last_eval_starved_tasks = 0
+            self.last_eval_starve_sustain_sec = 0.0
             self.last_eval_active_tasks = 0
             self.last_active_time = 0.0
             self.notify_bot = None
@@ -620,6 +666,8 @@ class GlobalThrottleState:
                 if meta.paused:
                     meta.paused = False
                     meta.resumed_at = ts_now
+                    meta.starved = False
+                    meta._starve_recovery_hits = 0
                 if meta.total_size <= 1 and total_int > 1:
                     # Placeholder resolved to real file metadata
                     meta.total_size = total_int
@@ -627,6 +675,8 @@ class GlobalThrottleState:
                     meta.last_progress_at = ts_now
                     meta.last_counted_byte = 0
                     meta.baseline_initialized = False
+                    meta.starved = False
+                    meta._starve_recovery_hits = 0
                 elif total_int > 1:
                     meta.total_size = total_int
 
@@ -654,6 +704,21 @@ class GlobalThrottleState:
                     meta.last_counted_byte = down_int
 
             if delta > 0:
+                sec_int = int(ts_now)
+                ref_prev = max(meta.last_progress_at, meta.started_at, meta.resumed_at)
+                gap_before = max(0.0, ts_now - ref_prev)
+                if gap_before > self.config.starve_gap_sec:
+                    # Single isolated chunk after >starve_gap_sec drought does not clear starvation;
+                    # require a follow-up active second within starve_gap_sec to prove genuine flow.
+                    meta.starved = True
+                    meta._starve_recovery_hits = 1
+                elif meta.starved:
+                    if sec_int > meta._last_progress_sec:
+                        meta._starve_recovery_hits += 1
+                        if meta._starve_recovery_hits >= 2:
+                            meta.starved = False
+                            meta._starve_recovery_hits = 0
+                meta._last_progress_sec = sec_int
                 self._add_ring_bytes_locked(ts_now, delta)
                 meta.add_bytes(ts_now, delta)
                 meta.last_progress_at = ts_now
@@ -687,6 +752,8 @@ class GlobalThrottleState:
                     meta.paused = False
                     meta.resumed_at = ts_now
                     meta.last_progress_at = ts_now
+                    meta.starved = False
+                    meta._starve_recovery_hits = 0
 
     def unregister_task(self, *identifiers: Any) -> None:
         """Remove completed/failed/cancelled tasks from active set. NEVER clears THROTTLED."""
@@ -711,7 +778,15 @@ class GlobalThrottleState:
         self.stall_sustain_since = 0.0
         self.stall_non_match_since = 0.0
         self.last_eval_stall_sustain_sec = 0.0
+        self.starve_sustain_since = 0.0
+        self.starve_non_match_since = 0.0
+        self.last_eval_starve_ratio = 0.0
+        self.last_eval_starved_tasks = 0
+        self.last_eval_starve_sustain_sec = 0.0
         self.exit_stable_since = 0.0
+        for meta in self._active_tasks.values():
+            meta.starved = False
+            meta._starve_recovery_hits = 0
         if reason:
             logger.debug(
                 f"[THROTTLE_V3] grace_reset reason={reason} grace_sec={int(grace)}"
@@ -892,6 +967,77 @@ class GlobalThrottleState:
                 self.last_notified_at = ts_now
                 self._recent_notify_timestamps.append(ts_now)
 
+    def _update_starvation_metrics_locked(
+        self,
+        ts_now: float,
+        eligible_tasks: List[ActiveTaskMeta],
+    ) -> Tuple[int, float, float]:
+        """Update per-task starvation states and global task-starvation sustain timer.
+
+        Returns ``(starved_tasks, starve_ratio, starve_sustain_sec)``.
+        """
+        cfg = self.config
+        eligible_count = len(eligible_tasks)
+        starve_min = max(2, cfg.min_active_tasks_starvation)
+
+        starved_tasks = 0
+        for meta in eligible_tasks:
+            task_ref = max(
+                meta.last_progress_at,
+                meta.started_at,
+                meta.resumed_at,
+                self.grace_until,
+            )
+            task_gap = max(0.0, ts_now - task_ref)
+            if task_gap >= cfg.starve_gap_sec:
+                meta.starved = True
+                meta._starve_recovery_hits = 0
+            if meta.starved:
+                starved_tasks += 1
+
+        starve_ratio = (
+            starved_tasks / float(eligible_count) if eligible_count > 0 else 0.0
+        )
+
+        # Single task (eligible < max(2, min_active_tasks_starvation)) NEVER triggers starvation
+        if (
+            eligible_count < starve_min
+            or ts_now < self.grace_until
+            or ts_now < self.startup_grace_until
+        ):
+            self.starve_sustain_since = 0.0
+            self.starve_non_match_since = 0.0
+            starve_sustain_sec = 0.0
+        elif starve_ratio >= cfg.starve_ratio_threshold:
+            if self.starve_sustain_since == 0.0:
+                self.starve_sustain_since = ts_now
+            self.starve_non_match_since = 0.0
+            starve_sustain_sec = max(0.0, ts_now - self.starve_sustain_since)
+        else:
+            # Genuine recovery (majority of tasks continuously receiving bytes:
+            # starve_ratio <= starve_exit_ratio) resets sustain immediately;
+            # brief borderline dips preserve sustain up to starve_spike_grace_sec.
+            if starve_ratio <= cfg.starve_exit_ratio:
+                self.starve_sustain_since = 0.0
+                self.starve_non_match_since = 0.0
+                starve_sustain_sec = 0.0
+            elif self.starve_sustain_since > 0.0:
+                if self.starve_non_match_since == 0.0:
+                    self.starve_non_match_since = ts_now
+                if (ts_now - self.starve_non_match_since) > cfg.starve_spike_grace_sec:
+                    self.starve_sustain_since = 0.0
+                    self.starve_non_match_since = 0.0
+                    starve_sustain_sec = 0.0
+                else:
+                    starve_sustain_sec = max(0.0, ts_now - self.starve_sustain_since)
+            else:
+                starve_sustain_sec = 0.0
+
+        self.last_eval_starved_tasks = starved_tasks
+        self.last_eval_starve_ratio = starve_ratio
+        self.last_eval_starve_sustain_sec = starve_sustain_sec
+        return starved_tasks, starve_ratio, starve_sustain_sec
+
     def evaluate(
         self,
         now: Optional[float] = None,
@@ -935,6 +1081,9 @@ class GlobalThrottleState:
                 self.stall_sustain_since = 0.0
                 self.stall_non_match_since = 0.0
                 self.last_eval_stall_sustain_sec = 0.0
+                self.starve_sustain_since = 0.0
+                self.starve_non_match_since = 0.0
+                self.last_eval_starve_sustain_sec = 0.0
                 return ThrottleDecision(
                     action=None,
                     should_notify=False,
@@ -949,13 +1098,16 @@ class GlobalThrottleState:
                     shadow=cfg.shadow_mode,
                     p50_kbps=p50_kbps,
                     stall_sustain_sec=0.0,
+                    starve_ratio=self.last_eval_starve_ratio,
+                    starved_tasks=self.last_eval_starved_tasks,
+                    task_starvation_sustain=0.0,
                 )
 
             if self.last_flood_active:
                 self.last_flood_active = False
                 self._apply_grace_reset_locked("flood_wait_end", ts_now)
 
-            # 2. Classify active tasks (excluding paused/completed/small/warming/placeholder)
+            # 2. Classify active tasks (excluding paused/completed/uploading/small/warming/placeholder)
             min_size = cfg.min_file_size_bytes
             warmup = cfg.startup_grace_sec
             eligible_tasks: List[ActiveTaskMeta] = []
@@ -965,6 +1117,8 @@ class GlobalThrottleState:
             if not global_paused:
                 for meta in self._active_tasks.values():
                     if meta.completed or meta.paused:
+                        continue
+                    if meta.total_size > 1 and meta.last_counted_byte >= meta.total_size:
                         continue
                     has_any_live_non_paused = True
                     if meta.total_size <= 1:
@@ -986,6 +1140,12 @@ class GlobalThrottleState:
 
             # 3. Handle eligible_count == 0 (idle / paused / only small / only warming)
             if eligible_count == 0:
+                self.starve_sustain_since = 0.0
+                self.starve_non_match_since = 0.0
+                self.last_eval_starved_tasks = 0
+                self.last_eval_starve_ratio = 0.0
+                self.last_eval_starve_sustain_sec = 0.0
+
                 # Special recovery shortcut: if already THROTTLED and live small/warming tasks
                 # are genuinely sustaining high throughput >= exit threshold, allow recovery!
                 can_small_recover = (
@@ -1010,6 +1170,9 @@ class GlobalThrottleState:
                         zero_ratio=zero_ratio,
                         p50_kbps=p50_kbps,
                         eligible_count=eligible_count,
+                        starve_ratio=0.0,
+                        starved_tasks=0,
+                        starve_sustain_sec=0.0,
                     )
 
                 self.eligible_since = 0.0
@@ -1037,6 +1200,8 @@ class GlobalThrottleState:
                         self.exit_stable_since = 0.0
                         self.stall_sustain_since = 0.0
                         self.stall_non_match_since = 0.0
+                        self.starve_sustain_since = 0.0
+                        self.starve_non_match_since = 0.0
                         self.cooldown_until = max(self.cooldown_until, ts_now + cfg.cooldown_sec)
                         return ThrottleDecision(
                             action="idle_reset",
@@ -1052,6 +1217,9 @@ class GlobalThrottleState:
                             shadow=cfg.shadow_mode,
                             p50_kbps=p50_kbps,
                             stall_sustain_sec=0.0,
+                            starve_ratio=0.0,
+                            starved_tasks=0,
+                            task_starvation_sustain=0.0,
                         )
                 else:
                     self.idle_since = 0.0
@@ -1070,6 +1238,9 @@ class GlobalThrottleState:
                     shadow=cfg.shadow_mode,
                     p50_kbps=p50_kbps,
                     stall_sustain_sec=0.0,
+                    starve_ratio=0.0,
+                    starved_tasks=0,
+                    task_starvation_sustain=0.0,
                 )
 
             # 4. eligible_count >= 1
@@ -1086,9 +1257,28 @@ class GlobalThrottleState:
             self.no_progress_since = stall_ref
             self.last_eval_no_progress_sec = no_progress_sec
 
-            # 5. If already THROTTLED -> evaluate exit path
+            starved_tasks, starve_ratio, starve_sustain_sec = self._update_starvation_metrics_locked(
+                ts_now, eligible_tasks
+            )
+            starve_min = max(2, cfg.min_active_tasks_starvation)
+            is_starvation_triggered = (
+                eligible_count >= starve_min
+                and starve_ratio >= cfg.starve_ratio_threshold
+                and starve_sustain_sec >= cfg.starve_sustain_sec
+            )
+
+            # 5. If already THROTTLED -> allow strictly upward priority upgrade & evaluate exit path
             if self.throttled:
                 self.last_eval_stall_sustain_sec = 0.0
+                if is_starvation_triggered and self.trigger_reason != "task_starvation":
+                    prev_reason = self.trigger_reason
+                    self.trigger_reason = "task_starvation"
+                    tag = "[THROTTLE_V3][SHADOW]" if cfg.shadow_mode else "[THROTTLE_V3]"
+                    logger.warning(
+                        f"{tag} UPGRADE reason={prev_reason} -> task_starvation "
+                        f"starved={starved_tasks}/{eligible_count} ({starve_ratio:.2f}) "
+                        f"sustain={starve_sustain_sec:.0f}s avg_120s={avg_kbps_120:.1f}KB/s"
+                    )
                 return self._evaluate_exit_locked(
                     ts_now,
                     bytes_60=bytes_60,
@@ -1097,6 +1287,9 @@ class GlobalThrottleState:
                     zero_ratio=zero_ratio,
                     p50_kbps=p50_kbps,
                     eligible_count=eligible_count,
+                    starve_ratio=starve_ratio,
+                    starved_tasks=starved_tasks,
+                    starve_sustain_sec=starve_sustain_sec,
                 )
 
             # 6. Currently NORMAL -> evaluate direct entry into THROTTLED
@@ -1117,6 +1310,9 @@ class GlobalThrottleState:
                     shadow=cfg.shadow_mode,
                     p50_kbps=p50_kbps,
                     stall_sustain_sec=0.0,
+                    starve_ratio=starve_ratio,
+                    starved_tasks=starved_tasks,
+                    task_starvation_sustain=0.0,
                 )
 
             if eligible_count < cfg.min_active_tasks:
@@ -1134,6 +1330,9 @@ class GlobalThrottleState:
                     shadow=cfg.shadow_mode,
                     p50_kbps=p50_kbps,
                     stall_sustain_sec=0.0,
+                    starve_ratio=starve_ratio,
+                    starved_tasks=starved_tasks,
+                    task_starvation_sustain=starve_sustain_sec,
                 )
 
             # Concurrent takeoff debounce: if 1 task is eligible while siblings are warming up (<20s),
@@ -1153,76 +1352,83 @@ class GlobalThrottleState:
                     shadow=cfg.shadow_mode,
                     p50_kbps=p50_kbps,
                     stall_sustain_sec=0.0,
+                    starve_ratio=starve_ratio,
+                    starved_tasks=starved_tasks,
+                    task_starvation_sustain=0.0,
                 )
 
-            trigger_reason = ""
+            # Evaluate all silent-throttle entry detectors, then select by strict priority:
+            # Official FloodWait 420 > task_starvation > stall_pattern > no_progress > low_throughput
             stall_sustain_sec = 0.0
-            # Path A: Long zero-progress stall (>= 90s)
-            if no_progress_sec >= cfg.no_progress_sec:
-                trigger_reason = "no_progress"
-            else:
-                # Path B (V3 primary): Zero-bucket ratio + p50 bucket speed over stall_window_sec
-                # Catches "mostly 0 KB/s + intermittent 1-2s spikes" even when 120s avg > 80 KB/s,
-                # while avoiding false positives on continuous steady low speed (e.g. steady 60 KB/s).
-                stall_window_mature = (
-                    self.eligible_since > 0
-                    and (ts_now - self.eligible_since) >= stall_win
+            stall_triggered = False
+            stall_window_mature = (
+                self.eligible_since > 0
+                and (ts_now - self.eligible_since) >= stall_win
+            )
+            if stall_window_mature:
+                is_stall_pattern = (
+                    zero_ratio >= cfg.stall_zero_bucket_ratio
+                    and p50_kbps < cfg.stall_p50_kbps
+                    and bytes_60 < cfg.effective_exit_bytes
                 )
-                if stall_window_mature:
-                    is_stall_pattern = (
-                        zero_ratio >= cfg.stall_zero_bucket_ratio
-                        and p50_kbps < cfg.stall_p50_kbps
-                        and bytes_60 < cfg.effective_exit_bytes
-                    )
-                    if is_stall_pattern:
-                        if self.stall_sustain_since == 0.0:
-                            self.stall_sustain_since = ts_now
+                if is_stall_pattern:
+                    if self.stall_sustain_since == 0.0:
+                        self.stall_sustain_since = ts_now
+                    self.stall_non_match_since = 0.0
+                    stall_sustain_sec = max(0.0, ts_now - self.stall_sustain_since)
+                    if stall_sustain_sec >= cfg.stall_enter_sustain_sec:
+                        stall_triggered = True
+                else:
+                    # Intermittent spikes do NOT reset sustain timing; reset immediately only on
+                    # genuine continuous traffic (low zero-bucket ratio) or exit-level throughput,
+                    # otherwise preserve across brief boundary-straddling dips up to spike grace.
+                    if (
+                        bytes_60 >= cfg.effective_exit_bytes
+                        or zero_ratio < cfg.stall_reset_zero_bucket_ratio
+                    ):
+                        self.stall_sustain_since = 0.0
                         self.stall_non_match_since = 0.0
-                        stall_sustain_sec = max(0.0, ts_now - self.stall_sustain_since)
-                        if stall_sustain_sec >= cfg.stall_enter_sustain_sec:
-                            trigger_reason = "stall_pattern"
-                    else:
-                        # Intermittent spikes do NOT reset sustain timing; reset immediately only on
-                        # genuine continuous traffic (low zero-bucket ratio) or exit-level throughput,
-                        # otherwise preserve across brief boundary-straddling dips up to spike grace.
-                        if (
-                            bytes_60 >= cfg.effective_exit_bytes
-                            or zero_ratio < cfg.stall_reset_zero_bucket_ratio
-                        ):
+                    elif self.stall_sustain_since > 0.0:
+                        if self.stall_non_match_since == 0.0:
+                            self.stall_non_match_since = ts_now
+                        if (ts_now - self.stall_non_match_since) > cfg.stall_spike_grace_sec:
                             self.stall_sustain_since = 0.0
                             self.stall_non_match_since = 0.0
-                        elif self.stall_sustain_since > 0.0:
-                            if self.stall_non_match_since == 0.0:
-                                self.stall_non_match_since = ts_now
-                            if (ts_now - self.stall_non_match_since) > cfg.stall_spike_grace_sec:
-                                self.stall_sustain_since = 0.0
-                                self.stall_non_match_since = 0.0
-                            else:
-                                stall_sustain_sec = max(0.0, ts_now - self.stall_sustain_since)
-                else:
-                    self.stall_sustain_since = 0.0
-                    self.stall_non_match_since = 0.0
+                        else:
+                            stall_sustain_sec = max(0.0, ts_now - self.stall_sustain_since)
+            else:
+                self.stall_sustain_since = 0.0
+                self.stall_non_match_since = 0.0
 
-                # Path C (extreme continuous micro-trickle fallback):
-                # Mature 120s window AND avg < enter threshold AND p50 < stall_p50_kbps (e.g. steady 2 KB/s).
-                # Steady normal low speed (e.g. 60 KB/s) has p50 = 60 >= 5 and is never falsely flagged.
-                if (
-                    not trigger_reason
-                    and self.eligible_since > 0
-                    and (ts_now - self.eligible_since) >= enter_win
-                    and p50_kbps < cfg.stall_p50_kbps
-                ):
-                    if eligible_count >= 2:
-                        if bytes_120 < cfg.effective_enter_bytes:
-                            max_task_60s = max(
-                                (m.avg_kbps(ts_now, exit_win) for m in eligible_tasks),
-                                default=0.0,
-                            )
-                            if max_task_60s < cfg.exit_avg_kbps:
-                                trigger_reason = "low_throughput"
-                    else:
-                        if bytes_120 < cfg.effective_single_enter_bytes:
-                            trigger_reason = "low_throughput"
+            no_progress_triggered = no_progress_sec >= cfg.no_progress_sec
+
+            low_throughput_triggered = False
+            if (
+                self.eligible_since > 0
+                and (ts_now - self.eligible_since) >= enter_win
+                and p50_kbps < cfg.stall_p50_kbps
+            ):
+                if eligible_count >= 2:
+                    if bytes_120 < cfg.effective_enter_bytes:
+                        max_task_60s = max(
+                            (m.avg_kbps(ts_now, exit_win) for m in eligible_tasks),
+                            default=0.0,
+                        )
+                        if max_task_60s < cfg.exit_avg_kbps:
+                            low_throughput_triggered = True
+                else:
+                    if bytes_120 < cfg.effective_single_enter_bytes:
+                        low_throughput_triggered = True
+
+            trigger_reason = ""
+            if is_starvation_triggered:
+                trigger_reason = "task_starvation"
+            elif stall_triggered:
+                trigger_reason = "stall_pattern"
+            elif no_progress_triggered:
+                trigger_reason = "no_progress"
+            elif low_throughput_triggered:
+                trigger_reason = "low_throughput"
 
             self.last_eval_stall_sustain_sec = stall_sustain_sec
 
@@ -1244,7 +1450,9 @@ class GlobalThrottleState:
                     f"{tag} ENTER NORMAL -> THROTTLED reason={trigger_reason} "
                     f"avg_120s={avg_kbps_120:.1f}KB/s bytes_120s={bytes_120} "
                     f"zero_ratio={zero_ratio:.2f} p50={p50_kbps:.1f}KB/s "
-                    f"sustain={stall_sustain_sec:.0f}s no_progress={no_progress_sec:.0f}s "
+                    f"sustain={stall_sustain_sec:.0f}s starved={starved_tasks}/{eligible_count} "
+                    f"starve_ratio={starve_ratio:.2f} starve_sustain={starve_sustain_sec:.0f}s "
+                    f"no_progress={no_progress_sec:.0f}s "
                     f"eligible={eligible_count} notify={should_notify} tasks=[{per_task_diag}]"
                 )
                 return ThrottleDecision(
@@ -1261,6 +1469,9 @@ class GlobalThrottleState:
                     shadow=cfg.shadow_mode,
                     p50_kbps=p50_kbps,
                     stall_sustain_sec=stall_sustain_sec,
+                    starve_ratio=starve_ratio,
+                    starved_tasks=starved_tasks,
+                    task_starvation_sustain=starve_sustain_sec,
                 )
 
             return ThrottleDecision(
@@ -1276,6 +1487,9 @@ class GlobalThrottleState:
                 shadow=cfg.shadow_mode,
                 p50_kbps=p50_kbps,
                 stall_sustain_sec=stall_sustain_sec,
+                starve_ratio=starve_ratio,
+                starved_tasks=starved_tasks,
+                task_starvation_sustain=starve_sustain_sec,
             )
 
     def _evaluate_exit_locked(
@@ -1288,12 +1502,21 @@ class GlobalThrottleState:
         zero_ratio: float,
         p50_kbps: float = 0.0,
         eligible_count: int,
+        starve_ratio: float = 0.0,
+        starved_tasks: int = 0,
+        starve_sustain_sec: float = 0.0,
     ) -> ThrottleDecision:
         cfg = self.config
         exit_win = cfg.exit_window_sec
+        starve_min = max(2, cfg.min_active_tasks_starvation)
+        starve_recovered = (
+            eligible_count < starve_min
+            or starve_ratio <= cfg.starve_exit_ratio
+        )
         meets_exit = (
             bytes_60 >= cfg.effective_exit_bytes
             and no_progress_sec < cfg.exit_max_stall_sec
+            and starve_recovered
         )
         if meets_exit:
             if self.exit_stable_since == 0.0:
@@ -1310,6 +1533,9 @@ class GlobalThrottleState:
                 self.stall_sustain_since = 0.0
                 self.stall_non_match_since = 0.0
                 self.last_eval_stall_sustain_sec = 0.0
+                self.starve_sustain_since = 0.0
+                self.starve_non_match_since = 0.0
+                self.last_eval_starve_sustain_sec = 0.0
                 self.last_recovered_at = ts_now
                 self.cooldown_until = max(self.cooldown_until, ts_now + cfg.cooldown_sec)
                 should_notify = bool(was_notified and not cfg.shadow_mode)
@@ -1317,6 +1543,7 @@ class GlobalThrottleState:
                 logger.info(
                     f"{tag} EXIT THROTTLED -> NORMAL avg_60s={avg_kbps_60:.1f}KB/s "
                     f"bytes_60s={bytes_60} zero_ratio={zero_ratio:.2f} p50={p50_kbps:.1f}KB/s "
+                    f"starve_ratio={starve_ratio:.2f} starved={starved_tasks}/{eligible_count} "
                     f"duration={int(duration)}s notify={should_notify} cooldown={int(cfg.cooldown_sec)}s"
                 )
                 return ThrottleDecision(
@@ -1333,6 +1560,9 @@ class GlobalThrottleState:
                     shadow=cfg.shadow_mode,
                     p50_kbps=p50_kbps,
                     stall_sustain_sec=0.0,
+                    starve_ratio=starve_ratio,
+                    starved_tasks=starved_tasks,
+                    task_starvation_sustain=0.0,
                 )
         else:
             self.exit_stable_since = 0.0
@@ -1351,6 +1581,9 @@ class GlobalThrottleState:
             shadow=cfg.shadow_mode,
             p50_kbps=p50_kbps,
             stall_sustain_sec=0.0,
+            starve_ratio=starve_ratio,
+            starved_tasks=starved_tasks,
+            task_starvation_sustain=starve_sustain_sec,
         )
 
     def resolve_notify_target(self, runtime_obj: Any = None) -> Tuple[Any, Any]:
@@ -1442,6 +1675,13 @@ class GlobalThrottleState:
                 "stall_sustain_sec": int(self.last_eval_stall_sustain_sec),
                 "stall_zero_bucket_threshold": round(float(cfg.stall_zero_bucket_ratio), 2),
                 "stall_p50_threshold_kbps": round(float(cfg.stall_p50_kbps), 1),
+                # V3.1 additive per-task starvation diagnostics
+                "starve_ratio": round(self.last_eval_starve_ratio, 2),
+                "starved_tasks": int(self.last_eval_starved_tasks),
+                "task_starvation_sustain": int(self.last_eval_starve_sustain_sec),
+                "starve_gap_sec": int(cfg.starve_gap_sec),
+                "starve_ratio_threshold": round(float(cfg.starve_ratio_threshold), 2),
+                "starve_exit_ratio": round(float(cfg.starve_exit_ratio), 2),
                 # Legacy compatibility keys (for existing callers/tests)
                 "notified": visible_active,
                 "since": self.entered_at if visible_active else 0.0,
