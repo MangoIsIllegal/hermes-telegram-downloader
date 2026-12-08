@@ -147,15 +147,17 @@ class TestRateLimitV3(unittest.TestCase):
         sim = _ClockSim(start=0.0)
         total = 300 * 1024 * 1024
         keys = sim.register_tasks(3, total_size=total)
-        down = 0
+        downs = {k: 0 for k in keys}
 
         entered_dec = None
         for t in range(1, 180):
             sim.now = float(t)
-            # Spike at t % 15 in (13, 14): both inside same 5s bucket [11..15], 150 KB/s x 2s = 300 KB
+            # Spike at t % 15 in (13, 14): 150 KB/s aggregate across all 3 tasks (50 KB/s each)
+            # so no task is individually starved (>30s), isolating pure global stall_pattern.
             if t % 15 in (13, 14):
-                down += 150 * 1024
-                sim.state.record_bytes(keys[0], down, total, task_id="1", now=float(t))
+                for idx, k in enumerate(keys):
+                    downs[k] += 50 * 1024
+                    sim.state.record_bytes(k, downs[k], total, task_id=str(idx + 1), now=float(t))
             if t % 5 == 0:
                 dec = sim.tick()
                 if dec.action == "enter":
@@ -278,6 +280,7 @@ class TestRateLimitV3(unittest.TestCase):
         total = 800 * 1024 * 1024
         keys = sim.register_tasks(2, total_size=total)
         down = 0
+        down2 = 0
 
         entered_at = None
         exited_at = None
@@ -295,15 +298,19 @@ class TestRateLimitV3(unittest.TestCase):
                     sim.state.record_bytes(keys[0], down, total, task_id="1", now=float(t))
             elif t < 280:
                 # Phase 3: brief 40s recovery at 300 KB/s (< 60s exit_stable_sec) -> MUST NOT exit yet
-                down += 300 * 1024
+                down += 150 * 1024
+                down2 += 150 * 1024
                 sim.state.record_bytes(keys[0], down, total, task_id="1", now=float(t))
+                sim.state.record_bytes(keys[1], down2, total, task_id="2", now=float(t))
             elif t < 310:
                 # Phase 4: drops back to 0 for 30s -> resets exit_stable_since
                 pass
             else:
-                # Phase 5: genuine sustained recovery at 350 KB/s -> exits after 60s window fill + 60s stable
-                down += 350 * 1024
+                # Phase 5: genuine sustained recovery at 350 KB/s across both tasks -> exits cleanly
+                down += 200 * 1024
+                down2 += 150 * 1024
                 sim.state.record_bytes(keys[0], down, total, task_id="1", now=float(t))
+                sim.state.record_bytes(keys[1], down2, total, task_id="2", now=float(t))
 
             if t % 5 == 0:
                 dec = sim.tick()
@@ -331,7 +338,7 @@ class TestRateLimitV3(unittest.TestCase):
         """
         sim = _ClockSim(start=0.0)
         total = 300 * 1024 * 1024
-        keys = sim.register_tasks(2, total_size=total)
+        keys = sim.register_tasks(1, total_size=total)
         down = 0
 
         entered_at = None
@@ -348,7 +355,7 @@ class TestRateLimitV3(unittest.TestCase):
                 sim.state.record_bytes(keys[0], down, total, task_id="1", now=float(t))
             elif t == 104:
                 down += 1024 * 1024
-                sim.state.record_bytes(keys[1], down, total, task_id="2", now=float(t))
+                sim.state.record_bytes(keys[0], down, total, task_id="1", now=float(t))
 
             if t % 5 == 0:
                 dec = sim.tick()
@@ -549,7 +556,8 @@ class TestRateLimitV3(unittest.TestCase):
     # G: Deep stall (no_progress 90s), continuous micro-trickle (<5 KB/s), FloodWait freeze, shadow_mode
     # ------------------------------------------------------------------
     def test_g_no_progress_micro_trickle_flood_freeze_and_shadow(self):
-        # 1) Pure 0 B/s deep stall still triggers no_progress at t=110 (20s warmup + 90s)
+        # 1a) Pure 0 B/s deep stall on 1 task with default config: both stall_pattern (60+30=90s)
+        #     and no_progress (90s) trigger at t=110 -> priority stall_pattern > no_progress wins.
         sim_np = _ClockSim(start=0.0)
         sim_np.register_tasks(1, total_size=200 * 1024 * 1024)
         entered_at = None
@@ -561,7 +569,21 @@ class TestRateLimitV3(unittest.TestCase):
                 entered_at = t
                 reason = dec.trigger_reason
         self.assertEqual(entered_at, 110)
-        self.assertEqual(reason, "no_progress")
+        self.assertEqual(reason, "stall_pattern")
+
+        # 1b) When no_progress_sec triggers before stall_pattern matures (e.g. 60s), no_progress fires.
+        sim_np2 = _ClockSim(config=RateLimitConfig(no_progress_sec=60.0), start=0.0)
+        sim_np2.register_tasks(1, total_size=200 * 1024 * 1024)
+        entered_at2 = None
+        reason2 = ""
+        for t in range(5, 130, 5):
+            sim_np2.now = float(t)
+            dec = sim_np2.tick()
+            if dec.action == "enter":
+                entered_at2 = t
+                reason2 = dec.trigger_reason
+        self.assertEqual(entered_at2, 80)
+        self.assertEqual(reason2, "no_progress")
 
         # 2) Continuous 2 KB/s micro-trickle (zero_ratio=0.0, p50=2.0 < 5.0, avg_120=2.0 < 50) -> low_throughput
         sim_tr = _ClockSim(start=0.0)

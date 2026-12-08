@@ -205,6 +205,10 @@ _TEXTS: Dict[str, Tuple[str, str]] = {
         "全局已连续 {stall} 无新增下载字节（活跃任务 {tasks} 个）",
         "No global download progress for {stall} ({tasks} active tasks)",
     ),
+    "throttle_silent_starvation_body": (
+        "{starved}/{tasks} 任务持续无数据 {sustain}（占比 {pct}%，任务饿死型限速）",
+        "{starved}/{tasks} tasks stalled for {sustain} ({pct}% starved, task starvation throttle)",
+    ),
     "throttle_timeout_title": ("网络/代理连接异常", "Network / Proxy Connection Issue"),
     "throttle_timeout_body": (
         "连续出现连接超时，暂停 {wait} 后自动重试",
@@ -1723,12 +1727,28 @@ def render_silent_throttle_enter(
     window_sec: int = 120,
     no_progress_sec: float = 0.0,
     active_tasks: int = 0,
+    starved_tasks: int = 0,
+    starve_ratio: float = 0.0,
+    task_starvation_sustain: float = 0.0,
     lang: Optional[Language] = None,
 ) -> str:
-    """V2 全局静默限速进入文案（严格全局，不含单任务信息）。"""
+    """V2/V3 全局静默限速进入文案（严格全局，不含单任务信息）。"""
     is_en = _resolve_lang(lang) is Language.EN
     tasks_n = max(1, int(active_tasks or 1))
-    if trigger_reason == "no_progress":
+    if trigger_reason == "task_starvation":
+        sustain_sec = max(1, int(round(task_starvation_sustain)))
+        sustain_str = f"{sustain_sec}s" if is_en else format_duration_zh(sustain_sec)
+        starved_n = max(0, int(starved_tasks or 0))
+        pct_n = int(round(max(0.0, min(1.0, float(starve_ratio or 0.0))) * 100.0))
+        body = _S(
+            "throttle_silent_starvation_body",
+            lang,
+            starved=starved_n,
+            tasks=tasks_n,
+            sustain=sustain_str,
+            pct=pct_n,
+        )
+    elif trigger_reason == "no_progress":
         stall_sec = max(1, int(round(no_progress_sec)))
         stall_str = f"{stall_sec}s" if is_en else format_duration_zh(stall_sec)
         body = _S("throttle_silent_stall_body", lang, stall=stall_str, tasks=tasks_n)
@@ -3530,9 +3550,12 @@ class ThrottleNotifier:
         window_sec: int = 120,
         no_progress_sec: float = 0.0,
         active_tasks: int = 0,
+        starved_tasks: int = 0,
+        starve_ratio: float = 0.0,
+        task_starvation_sustain: float = 0.0,
         lang: Optional[Language] = None,
     ) -> bool:
-        """V2 全局静默限速进入通知（严格全局 1 条，不含单任务信息，发送失败自动回滚）。"""
+        """V2/V3 全局静默限速进入通知（严格全局 1 条，不含单任务信息，发送失败自动回滚）。"""
         if bot is None or not chat_id:
             return False
         async with self._get_lock():
@@ -3546,6 +3569,9 @@ class ThrottleNotifier:
                 window_sec=window_sec,
                 no_progress_sec=no_progress_sec,
                 active_tasks=active_tasks,
+                starved_tasks=starved_tasks,
+                starve_ratio=starve_ratio,
+                task_starvation_sustain=task_starvation_sustain,
                 lang=lang,
             )
             try:

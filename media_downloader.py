@@ -2663,6 +2663,9 @@ async def _run_global_throttle_tick(now: Optional[float] = None):
                     window_sec=decision.window_sec,
                     no_progress_sec=decision.no_progress_sec,
                     active_tasks=decision.active_tasks,
+                    starved_tasks=decision.starved_tasks,
+                    starve_ratio=decision.starve_ratio,
+                    task_starvation_sustain=decision.task_starvation_sustain,
                 )
                 if sent:
                     global_throttle_state.mark_enter_notified(now=ts_now)
