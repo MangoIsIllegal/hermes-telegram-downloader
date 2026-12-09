@@ -14,7 +14,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import datetime
 from enum import Enum
-from typing import Callable, List, Optional, Union
+from typing import Callable, List, Optional, Tuple, Union
 
 from loguru import logger
 from ruamel import yaml
@@ -1106,39 +1106,54 @@ class Application:
 
         return False
 
+    @staticmethod
+    def _caption_cache_key(
+        chat_id: Union[int, str], media_group_id: Optional[Union[int, str]]
+    ) -> Optional[Tuple[str, str]]:
+        """Normalize (chat_id, media_group_id) cache key so int/str callers always match."""
+        if media_group_id is None:
+            return None
+        mgid = str(media_group_id).strip()
+        if not mgid:
+            return None
+        cid = "" if chat_id is None else str(chat_id).strip()
+        if not cid:
+            return None
+        return (cid, mgid)
+
     def set_caption_name(
-        self, chat_id: Union[int, str], media_group_id: Optional[str], caption: str
+        self, chat_id: Union[int, str], media_group_id: Optional[Union[int, str]], caption: str
     ):
         """set caption name map (bounded LRU cache)
 
         Parameters
         ----------
-        chat_id: str
+        chat_id: int | str
             Unique identifier for this chat.
 
-        media_group_id: Optional[str]
+        media_group_id: Optional[int | str]
             The unique identifier of a media message group this message belongs to.
 
         caption: str
             Caption for the audio, document, photo, video or voice, 0-1024 characters.
         """
-        if not media_group_id:
+        key = self._caption_cache_key(chat_id, media_group_id)
+        if key is None:
             return
 
-        key = (chat_id, media_group_id)
         self.caption_name_dict[key] = caption
         self.caption_name_dict.move_to_end(key)
         while len(self.caption_name_dict) > self._max_caption_cache:
             self.caption_name_dict.popitem(last=False)
 
     def get_caption_name(
-        self, chat_id: Union[int, str], media_group_id: Optional[str]
+        self, chat_id: Union[int, str], media_group_id: Optional[Union[int, str]]
     ) -> Optional[str]:
         """get caption name from bounded LRU cache"""
-        if not media_group_id:
+        key = self._caption_cache_key(chat_id, media_group_id)
+        if key is None:
             return None
 
-        key = (chat_id, media_group_id)
         if key not in self.caption_name_dict:
             return None
 
@@ -1146,26 +1161,28 @@ class Application:
         return str(self.caption_name_dict[key])
 
     def set_raw_caption_name(
-        self, chat_id: Union[int, str], media_group_id: Optional[str], caption: str
+        self, chat_id: Union[int, str], media_group_id: Optional[Union[int, str]], caption: str
     ):
         """Cache raw (un-sanitized) media_group caption for bad-filename naming."""
-        if not media_group_id or not caption:
+        if not caption:
+            return
+        key = self._caption_cache_key(chat_id, media_group_id)
+        if key is None:
             return
 
-        key = (chat_id, media_group_id)
         self.raw_caption_name_dict[key] = str(caption)
         self.raw_caption_name_dict.move_to_end(key)
         while len(self.raw_caption_name_dict) > self._max_caption_cache:
             self.raw_caption_name_dict.popitem(last=False)
 
     def get_raw_caption_name(
-        self, chat_id: Union[int, str], media_group_id: Optional[str]
+        self, chat_id: Union[int, str], media_group_id: Optional[Union[int, str]]
     ) -> Optional[str]:
         """Retrieve raw media_group caption from bounded LRU cache."""
-        if not media_group_id:
+        key = self._caption_cache_key(chat_id, media_group_id)
+        if key is None:
             return None
 
-        key = (chat_id, media_group_id)
         if key not in self.raw_caption_name_dict:
             return None
 

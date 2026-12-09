@@ -630,14 +630,21 @@ async def _get_media_meta(
                     app.get_raw_caption_name(chat_id, mgid)
                     or app.get_caption_name(chat_id, mgid)
                 )
-                if not group_cap and not raw_caption and mgid and client is not None:
-                    # 兜底：相册 caption 在兄弟照片上且缓存未命中时，主动拉一次相册
+                if not group_cap and not raw_caption and mgid:
+                    # 兜底：相册 caption 在兄弟照片上且缓存未命中时，优先用 User Client 主动拉一次相册
                     try:
-                        from module.group_caption import ensure_group_caption
-
-                        group_cap = await ensure_group_caption(
-                            client, chat_id, mgid, message.id, app
+                        from module.group_caption import (
+                            ensure_group_caption,
+                            pick_group_caption_client,
                         )
+
+                        fetch_client = pick_group_caption_client(
+                            client, fallback_client=runtime.get_main_client()
+                        )
+                        if fetch_client is not None:
+                            group_cap = await ensure_group_caption(
+                                fetch_client, chat_id, mgid, message.id, app
+                            )
                     except Exception:
                         group_cap = group_cap or ""
                 derived = derive_display_name(
@@ -646,7 +653,7 @@ async def _get_media_meta(
                     group_cap,
                     eff_naming_cfg,
                 )
-                if derived:
+                if derived and not is_bad_name(derived, eff_naming_cfg):
                     file_name = derived
 
         gen_file_name = (
@@ -1294,8 +1301,26 @@ async def _download_media_impl(
             ui_file_name = file_name
             if app.hide_file_name:
                 ui_file_name = f"****{os.path.splitext(file_name)[-1]}"
+            _prev_display_base = os.path.basename(getattr(node, "current_file_name", "") or "")
             if ui_file_name:
                 node.current_file_name = ui_file_name
+            if (
+                not app.hide_file_name
+                and file_name
+                and getattr(node, "task_id", None)
+            ):
+                _new_display_base = os.path.basename(file_name)
+                if _new_display_base and _new_display_base != _prev_display_base:
+                    try:
+                        _upd_extra = getattr(get_storage(), "update_extra_data", None)
+                        if callable(_upd_extra):
+                            await asyncio.to_thread(
+                                _upd_extra,
+                                node.task_id,
+                                {"filename": _new_display_base, "needs_name_fix": False},
+                            )
+                    except Exception:
+                        pass
 
             if _can_download(_type, file_formats, file_format):
                 # Extract metadata candidate for dedupe precheck & post-download indexing (0 hashing)

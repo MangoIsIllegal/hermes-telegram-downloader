@@ -1258,6 +1258,59 @@ async def remove_replace_advertisement_filter(
 
 # 转发媒体后台单次源解析硬超时（秒）；严禁走 retry() 3x15s 或二段 link retry
 FORWARD_SOURCE_FETCH_TIMEOUT: float = 12.0
+# direct 入队阶段相册 caption 短超时（秒），避免阻塞消息处理热路径；超时后走一次性后台二次修正
+DIRECT_GROUP_CAPTION_TIMEOUT: float = 4.0
+
+
+async def _async_fix_direct_task_name(
+    *,
+    download_bot: DownloadBot,
+    node: TaskNode,
+    download_message: Any,
+    chat_id: Any,
+    message_id: Any,
+    chat_title: str,
+    media_type: str = "",
+    client: Any = None,
+) -> Optional[str]:
+    """一次性后台二次修正 direct 任务坏名（非周期任务、幂等、失败保持原名）。"""
+    try:
+        from module.group_caption import fix_task_bad_name_once, pick_group_caption_client
+
+        eff_client = pick_group_caption_client(
+            download_bot.client or client,
+            fallback_client=runtime.get_main_client(),
+        )
+        if eff_client is None:
+            return None
+
+        async def _refresh_card(_new_name: str) -> None:
+            if getattr(node, "bot", None) and getattr(node, "reply_message_id", 0):
+                try:
+                    await task_notifier.refresh_task_card(node, force=True, bot=node.bot)
+                except Exception:
+                    pass
+
+        return await fix_task_bad_name_once(
+            app=download_bot.app,
+            client=eff_client,
+            chat_id=chat_id,
+            message_id=message_id,
+            current_name=getattr(node, "current_file_name", "") or "",
+            chat_title=chat_title,
+            message=download_message,
+            node=node,
+            storage=get_storage(),
+            task_id=node.task_id,
+            media_type=media_type,
+            on_updated=_refresh_card,
+            timeout=12.0,
+        )
+    except Exception as err:
+        logger.debug(
+            f"direct_download async bad-name fix skipped chat={chat_id} msg={message_id}: {err}"
+        )
+        return None
 
 
 async def direct_download(
@@ -1333,6 +1386,7 @@ async def direct_download(
     # Phase 1 dedupe precheck at direct_download entry (fail-open; extracts & persists file_unique_id)
     dedupe_cand = None
     dedupe_res = None
+    needs_name_fix = False
     if prechecked_dedupe is not None:
         dedupe_cand, dedupe_res = prechecked_dedupe
         if dedupe_cand is not None:
@@ -1360,6 +1414,68 @@ async def direct_download(
                 display_name = resolve_candidate_display_name(dedupe_cand)
                 if display_name:
                     node.current_file_name = display_name
+
+                # 兜底：direct 入队遇到坏名/无名且组 caption 缓存未命中时，
+                # 优先复用 User Client 单例以短超时主动拉一次相册（不阻塞消息热路径）。
+                if dedupe_cand.media_type != "photo" and download_bot.app is not None:
+                    try:
+                        from module.group_caption import (
+                            pick_group_caption_client,
+                            resolve_bad_name_with_group_caption,
+                        )
+                        from module.naming import is_bad_name, resolve_chat_config
+
+                        eff_naming_cfg = resolve_chat_config(
+                            getattr(download_bot.app, "naming", None),
+                            chat_id=node.source_chat_id or chat_id,
+                            chat_title=resolved_title,
+                        )
+                        cur_name = node.current_file_name or ""
+                        if eff_naming_cfg.enabled and (
+                            not cur_name or is_bad_name(cur_name, eff_naming_cfg)
+                        ):
+                            caption_client = pick_group_caption_client(
+                                download_bot.client or (client if not use_bot_client else None),
+                                fallback_client=runtime.get_main_client(),
+                            )
+                            resolved_name = await resolve_bad_name_with_group_caption(
+                                download_message,
+                                app=download_bot.app,
+                                client=caption_client,
+                                chat_id=node.source_chat_id or chat_id,
+                                chat_title=resolved_title,
+                                current_name=cur_name,
+                                media_type=dedupe_cand.media_type,
+                                timeout=DIRECT_GROUP_CAPTION_TIMEOUT,
+                                source_chat_id=node.source_chat_id,
+                                source_message_id=node.source_message_id,
+                            )
+                            if resolved_name and not is_bad_name(resolved_name, eff_naming_cfg):
+                                # Re-extract candidate so title/episode dedupe keys also benefit
+                                refreshed_cand = extract_media_candidate(
+                                    download_message,
+                                    app=download_bot.app,
+                                    chat_id=chat_id,
+                                    chat_title=resolved_title,
+                                    task_id=node.task_id if isinstance(node.task_id, int) else None,
+                                    display_id=node.task_id_display,
+                                    source_link=eff_source_link,
+                                )
+                                if refreshed_cand is not None:
+                                    refreshed_cand.message_id = eff_msg_id
+                                    dedupe_cand = refreshed_cand
+                                    node.dedupe_candidate = refreshed_cand
+                                node.current_file_name = resolved_name
+                            else:
+                                # 仍为坏名（如短超时未返回、User Client 暂未连接或延迟拉取分支）：
+                                # 标记待修正，入队后走一次性后台二次修正与消费阶段兜底。
+                                if node.source_chat_id and node.source_message_id:
+                                    needs_name_fix = True
+                    except Exception as cap_err:
+                        logger.debug(
+                            f"direct_download group caption fallback skipped chat={chat_id} msg={eff_msg_id}: {cap_err}"
+                        )
+
                 dedupe_res = get_dedupe_service().precheck(
                     dedupe_cand,
                     bypass_dedupe=False,
@@ -1463,6 +1579,11 @@ async def direct_download(
         extra_data["source_chat_id"] = source_chat_id
     if resolved_title:
         extra_data["source_chat_title"] = resolved_title
+    if needs_name_fix:
+        extra_data["needs_name_fix"] = True
+        dl_mgid = getattr(download_message, "media_group_id", None)
+        if dl_mgid is not None and str(dl_mgid).strip():
+            extra_data["media_group_id"] = str(dl_mgid).strip()
 
     # S2: Check save_task() return value & exceptions — never silently drop a task
     try:
@@ -1534,6 +1655,22 @@ async def direct_download(
     if cache_download_message:
         _bot.cache_message(node.task_id, download_message)
     node.is_running = True
+
+    # 若入队时仍保留坏名（如短超时/暂断连/延迟拉取），派发一次性后台二次修正（非周期任务）
+    if needs_name_fix and download_bot.app is not None and node.source_chat_id and node.source_message_id:
+        _spawn_bg_task(
+            _async_fix_direct_task_name(
+                download_bot=download_bot,
+                node=node,
+                download_message=download_message if cache_download_message else None,
+                chat_id=node.source_chat_id,
+                message_id=node.source_message_id,
+                chat_title=resolved_title,
+                media_type=dedupe_cand.media_type if dedupe_cand is not None else "",
+                client=client if not use_bot_client else None,
+            ),
+            loop=getattr(download_bot.app, "loop", None),
+        )
 
     # Do NOT trigger _consume_one_pending directly — let the periodic
     # _pending_consumer_loop (every 2s) pick it up. This ensures the
@@ -1675,7 +1812,13 @@ async def _finish_forward_media(
                 and hasattr(_bot.app, "set_raw_caption_name")
             ):
                 try:
+                    pm_chat_id = (
+                        getattr(getattr(message, "chat", None), "id", None)
+                        or getattr(getattr(message, "from_user", None), "id", None)
+                    )
                     pm_group_cap = _bot.app.get_raw_caption_name(source_chat_id, pm_mgid)
+                    if not pm_group_cap and pm_chat_id is not None:
+                        pm_group_cap = _bot.app.get_raw_caption_name(pm_chat_id, pm_mgid)
                     if pm_group_cap:
                         _bot.app.set_raw_caption_name(eff_chat_id, src_mgid, pm_group_cap)
                 except Exception:
@@ -1684,11 +1827,19 @@ async def _finish_forward_media(
             # 供 Ack 卡与后续下载命名共用（答案由 ensure_group_caption 缓存）。
             if _bot.app is not None and src_mgid and not (getattr(source_msg, "caption", None) or "").strip():
                 try:
-                    from module.group_caption import ensure_group_caption
-
-                    await ensure_group_caption(
-                        _bot.client or client, eff_chat_id, src_mgid, eff_msg_id, _bot.app
+                    from module.group_caption import (
+                        ensure_group_caption,
+                        pick_group_caption_client,
                     )
+
+                    fwd_cap_client = pick_group_caption_client(
+                        _bot.client or client,
+                        fallback_client=runtime.get_main_client(),
+                    )
+                    if fwd_cap_client is not None:
+                        await ensure_group_caption(
+                            fwd_cap_client, eff_chat_id, src_mgid, eff_msg_id, _bot.app
+                        )
                 except Exception:
                     pass
             await direct_download(
@@ -1991,6 +2142,7 @@ async def download_from_link(client: pyrogram.Client, message: pyrogram.types.Me
                 entity.id,
                 message,
                 download_message,
+                _bot.client,
                 source_chat_id=entity.id,
                 source_message_id=message_id,
                 source_chat_title=title,
@@ -2980,6 +3132,59 @@ async def _consume_one_pending():
             _bot._consuming.discard(task_id)
             consuming_added = False
         node.is_running = True
+
+        # 消费阶段二次命名兜底（覆盖存量坏名 pending 任务与重启恢复任务）：
+        # 在发/刷新 RUNNING 卡片之前，若当前显示名缺失或为坏名，优先用 User Client 补拉相册 caption。
+        if _bot.app is not None and msg is not None:
+            try:
+                from module.group_caption import (
+                    pick_group_caption_client,
+                    resolve_bad_name_with_group_caption,
+                )
+                from module.naming import is_bad_name, resolve_chat_config
+
+                _eff_ncfg = resolve_chat_config(
+                    getattr(_bot.app, "naming", None),
+                    chat_id=node.source_chat_id or cid,
+                    chat_title=node.source_chat_title,
+                )
+                _cur_fname = (node.current_file_name or "").strip()
+                if _eff_ncfg.enabled and (
+                    not _cur_fname
+                    or is_bad_name(_cur_fname, _eff_ncfg)
+                    or bool(extra.get("needs_name_fix"))
+                ):
+                    _cap_cli = pick_group_caption_client(
+                        _bot.client or (fetch_client if not use_bot_client else None),
+                        fallback_client=runtime.get_main_client(),
+                    )
+                    _fixed_fname = await resolve_bad_name_with_group_caption(
+                        msg,
+                        app=_bot.app,
+                        client=_cap_cli,
+                        chat_id=node.source_chat_id or cid,
+                        chat_title=node.source_chat_title,
+                        current_name=_cur_fname,
+                        timeout=5.0,
+                        source_chat_id=node.source_chat_id,
+                        source_message_id=node.source_message_id,
+                    )
+                    if _fixed_fname and not is_bad_name(_fixed_fname, _eff_ncfg):
+                        node.current_file_name = _fixed_fname
+                        upd_extra = getattr(storage, "update_extra_data", None)
+                        if callable(upd_extra):
+                            try:
+                                await asyncio.to_thread(
+                                    upd_extra,
+                                    task_id,
+                                    {"filename": _fixed_fname, "needs_name_fix": False},
+                                )
+                            except Exception:
+                                pass
+            except Exception as _fix_err:
+                logger.debug(
+                    f"Pending consumer bad-name fix skipped for task {task_id} (msg {msg_id}): {_fix_err}"
+                )
 
         # 重启恢复优先复用已持久化的原任务卡；仅旧任务缺少 reply_message_id 时降级发新卡并回写存储
         if _bot and _bot.bot:

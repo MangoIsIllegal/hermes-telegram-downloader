@@ -792,6 +792,7 @@ class PostgresStorageBackend:
     def update_extra_data(self, task_id: Any, updates: Dict[str, Any]) -> None:
         if not updates:
             return
+        new_file_name = str(updates.get("filename") or "").strip()
 
         def _op(conn: Any) -> None:
             with conn.cursor() as cur:
@@ -811,11 +812,12 @@ class PostgresStorageBackend:
                                 ELSE '{}'::jsonb
                             END
                         ) || %s::jsonb,
+                        file_name = CASE WHEN %s <> '' THEN %s ELSE file_name END,
                         updated_at = NOW()
                     WHERE id = ANY(%s::bigint[])
                       AND status IN ('pending', 'fetching', 'downloading', 'interrupted')
                     """,
-                    (json.dumps(updates, ensure_ascii=False), ids),
+                    (json.dumps(updates, ensure_ascii=False), new_file_name, new_file_name, ids),
                 )
             conn.commit()
 
