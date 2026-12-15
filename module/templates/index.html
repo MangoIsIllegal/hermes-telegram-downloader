@@ -4,8 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="description" content="TG Down — Telegram 频道批量下载器：实时队列监控、断点续传、并发调度与限速感知。">
-<meta name="theme-color" media="(prefers-color-scheme: dark)" content="#13161C">
-<meta name="theme-color" media="(prefers-color-scheme: light)" content="#F0F4F9">
+<meta name="theme-color" content="#F0F4F9" id="metaThemeColor">
 <meta name="application-name" content="TG Down">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="mobile-web-app-capable" content="yes">
@@ -18,27 +17,29 @@
 <title>TG Down · Telegram 批量下载控制台</title>
 <style>
 /* ==========================================================================
-   TG Down — Material Design 3 Operate Console (Production)
-   Light default, Dark tonal elevation, Tabular numerals, >=44px touch targets
+   TG Down — Google Material Design 3 Operate Console (Production · Plan A)
+   8pt Grid · Calm Clarity · Strict >=48dp Touch Targets · Comfortable Density
    ========================================================================== */
 :root {
-  /* M3 Tonal Surface Roles (Light) */
+  /* M3 Tonal Surface Roles — Light (Default) */
   --md-surface: #FFFFFF;
-  --md-surface-dim: #E7ECF2;
+  --md-surface-dim: #E4EAF2;
   --md-surface-container-lowest: #FFFFFF;
   --md-surface-container-low: #F0F4F9;
   --md-surface-container: #E9EEF6;
-  --md-surface-container-high: #DFE6F0;
-  --md-surface-container-highest: #D4DCE8;
+  --md-surface-container-high: #DDE5F0;
+  --md-surface-container-highest: #D2DCEB;
 
-  /* M3 Content & Outline */
+  /* M3 On-Surface & Outline */
   --md-on-surface: #1F1F1F;
   --md-on-surface-variant: #444746;
   --md-on-surface-muted: #5F6368;
   --md-outline: #747775;
   --md-outline-variant: #DDE3EA;
 
-  /* M3 Primary (Google Cobalt Blue) */
+  /* M3 Brand Primary (Google Blue #4285F4 -> #0B57D0) */
+  --md-brand-start: #4285F4;
+  --md-brand-end: #0B57D0;
   --md-primary: #0B57D0;
   --md-primary-hover: #0842A0;
   --md-on-primary: #FFFFFF;
@@ -50,8 +51,8 @@
   --md-success-container: #D7F5E0;
   --md-on-success-container: #0A3818;
 
-  --md-warning: #9A5B00;
-  --md-warning-strong: #B45309;
+  --md-warning: #8A4B00;
+  --md-warning-strong: #D97706;
   --md-warning-container: #FEF3C7;
   --md-on-warning-container: #451A03;
   --md-warning-border: #F5D08A;
@@ -71,49 +72,59 @@
   --state-selected: rgba(11, 87, 208, 0.08);
   --scrim: rgba(15, 23, 42, 0.42);
 
-  /* Elevation Shadows */
+  /* M3 Elevation */
   --elev-1: 0 1px 2px rgba(0, 0, 0, 0.06), 0 1px 3px 1px rgba(0, 0, 0, 0.04);
   --elev-2: 0 2px 6px 2px rgba(0, 0, 0, 0.08), 0 1px 2px rgba(0, 0, 0, 0.06);
   --elev-3: 0 8px 24px 4px rgba(15, 23, 42, 0.14), 0 2px 6px rgba(15, 23, 42, 0.08);
 
-  /* Radii (M3 Shape Scale) */
-  --r-xs: 6px;
-  --r-sm: 10px;
-  --r-md: 14px;
+  /* M3 Shape Scale */
+  --r-xs: 8px;
+  --r-sm: 12px;
+  --r-md: 16px;
   --r-lg: 20px;
   --r-xl: 24px;
   --r-full: 9999px;
 
-  /* Typography */
-  --font-sans: "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei UI", "Segoe UI", -apple-system, BlinkMacSystemFont, Roboto, sans-serif;
-  --font-mono: "SF Mono", "JetBrains Mono", "Cascadia Mono", Consolas, ui-monospace, monospace;
+  /* 8pt Spacing Scale */
+  --sp-1: 4px;
+  --sp-2: 8px;
+  --sp-3: 12px;
+  --sp-4: 16px;
+  --sp-5: 20px;
+  --sp-6: 24px;
+  --sp-8: 32px;
 
-  /* Motion */
+  /* Typography */
+  --font-sans: "Google Sans Text", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei UI", "Segoe UI", -apple-system, BlinkMacSystemFont, Roboto, sans-serif;
+  --font-mono: "JetBrains Mono", "SF Mono", "Cascadia Mono", Consolas, ui-monospace, monospace;
+
+  /* M3 Motion (Restrained) */
   --ease-standard: cubic-bezier(0.2, 0, 0, 1);
   --ease-decel: cubic-bezier(0.05, 0.7, 0.1, 1);
   --dur-fast: 150ms;
-  --dur-med: 250ms;
+  --dur-med: 240ms;
 
-  /* Comfortable Density (Single Fixed Tier) */
-  --row-py: 14px;
-  --row-px: 20px;
-  --rail-w: 272px;
+  /* Layout Metrics (Comfortable Density Only) */
+  --drawer-w: 268px;
+  --rail-w: 84px;
+  --topbar-h: 56px;
+  --bottomnav-h: 72px;
 }
 
 html[data-theme="dark"] {
-  --md-surface: #1A1D24;
+  --md-surface: #1B1F27;
   --md-surface-dim: #111318;
-  --md-surface-container-lowest: #14171D;
+  --md-surface-container-lowest: #151820;
   --md-surface-container-low: #13161C;
-  --md-surface-container: #20242D;
-  --md-surface-container-high: #282D38;
-  --md-surface-container-highest: #323846;
+  --md-surface-container: #222732;
+  --md-surface-container-high: #2A303E;
+  --md-surface-container-highest: #343B4C;
 
   --md-on-surface: #E3E6EC;
   --md-on-surface-variant: #C4C7CE;
   --md-on-surface-muted: #939AA6;
   --md-outline: #7D8490;
-  --md-outline-variant: #2D323E;
+  --md-outline-variant: #2D3340;
 
   --md-primary: #A8C7FA;
   --md-primary-hover: #C2D8FC;
@@ -137,7 +148,7 @@ html[data-theme="dark"] {
   --md-on-error-container: #F9DEDC;
   --md-error-border: #6E2826;
 
-  --md-neutral-container: #282D38;
+  --md-neutral-container: #2A303E;
   --md-on-neutral-container: #C4C7CE;
 
   --state-hover: rgba(168, 199, 250, 0.06);
@@ -145,9 +156,9 @@ html[data-theme="dark"] {
   --state-selected: rgba(168, 199, 250, 0.11);
   --scrim: rgba(0, 0, 0, 0.65);
 
-  --elev-1: 0 1px 3px rgba(0, 0, 0, 0.32);
-  --elev-2: 0 3px 10px rgba(0, 0, 0, 0.42);
-  --elev-3: 0 12px 32px rgba(0, 0, 0, 0.56);
+  --elev-1: 0 1px 3px rgba(0, 0, 0, 0.34);
+  --elev-2: 0 3px 10px rgba(0, 0, 0, 0.44);
+  --elev-3: 0 12px 32px rgba(0, 0, 0, 0.58);
 }
 
 /* ================= Reset & Base ================= */
@@ -169,602 +180,98 @@ svg { display: block; flex-shrink: 0; }
 a { color: var(--md-primary); text-decoration: none; }
 a:hover { text-decoration: underline; }
 [hidden] { display: none !important; }
-:focus-visible {
-  outline: 2px solid var(--md-primary);
-  outline-offset: 2px;
-}
-.mono, .num {
-  font-family: var(--font-mono);
-  font-variant-numeric: tabular-nums;
-}
+:focus-visible { outline: 2px solid var(--md-primary); outline-offset: 2px; }
+.mono, .num { font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
 .sr-only {
   position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px;
   overflow: hidden; clip: rect(0,0,0,0); white-space: nowrap; border: 0;
 }
 
-/* ================= App Shell (M3 Adaptive Layout) ================= */
-.app-shell {
-  display: flex;
-  min-height: 100vh;
-  max-width: 1520px;
-  margin: 0 auto;
-}
-
-/* ================= Left Navigation Drawer / Rail (Desktop) ================= */
-.nav-rail {
-  width: var(--rail-w);
-  flex-shrink: 0;
-  position: sticky;
-  top: 0;
-  height: 100vh;
-  display: flex;
-  flex-direction: column;
-  padding: 16px 14px 14px;
-  gap: 14px;
-  overflow-y: auto;
-  scrollbar-width: thin;
-}
-
-/* Brand Block */
-.brand-row {
-  display: flex;
-  align-items: center;
-  gap: 11px;
-  padding: 4px 6px;
-}
+/* ================= Shared Controls & >=48dp Touch Targets ================= */
 .brand-mark {
-  width: 38px;
-  height: 38px;
-  border-radius: 12px;
-  background: var(--md-primary);
-  color: var(--md-on-primary);
-  display: grid;
-  place-items: center;
-  box-shadow: var(--elev-1);
-}
-.brand-text { min-width: 0; flex: 1; }
-.brand-title {
-  display: flex;
-  align-items: center;
-  gap: 7px;
-  font-size: 16px;
-  font-weight: 700;
-  letter-spacing: -0.01em;
-  line-height: 1.2;
-}
-.version-pill {
-  font-family: var(--font-mono);
-  font-size: 10.5px;
-  font-weight: 600;
-  color: var(--md-on-surface-muted);
-  background: var(--md-surface-container);
-  border: 1px solid var(--md-outline-variant);
-  padding: 1px 7px;
-  border-radius: var(--r-full);
-  line-height: 1.5;
-}
-.storage-pill {
-  font-size: 10px;
-  letter-spacing: 0.03em;
-  padding: 1px 6px;
-}
-.storage-pill.is-pg {
-  color: var(--md-on-primary-container);
-  background: var(--md-primary-container);
-  border-color: transparent;
-}
-.brand-sub {
-  font-size: 11.5px;
-  color: var(--md-on-surface-muted);
-  margin-top: 1px;
-}
-
-/* M3 Extended Global Action Button (Pause / Resume All) */
-.global-fab {
-  width: 100%;
-  min-height: 48px;
-  padding: 0 18px;
-  border-radius: var(--r-md);
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  gap: 10px;
-  font-size: 14px;
-  font-weight: 600;
-  background: var(--md-primary-container);
-  color: var(--md-on-primary-container);
-  box-shadow: var(--elev-1);
-  transition: background-color var(--dur-fast) var(--ease-standard),
-              box-shadow var(--dur-fast) var(--ease-standard),
-              transform var(--dur-fast) var(--ease-standard);
-}
-.global-fab:hover { box-shadow: var(--elev-2); filter: brightness(0.97); }
-.global-fab:active { transform: scale(0.99); }
-.global-fab.is-paused {
-  background: var(--md-primary);
-  color: var(--md-on-primary);
-}
-.global-fab.is-paused:hover { background: var(--md-primary-hover); filter: none; }
-
-/* Navigation Destinations */
-.nav-list {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-}
-.nav-item {
-  position: relative;
-  width: 100%;
-  min-height: 48px;
-  padding: 0 14px 0 16px;
-  border-radius: var(--r-full);
-  display: flex;
-  align-items: center;
-  gap: 12px;
-  font-size: 14px;
-  font-weight: 500;
-  color: var(--md-on-surface-variant);
-  transition: background-color var(--dur-fast) var(--ease-standard), color var(--dur-fast) var(--ease-standard);
-}
-.nav-item:hover {
-  background: var(--state-hover);
-  color: var(--md-on-surface);
-}
-.nav-item.active {
-  background: var(--md-primary-container);
-  color: var(--md-on-primary-container);
-  font-weight: 650;
-}
-.nav-item .nav-label { flex: 1; text-align: left; }
-.nav-badge {
-  font-family: var(--font-mono);
-  font-variant-numeric: tabular-nums;
-  font-size: 11.5px;
-  font-weight: 650;
-  min-width: 24px;
-  height: 22px;
-  padding: 0 7px;
-  border-radius: var(--r-full);
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  background: var(--md-surface-container);
-  color: var(--md-on-surface-variant);
-}
-.nav-item.active .nav-badge {
-  background: var(--md-surface);
-  color: var(--md-primary);
-}
-.nav-badge.warn {
-  background: var(--md-warning-container);
-  color: var(--md-warning);
-}
-.nav-badge.err {
-  background: var(--md-error-container);
-  color: var(--md-error);
-}
-
-/* Telemetry & Concurrency Card in Rail */
-.telemetry-card {
-  margin-top: auto;
-  background: var(--md-surface);
-  border: 1px solid var(--md-outline-variant);
-  border-radius: var(--r-lg);
-  padding: 14px;
-  display: flex;
-  flex-direction: column;
-  gap: 12px;
-}
-.tele-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-}
-.tele-kicker {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  font-size: 11.5px;
-  font-weight: 600;
-  color: var(--md-on-surface-muted);
-}
-.status-dot {
-  width: 8px;
-  height: 8px;
-  border-radius: 50%;
-  background: var(--md-success);
-  box-shadow: 0 0 0 3px color-mix(in srgb, var(--md-success) 22%, transparent);
-}
-.status-dot.paused {
-  background: var(--md-warning);
-  box-shadow: 0 0 0 3px color-mix(in srgb, var(--md-warning) 22%, transparent);
-}
-.status-dot.flood {
-  background: var(--md-error);
-  box-shadow: 0 0 0 3px color-mix(in srgb, var(--md-error) 22%, transparent);
-}
-.tele-state-tag {
-  font-size: 11px;
-  font-weight: 600;
-  color: var(--md-success);
-}
-.tele-state-tag.paused { color: var(--md-warning); }
-.tele-state-tag.flood { color: var(--md-error); }
-
-.tele-speed-row {
-  display: flex;
-  align-items: baseline;
-  justify-content: space-between;
-  gap: 8px;
-}
-.tele-speed-val {
-  font-family: var(--font-mono);
-  font-variant-numeric: tabular-nums;
-  font-size: 21px;
-  font-weight: 700;
-  letter-spacing: -0.02em;
-  color: var(--md-on-surface);
-  line-height: 1.1;
-}
-.sparkline-wrap {
-  width: 100%;
-  height: 36px;
-  border-radius: var(--r-xs);
-  background: var(--md-surface-container-low);
-  padding: 4px 2px 2px;
-  overflow: hidden;
-}
-.sparkline-svg { width: 100%; height: 100%; }
-
-.tele-divider {
-  height: 1px;
-  background: var(--md-outline-variant);
-}
-
-/* Worker Slots & Direct Concurrency Control (1~6) */
-.worker-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  font-size: 12px;
-}
-.worker-head .wk-label { color: var(--md-on-surface-muted); font-weight: 500; }
-.worker-head .wk-val {
-  font-family: var(--font-mono);
-  font-variant-numeric: tabular-nums;
-  font-weight: 700;
-  color: var(--md-on-surface);
-}
-.worker-head .wk-val span { color: var(--md-on-surface-muted); font-weight: 500; }
-
-.worker-slots {
-  display: grid;
-  grid-template-columns: repeat(6, 1fr);
-  gap: 5px;
-  margin-top: 6px;
-}
-.slot-bar {
-  height: 6px;
-  border-radius: var(--r-full);
-  background: var(--md-surface-container-high);
-  transition: background-color var(--dur-fast) var(--ease-standard), opacity var(--dur-fast);
-}
-.slot-bar.off { opacity: 0.3; border: 1px dashed var(--md-outline); background: transparent; }
-.slot-bar.active { background: var(--md-primary); }
-.slot-bar.paused { background: var(--md-warning); }
-.slot-bar.fetch { background: var(--md-outline); }
-
-.concurrency-group {
-  display: grid;
-  grid-template-columns: repeat(6, 1fr);
-  gap: 4px;
-  margin-top: 8px;
-}
-.conc-btn {
-  min-height: 44px;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  position: relative;
-}
-.conc-btn:disabled { opacity: 0.5; cursor: not-allowed; }
-.conc-btn::before {
-  content: attr(data-n);
-  width: 100%;
-  max-width: 44px;
-  height: 32px;
-  border-radius: var(--r-xs);
-  display: grid;
-  place-items: center;
-  font-family: var(--font-mono);
-  font-size: 12.5px;
-  font-weight: 650;
-  color: var(--md-on-surface-variant);
-  background: var(--md-surface-container-low);
-  border: 1px solid transparent;
-  transition: all var(--dur-fast) var(--ease-standard);
-}
-.conc-btn:hover:not(:disabled)::before {
-  background: var(--md-surface-container-high);
-  color: var(--md-on-surface);
-}
-.conc-btn[aria-pressed="true"]::before {
-  background: var(--md-primary);
-  color: var(--md-on-primary);
-  box-shadow: var(--elev-1);
-}
-.conc-hint {
-  font-size: 11px;
-  color: var(--md-on-surface-muted);
-  margin-top: 2px;
-}
-
-/* Rail Utility Footer */
-.rail-footer {
-  display: flex;
-  align-items: center;
-  gap: 4px;
-  padding-top: 2px;
-}
-.rail-util-btn {
-  min-width: 44px;
-  min-height: 44px;
-  padding: 0 12px;
-  border-radius: var(--r-full);
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  gap: 6px;
-  font-size: 12px;
-  font-weight: 500;
-  color: var(--md-on-surface-variant);
-  transition: background-color var(--dur-fast), color var(--dur-fast);
-}
-.rail-util-btn:hover {
-  background: var(--state-hover);
-  color: var(--md-on-surface);
-}
-
-/* ================= Mobile Top App Bar (hidden on desktop) ================= */
-.mobile-topbar {
-  display: none;
-  position: sticky;
-  top: 0;
-  z-index: 40;
-  background: var(--md-surface-container-low);
-  border-bottom: 1px solid var(--md-outline-variant);
-  padding-top: env(safe-area-inset-top);
-}
-.mobile-topbar-in {
-  height: 58px;
-  padding: 0 10px 0 14px;
-  display: flex;
-  align-items: center;
-  gap: 10px;
-}
-.mobile-brand {
-  display: flex;
-  align-items: center;
-  gap: 9px;
-  min-width: 0;
-}
-.mobile-brand .brand-mark { width: 32px; height: 32px; border-radius: 10px; }
-.mobile-brand-name { font-size: 15.5px; font-weight: 700; white-space: nowrap; }
-.mobile-stat-pill {
-  margin-left: auto;
-  display: inline-flex;
-  align-items: center;
-  gap: 7px;
-  padding: 5px 10px;
-  border-radius: var(--r-full);
-  background: var(--md-surface);
-  border: 1px solid var(--md-outline-variant);
-  font-family: var(--font-mono);
-  font-variant-numeric: tabular-nums;
-  font-size: 11.5px;
-  font-weight: 650;
-  color: var(--md-on-surface);
-  min-height: 34px;
-}
-.mobile-stat-pill .sep { color: var(--md-outline-variant); }
-.mobile-stat-pill .wk { color: var(--md-on-surface-muted); }
-
-/* ================= Workspace Container ================= */
-.workspace-wrap {
-  flex: 1;
-  min-width: 0;
-  padding: 16px 20px 28px 6px;
-  display: flex;
-  flex-direction: column;
-}
-.workspace-sheet {
-  flex: 1;
-  background: var(--md-surface);
-  border: 1px solid var(--md-outline-variant);
-  border-radius: var(--r-xl);
-  display: flex;
-  flex-direction: column;
-  overflow: hidden;
-  min-height: calc(100vh - 36px);
-}
-
-/* Tablet Telemetry Strip (shown 768px..1023px only) */
-.tablet-telemetry {
-  display: none;
-  align-items: center;
-  gap: 14px;
-  padding: 10px 20px;
-  background: var(--md-surface-container-low);
-  border-bottom: 1px solid var(--md-outline-variant);
-  font-size: 12.5px;
-}
-
-/* Workspace Header */
-.ws-header {
-  padding: 20px 24px 16px;
-  display: flex;
-  align-items: flex-start;
-  justify-content: space-between;
-  gap: 16px;
-  flex-wrap: wrap;
-}
-.ws-title-group { min-width: 0; }
-.ws-title {
-  font-size: 22px;
-  font-weight: 700;
-  letter-spacing: -0.02em;
-  line-height: 1.25;
-  display: flex;
-  align-items: center;
-  gap: 10px;
-}
-.ws-subtitle {
-  margin-top: 4px;
-  font-size: 13px;
-  color: var(--md-on-surface-muted);
-}
-.ws-header-actions {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-}
-
-/* ================= Alert Banners (Silent Throttle & FloodWait) ================= */
-.banners-stack {
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-  padding: 0 24px 14px;
-}
-.banners-stack:empty { display: none; }
-
-.md-banner {
-  position: relative;
-  overflow: hidden;
-  border-radius: var(--r-md);
-  padding: 12px 16px;
-  display: flex;
-  align-items: center;
-  gap: 14px;
-  border: 1px solid transparent;
-}
-.md-banner.throttle {
-  background: var(--md-warning-container);
-  color: var(--md-on-warning-container);
-  border-color: var(--md-warning-border);
-}
-.md-banner.flood {
-  background: var(--md-error-container);
-  color: var(--md-on-error-container);
-  border-color: var(--md-error-border);
-}
-.banner-icon {
   width: 36px;
   height: 36px;
-  border-radius: var(--r-sm);
+  border-radius: 11px;
+  background: linear-gradient(180deg, var(--md-brand-start) 0%, var(--md-brand-end) 100%);
+  color: #FFFFFF;
   display: grid;
   place-items: center;
+  box-shadow: var(--elev-1);
   flex-shrink: 0;
 }
-.md-banner.throttle .banner-icon {
-  background: color-mix(in srgb, var(--md-warning) 14%, transparent);
-  color: var(--md-warning);
-}
-.md-banner.flood .banner-icon {
-  background: color-mix(in srgb, var(--md-error) 14%, transparent);
-  color: var(--md-error);
-}
-.banner-body { flex: 1; min-width: 0; }
-.banner-title {
-  font-size: 13.5px;
-  font-weight: 700;
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  flex-wrap: wrap;
-}
-.banner-tag {
-  font-size: 11px;
-  font-weight: 650;
-  padding: 1px 8px;
+
+/* M3 Icon Button — Strict 48x48dp touch area */
+.icon-btn {
+  width: 48px;
+  height: 48px;
   border-radius: var(--r-full);
-  background: color-mix(in srgb, currentColor 12%, transparent);
-}
-.banner-sub {
-  font-size: 12.5px;
-  opacity: 0.88;
-  margin-top: 2px;
-}
-.banner-metric {
-  text-align: right;
+  display: inline-grid;
+  place-items: center;
+  color: var(--md-on-surface-variant);
+  transition: background-color var(--dur-fast) var(--ease-standard), color var(--dur-fast);
   flex-shrink: 0;
+  position: relative;
 }
-.banner-metric-label {
-  font-size: 10.5px;
-  font-weight: 600;
-  opacity: 0.75;
-  text-transform: uppercase;
-  letter-spacing: 0.04em;
-}
-.banner-metric-val {
-  font-family: var(--font-mono);
-  font-variant-numeric: tabular-nums;
-  font-size: 19px;
-  font-weight: 750;
-  line-height: 1.2;
-}
-.md-banner.throttle .banner-metric-val { color: var(--md-warning); }
-.md-banner.flood .banner-metric-val { color: var(--md-error); }
+.icon-btn:hover { background: var(--state-hover); color: var(--md-on-surface); }
+.icon-btn:active { background: var(--state-pressed); }
+.icon-btn.primary-tint { color: var(--md-primary); }
+.icon-btn.primary-tint:hover { background: var(--md-primary-container); color: var(--md-on-primary-container); }
+.icon-btn.danger:hover { background: var(--md-error-container); color: var(--md-error); }
 
-.banner-progress {
-  position: absolute;
-  left: 0;
-  right: 0;
-  bottom: 0;
-  height: 3px;
-  background: color-mix(in srgb, var(--md-error) 16%, transparent);
-}
-.banner-progress-fill {
-  height: 100%;
-  background: var(--md-error);
-  transition: width 0.9s linear;
-}
-
-/* ================= Toolbar & Controls ================= */
-.panel-toolbar {
-  padding: 6px 24px 10px;
-  display: flex;
+/* M3 Pill Button — visual 40px, 48dp hit target via ::after */
+.md-btn {
+  min-height: 40px;
+  padding: 0 16px;
+  border-radius: var(--r-full);
+  display: inline-flex;
   align-items: center;
-  gap: 12px;
-  border-bottom: 1px solid var(--md-outline-variant);
-  flex-wrap: wrap;
-}
-.toolbar-spacer { flex: 1; }
-.toolbar-meta {
-  font-size: 12.5px;
-  color: var(--md-on-surface-muted);
+  justify-content: center;
+  gap: 8px;
+  font-size: 13.5px;
+  font-weight: 500;
+  letter-spacing: 0.01em;
   white-space: nowrap;
+  position: relative;
+  transition: background-color var(--dur-fast) var(--ease-standard), border-color var(--dur-fast), color var(--dur-fast), box-shadow var(--dur-fast);
 }
+.md-btn::after {
+  content: "";
+  position: absolute;
+  inset: -4px 0;
+}
+.md-btn.filled { background: var(--md-primary); color: var(--md-on-primary); }
+.md-btn.filled:hover:not(:disabled) { background: var(--md-primary-hover); box-shadow: var(--elev-1); }
+.md-btn.tonal { background: var(--md-primary-container); color: var(--md-on-primary-container); }
+.md-btn.tonal:hover:not(:disabled) { filter: brightness(0.96); }
+.md-btn.outlined { border: 1px solid var(--md-outline-variant); color: var(--md-on-surface); background: var(--md-surface); }
+.md-btn.outlined:hover:not(:disabled) { background: var(--state-hover); border-color: var(--md-outline); }
+.md-btn.text { color: var(--md-primary); padding: 0 12px; }
+.md-btn.text:hover:not(:disabled) { background: var(--state-hover); }
+.md-btn.danger { background: var(--md-error); color: var(--md-on-error); }
+.md-btn.danger:hover:not(:disabled) { filter: brightness(1.06); }
+.md-btn.danger-tonal { background: var(--md-error-container); color: var(--md-on-error-container); }
+.md-btn.danger-tonal:hover:not(:disabled) { filter: brightness(0.96); }
+.md-btn:disabled { opacity: 0.42; cursor: not-allowed; }
 
-/* Accessible Checkbox with >=44px hit target */
+/* Accessible Checkbox — Strict 48x48dp touch area */
 .check-hit {
-  min-width: 44px;
-  min-height: 44px;
+  min-width: 48px;
+  min-height: 48px;
   display: inline-flex;
   align-items: center;
   justify-content: center;
   cursor: pointer;
   border-radius: var(--r-full);
-  margin: -10px -6px -10px -10px;
+  margin: -10px -8px -10px -12px;
   transition: background-color var(--dur-fast);
   user-select: none;
+  flex-shrink: 0;
 }
 .check-hit:hover { background: var(--state-hover); }
 .check-hit.with-label {
-  padding: 0 12px 0 10px;
+  padding: 0 14px 0 12px;
   gap: 10px;
-  font-size: 13px;
+  font-size: 13.5px;
   font-weight: 500;
   color: var(--md-on-surface-variant);
 }
@@ -801,84 +308,734 @@ a:hover { text-decoration: underline; }
   border-radius: 2px;
 }
 
-/* M3 Buttons (All >=44px interactive height) */
-.md-btn {
-  min-height: 40px;
-  padding: 0 16px;
+/* Status Dot */
+.status-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--md-success);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--md-success) 20%, transparent);
+  flex-shrink: 0;
+}
+.status-dot.paused {
+  background: var(--md-warning);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--md-warning) 20%, transparent);
+}
+.status-dot.flood {
+  background: var(--md-error);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--md-error) 22%, transparent);
+}
+.status-dot.idle {
+  background: var(--md-outline);
+  box-shadow: none;
+}
+
+/* ================= App Shell (M3 Adaptive Layout) ================= */
+.app-shell {
+  display: flex;
+  min-height: 100vh;
+  max-width: 1480px;
+  margin: 0 auto;
+}
+
+/* ================= Left Navigation Drawer (Desktop >= 1024px) ================= */
+.nav-drawer {
+  width: var(--drawer-w);
+  flex-shrink: 0;
+  position: sticky;
+  top: 0;
+  height: 100vh;
+  display: flex;
+  flex-direction: column;
+  padding: var(--sp-4) 14px var(--sp-3);
+  gap: 14px;
+  overflow-y: auto;
+  scrollbar-width: thin;
+}
+
+.brand-btn {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 6px 8px;
+  border-radius: var(--r-md);
+  text-align: left;
+  width: 100%;
+  transition: background-color var(--dur-fast);
+  user-select: none;
+}
+.brand-btn:hover { background: var(--state-hover); }
+.brand-btn:active { background: var(--state-pressed); }
+.brand-text { min-width: 0; flex: 1; }
+.brand-name-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.brand-name {
+  font-size: 17px;
+  font-weight: 600;
+  letter-spacing: -0.015em;
+  color: var(--md-on-surface);
+  line-height: 1.25;
+}
+.brand-sub {
+  font-size: 12px;
+  color: var(--md-on-surface-muted);
+  margin-top: 1px;
+}
+
+/* M3 Extended FAB (Global Pause / Resume) */
+.global-fab {
+  width: 100%;
+  min-height: 48px;
+  padding: 0 20px;
+  border-radius: var(--r-md);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  font-size: 14px;
+  font-weight: 600;
+  background: var(--md-primary-container);
+  color: var(--md-on-primary-container);
+  box-shadow: var(--elev-1);
+  transition: background-color var(--dur-fast) var(--ease-standard), box-shadow var(--dur-fast), transform var(--dur-fast);
+}
+.global-fab:hover { box-shadow: var(--elev-2); filter: brightness(0.97); }
+.global-fab:active { transform: scale(0.99); }
+.global-fab.is-paused {
+  background: var(--md-primary);
+  color: var(--md-on-primary);
+}
+.global-fab.is-paused:hover { background: var(--md-primary-hover); filter: none; }
+
+/* 4 Primary Navigation Destinations */
+.nav-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.nav-item {
+  position: relative;
+  width: 100%;
+  min-height: 48px;
+  padding: 0 14px 0 16px;
+  border-radius: var(--r-full);
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  font-size: 14px;
+  font-weight: 500;
+  color: var(--md-on-surface-variant);
+  transition: background-color var(--dur-fast) var(--ease-standard), color var(--dur-fast);
+}
+.nav-item:hover { background: var(--state-hover); color: var(--md-on-surface); }
+.nav-item.active {
+  background: var(--md-primary-container);
+  color: var(--md-on-primary-container);
+  font-weight: 600;
+}
+.nav-item .nav-label { flex: 1; text-align: left; }
+.nav-badge {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  font-size: 11.5px;
+  font-weight: 600;
+  min-width: 24px;
+  height: 22px;
+  padding: 0 8px;
   border-radius: var(--r-full);
   display: inline-flex;
   align-items: center;
   justify-content: center;
+  background: var(--md-surface-container);
+  color: var(--md-on-surface-variant);
+}
+.nav-item.active .nav-badge {
+  background: var(--md-surface);
+  color: var(--md-primary);
+}
+.nav-badge.warn { background: var(--md-warning-container); color: var(--md-warning); }
+.nav-badge.err { background: var(--md-error-container); color: var(--md-error); }
+
+/* Desktop Telemetry Card */
+.telemetry-card {
+  margin-top: auto;
+  background: var(--md-surface);
+  border: 1px solid var(--md-outline-variant);
+  border-radius: var(--r-lg);
+  padding: var(--sp-4);
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.tele-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
   gap: 8px;
-  font-size: 13px;
+}
+.tele-kicker {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--md-on-surface-muted);
+}
+.tele-state-tag {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--md-success);
+}
+.tele-state-tag.paused { color: var(--md-warning); }
+.tele-state-tag.flood { color: var(--md-error); }
+.tele-state-tag.idle { color: var(--md-on-surface-muted); }
+
+.tele-speed-val {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  font-size: 22px;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+  color: var(--md-on-surface);
+  line-height: 1.1;
+}
+.sparkline-wrap {
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+  height: 36px;
+  border-radius: var(--r-xs);
+  background: var(--md-surface-container-low);
+  padding: 4px 2px 2px;
+  overflow: hidden;
+}
+.sparkline-svg { width: 100%; height: 100%; }
+.tele-divider { height: 1px; background: var(--md-outline-variant); }
+
+.worker-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 12px;
+  gap: 8px;
+}
+.worker-head .wk-label { color: var(--md-on-surface-muted); font-weight: 500; }
+.worker-head .wk-val {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  font-weight: 700;
+  color: var(--md-on-surface);
+  flex-shrink: 0;
+}
+.worker-head .wk-val span { color: var(--md-on-surface-muted); font-weight: 500; }
+
+.worker-slots {
+  display: grid;
+  grid-template-columns: repeat(6, 1fr);
+  gap: 5px;
+  margin-top: 8px;
+}
+.slot-bar {
+  height: 6px;
+  border-radius: var(--r-full);
+  background: var(--md-surface-container-high);
+  transition: background-color var(--dur-fast), opacity var(--dur-fast);
+}
+.slot-bar.off { opacity: 0.32; border: 1px dashed var(--md-outline); background: transparent; }
+.slot-bar.active { background: var(--md-primary); }
+.slot-bar.paused { background: var(--md-warning-strong); }
+.slot-bar.fetch { background: var(--md-outline); }
+
+.concurrency-group {
+  display: grid;
+  grid-template-columns: repeat(6, 1fr);
+  gap: 4px;
+  margin-top: 6px;
+}
+.conc-btn {
+  min-height: 48px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+.conc-btn:disabled { opacity: 0.5; cursor: not-allowed; }
+.conc-btn::before {
+  content: attr(data-n);
+  width: 100%;
+  max-width: 40px;
+  height: 32px;
+  border-radius: var(--r-xs);
+  display: grid;
+  place-items: center;
+  font-family: var(--font-mono);
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--md-on-surface-variant);
+  background: var(--md-surface-container-low);
+  transition: background-color var(--dur-fast), color var(--dur-fast), box-shadow var(--dur-fast);
+}
+.conc-btn:hover:not(:disabled)::before { background: var(--md-surface-container-high); color: var(--md-on-surface); }
+.conc-btn[aria-pressed="true"]::before {
+  background: var(--md-primary);
+  color: var(--md-on-primary);
+  box-shadow: var(--elev-1);
+}
+
+/* Quiet Rail Footer (Plan A: Theme + System & About) */
+.rail-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px;
+  padding-top: 2px;
+}
+.rail-util-btn {
+  min-width: 48px;
+  min-height: 48px;
+  padding: 0 12px;
+  border-radius: var(--r-full);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--md-on-surface-variant);
+  transition: background-color var(--dur-fast), color var(--dur-fast);
+}
+.rail-util-btn:hover { background: var(--state-hover); color: var(--md-on-surface); }
+.storage-mini-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--md-primary);
+  flex-shrink: 0;
+}
+
+/* ================= Mobile Top App Bar (Clean Google M3 · Plan A) ================= */
+.mobile-topbar {
+  display: none;
+  position: sticky;
+  top: 0;
+  z-index: 40;
+  background: var(--md-surface-container-low);
+  padding-top: env(safe-area-inset-top);
+}
+.mobile-topbar-in {
+  height: var(--topbar-h);
+  padding: 0 calc(8px + env(safe-area-inset-right)) 0 calc(12px + env(safe-area-inset-left));
+  display: flex;
+  align-items: center;
+  gap: 2px;
+}
+.mobile-brand-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 48px;
+  padding: 0 10px 0 4px;
+  border-radius: var(--r-full);
+  margin-right: auto;
+  user-select: none;
+}
+.mobile-brand-btn:active { background: var(--state-pressed); }
+.mobile-brand-btn .brand-mark { width: 30px; height: 30px; border-radius: 9px; }
+.mobile-brand-title {
+  font-size: 17px;
+  font-weight: 600;
+  letter-spacing: -0.015em;
+  color: var(--md-on-surface);
+  white-space: nowrap;
+}
+
+/* ================= Mobile Live Status Cockpit (Collapsible Single-Row Hero) ================= */
+.mobile-cockpit-wrap {
+  display: none;
+  padding: 4px calc(16px + env(safe-area-inset-right)) 10px calc(16px + env(safe-area-inset-left));
+  background: var(--md-surface-container-low);
+}
+.mobile-cockpit {
+  width: 100%;
+  max-width: 100%;
+  background: var(--md-surface);
+  border: 1px solid var(--md-outline-variant);
+  border-radius: var(--r-lg);
+  overflow: hidden;
+  box-shadow: var(--elev-1);
+}
+.cockpit-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 10px 8px 12px;
+  min-height: 60px;
+  max-width: 100%;
+  overflow: hidden;
+}
+.cockpit-summary-btn {
+  flex: 1 1 0;
+  min-width: 0;
+  min-height: 48px;
+  overflow: hidden;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  text-align: left;
+  border-radius: var(--r-sm);
+  padding: 2px 2px 2px 0;
+}
+.cockpit-metrics { min-width: 0; flex: 1 1 0; overflow: hidden; }
+.cockpit-speed-line {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  min-width: 0;
+}
+.cockpit-speed {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  font-size: 17px;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+  color: var(--md-on-surface);
+  line-height: 1.2;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.cockpit-sub {
+  font-size: 11.5px;
+  color: var(--md-on-surface-muted);
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  margin-top: 2px;
+  min-width: 0;
+  max-width: 100%;
+  white-space: nowrap;
+  overflow: hidden;
+}
+#mobStateText {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+#mobWorkers {
+  flex-shrink: 0;
+}
+/* Compact concurrency indicator dots (e.g. 3/5 active dots) */
+.cockpit-dots {
+  display: inline-flex;
+  align-items: center;
+  gap: 2.5px;
+  flex-shrink: 0;
+}
+.cockpit-dot {
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: var(--md-surface-container-highest);
+  transition: background-color var(--dur-fast);
+}
+.cockpit-dot.active { background: var(--md-primary); }
+.cockpit-dot.fetch { background: var(--md-outline); }
+.cockpit-dot.paused { background: var(--md-warning-strong); }
+
+.cockpit-mini-spark {
+  width: 32px;
+  height: 18px;
+  flex-shrink: 0;
+}
+.cockpit-chevron {
+  width: 16px;
+  height: 16px;
+  color: var(--md-on-surface-muted);
+  transition: transform var(--dur-med) var(--ease-standard);
+  flex-shrink: 0;
+}
+.mobile-cockpit.expanded .cockpit-chevron { transform: rotate(180deg); }
+
+.cockpit-pause-btn {
+  min-height: 40px;
+  padding: 0 12px;
+  border-radius: var(--r-full);
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 12.5px;
   font-weight: 600;
   white-space: nowrap;
+  background: var(--md-primary-container);
+  color: var(--md-on-primary-container);
+  flex-shrink: 0;
   position: relative;
-  transition: background-color var(--dur-fast), border-color var(--dur-fast), color var(--dur-fast);
+  transition: background-color var(--dur-fast), color var(--dur-fast);
 }
-.md-btn::after {
-  content: "";
-  position: absolute;
-  inset: -2px 0;
-}
-.md-btn.filled {
+.cockpit-pause-btn::after { content: ""; position: absolute; inset: -4px 0; }
+.cockpit-pause-btn.is-paused {
   background: var(--md-primary);
   color: var(--md-on-primary);
 }
-.md-btn.filled:hover:not(:disabled) { background: var(--md-primary-hover); }
-.md-btn.tonal {
-  background: var(--md-primary-container);
-  color: var(--md-on-primary-container);
+
+/* Collapsible Drawer inside Cockpit */
+.cockpit-drawer {
+  display: grid;
+  grid-template-rows: 0fr;
+  transition: grid-template-rows var(--dur-med) var(--ease-standard);
 }
-.md-btn.tonal:hover:not(:disabled) { filter: brightness(0.96); }
-.md-btn.outlined {
-  border: 1px solid var(--md-outline-variant);
+.mobile-cockpit.expanded .cockpit-drawer { grid-template-rows: 1fr; }
+.cockpit-drawer-in { min-width: 0; overflow: hidden; }
+.cockpit-drawer-body {
+  padding: 12px 14px 14px;
+  border-top: 1px solid var(--md-outline-variant);
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+}
+.cockpit-drawer-body > div { min-width: 0; }
+
+/* Single-line clickable queue summary (Replaces 4-grid KPI cards) */
+.queue-strip {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 6px;
+}
+.qs-item {
+  min-height: 48px;
+  padding: 6px 4px;
+  border-radius: var(--r-sm);
+  background: var(--md-surface-container-low);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 1px;
+  transition: background-color var(--dur-fast);
+}
+.qs-item:active { background: var(--md-surface-container-high); }
+.qs-val {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  font-size: 14px;
+  font-weight: 700;
   color: var(--md-on-surface);
+  line-height: 1.2;
+}
+.qs-val.primary { color: var(--md-primary); }
+.qs-val.warn { color: var(--md-warning); }
+.qs-val.err { color: var(--md-error); }
+.qs-lbl {
+  font-size: 11px;
+  color: var(--md-on-surface-muted);
+}
+
+/* ================= Main Workspace Container ================= */
+.workspace-wrap {
+  flex: 1;
+  min-width: 0;
+  padding: var(--sp-4) var(--sp-5) var(--sp-6) 6px;
+  display: flex;
+  flex-direction: column;
+}
+.workspace-sheet {
+  flex: 1;
   background: var(--md-surface);
+  border: 1px solid var(--md-outline-variant);
+  border-radius: var(--r-xl);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  min-height: calc(100vh - 36px);
 }
-.md-btn.outlined:hover:not(:disabled) { background: var(--state-hover); border-color: var(--md-outline); }
-.md-btn.text { color: var(--md-primary); padding: 0 12px; }
-.md-btn.text:hover:not(:disabled) { background: var(--state-hover); }
-.md-btn.danger {
-  background: var(--md-error);
-  color: var(--md-on-error);
+
+/* Tablet Telemetry Bar (768px - 1023px) */
+.tablet-telemetry {
+  display: none;
+  align-items: center;
+  gap: 12px;
+  padding: 10px 20px;
+  background: var(--md-surface-container-low);
+  border-bottom: 1px solid var(--md-outline-variant);
+  font-size: 13px;
 }
-.md-btn.danger:hover:not(:disabled) { filter: brightness(1.07); }
-.md-btn.danger-tonal {
+
+/* Workspace Header */
+.ws-header {
+  padding: var(--sp-5) var(--sp-6) var(--sp-4);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-4);
+  flex-wrap: wrap;
+}
+.ws-title-group { min-width: 0; }
+.ws-title {
+  font-size: 22px;
+  font-weight: 600;
+  letter-spacing: -0.02em;
+  line-height: 1.25;
+  color: var(--md-on-surface);
+}
+.ws-subtitle {
+  margin-top: 3px;
+  font-size: 13px;
+  color: var(--md-on-surface-muted);
+}
+.ws-header-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+/* ================= Alert Banners (Silent Throttle & FloodWait) ================= */
+.banners-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 0 var(--sp-6) var(--sp-4);
+}
+.md-banner {
+  position: relative;
+  overflow: hidden;
+  border-radius: var(--r-md);
+  padding: 12px 16px;
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  border: 1px solid transparent;
+}
+.md-banner.throttle {
+  background: var(--md-warning-container);
+  color: var(--md-on-warning-container);
+  border-color: var(--md-warning-border);
+}
+.md-banner.flood {
   background: var(--md-error-container);
   color: var(--md-on-error-container);
+  border-color: var(--md-error-border);
 }
-.md-btn.danger-tonal:hover:not(:disabled) { filter: brightness(0.96); }
-.md-btn:disabled { opacity: 0.45; cursor: not-allowed; }
-
-/* M3 Icon Button (Strict 44px x 44px touch target) */
-.icon-btn {
-  width: 44px;
-  height: 44px;
-  border-radius: var(--r-full);
-  display: inline-grid;
+.banner-icon {
+  width: 36px;
+  height: 36px;
+  border-radius: var(--r-sm);
+  display: grid;
   place-items: center;
-  color: var(--md-on-surface-variant);
-  transition: background-color var(--dur-fast), color var(--dur-fast);
   flex-shrink: 0;
 }
-.icon-btn:hover { background: var(--state-hover); color: var(--md-on-surface); }
-.icon-btn.primary-tint { color: var(--md-primary); }
-.icon-btn.primary-tint:hover { background: var(--md-primary-container); color: var(--md-on-primary-container); }
-.icon-btn.danger:hover { background: var(--md-error-container); color: var(--md-error); }
+.md-banner.throttle .banner-icon { background: color-mix(in srgb, var(--md-warning) 14%, transparent); color: var(--md-warning); }
+.md-banner.flood .banner-icon { background: color-mix(in srgb, var(--md-error) 14%, transparent); color: var(--md-error); }
+.banner-body { flex: 1; min-width: 0; }
+.banner-title {
+  font-size: 13.5px;
+  font-weight: 600;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.banner-tag {
+  font-size: 11px;
+  font-weight: 600;
+  padding: 1px 8px;
+  border-radius: var(--r-full);
+  background: color-mix(in srgb, currentColor 12%, transparent);
+}
+.banner-sub { font-size: 12.5px; opacity: 0.9; margin-top: 2px; word-break: break-word; }
+.banner-metric { text-align: right; flex-shrink: 0; }
+.banner-metric-label { font-size: 10.5px; font-weight: 600; opacity: 0.78; letter-spacing: 0.03em; }
+.banner-metric-val {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  font-size: 18px;
+  font-weight: 700;
+  line-height: 1.2;
+}
+.md-banner.throttle .banner-metric-val { color: var(--md-warning); }
+.md-banner.flood .banner-metric-val { color: var(--md-error); }
+.banner-progress {
+  position: absolute; left: 0; right: 0; bottom: 0; height: 3px;
+  background: color-mix(in srgb, var(--md-error) 16%, transparent);
+}
+.banner-progress-fill { height: 100%; background: var(--md-error); transition: width 0.85s linear; }
 
-/* M3 Search Bar (Completed Tab) */
+/* ================= M3 Segmented Switcher (4th Tab: Failed + Skipped) ================= */
+.issues-seg-wrap {
+  padding: 0 var(--sp-6) 12px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+.m3-segmented {
+  display: inline-grid;
+  grid-template-columns: 1fr 1fr;
+  border: 1px solid var(--md-outline-variant);
+  border-radius: var(--r-full);
+  overflow: hidden;
+  background: var(--md-surface-container-low);
+}
+.m3-seg-btn {
+  min-height: 40px;
+  padding: 0 20px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  font-size: 13.5px;
+  font-weight: 500;
+  color: var(--md-on-surface-variant);
+  transition: background-color var(--dur-fast), color var(--dur-fast);
+  position: relative;
+}
+.m3-seg-btn::after { content: ""; position: absolute; inset: -4px 0; }
+.m3-seg-btn + .m3-seg-btn { border-left: 1px solid var(--md-outline-variant); }
+.m3-seg-btn.active {
+  background: var(--md-primary-container);
+  color: var(--md-on-primary-container);
+  font-weight: 600;
+}
+.seg-count {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  font-size: 11.5px;
+  font-weight: 600;
+  padding: 1px 7px;
+  border-radius: var(--r-full);
+  background: color-mix(in srgb, currentColor 11%, transparent);
+}
+
+/* ================= Panel Toolbar, Search & Filter Chips ================= */
+.panel-toolbar {
+  padding: 4px var(--sp-6) 10px;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  border-bottom: 1px solid var(--md-outline-variant);
+  flex-wrap: wrap;
+}
+.toolbar-spacer { flex: 1; }
+.toolbar-meta {
+  font-size: 12.5px;
+  color: var(--md-on-surface-muted);
+  white-space: nowrap;
+}
+
 .search-field {
   flex: 1;
   min-width: 220px;
-  max-width: 440px;
+  max-width: 420px;
   height: 44px;
   border-radius: var(--r-full);
   background: var(--md-surface-container-low);
-  border: 1px solid var(--md-outline-variant);
+  border: 1px solid transparent;
   display: flex;
   align-items: center;
-  padding: 0 6px 0 16px;
+  padding: 0 4px 0 16px;
   gap: 10px;
   color: var(--md-on-surface-muted);
   transition: background-color var(--dur-fast), border-color var(--dur-fast), box-shadow var(--dur-fast);
@@ -886,46 +1043,65 @@ a:hover { text-decoration: underline; }
 .search-field:focus-within {
   background: var(--md-surface);
   border-color: var(--md-primary);
-  box-shadow: 0 0 0 3px color-mix(in srgb, var(--md-primary) 16%, transparent);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--md-primary) 14%, transparent);
 }
 .search-field input {
-  flex: 1;
-  min-width: 0;
-  border: 0;
-  outline: 0;
-  background: transparent;
-  font-size: 13.5px;
-  color: var(--md-on-surface);
+  flex: 1; min-width: 0; border: 0; outline: 0; background: transparent;
+  font-size: 13.5px; color: var(--md-on-surface);
 }
 .search-field input::placeholder { color: var(--md-on-surface-muted); }
 .search-clear {
-  width: 36px;
-  height: 36px;
-  border-radius: var(--r-full);
-  display: grid;
-  place-items: center;
-  color: var(--md-on-surface-muted);
+  width: 40px; height: 40px; border-radius: var(--r-full);
+  display: grid; place-items: center; color: var(--md-on-surface-muted);
+  flex-shrink: 0;
 }
 .search-clear:hover { background: var(--md-surface-container-high); color: var(--md-on-surface); }
 
-/* Mobile Quick Controls Row (visible only on mobile in Active tab) */
-.mobile-quick-bar {
-  display: none;
-  padding: 0 16px 12px;
+/* M3 Filter Chips Row (Skipped Reasons) */
+.chip-row {
+  padding: 10px var(--sp-6);
+  display: flex;
+  align-items: center;
   gap: 8px;
+  overflow-x: auto;
+  scrollbar-width: none;
+  border-bottom: 1px solid var(--md-outline-variant);
+}
+.chip-row::-webkit-scrollbar { display: none; }
+.md-chip {
+  min-height: 34px;
+  padding: 0 14px;
+  border-radius: var(--r-xs);
+  border: 1px solid var(--md-outline-variant);
+  background: var(--md-surface);
+  color: var(--md-on-surface-variant);
+  font-size: 12.5px;
+  font-weight: 500;
+  white-space: nowrap;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  position: relative;
+  flex-shrink: 0;
+  transition: background-color var(--dur-fast), border-color var(--dur-fast), color var(--dur-fast);
+}
+.md-chip::after { content: ""; position: absolute; inset: -7px 0; }
+.md-chip:hover { background: var(--state-hover); }
+.md-chip.selected {
+  background: var(--md-primary-container);
+  border-color: transparent;
+  color: var(--md-on-primary-container);
+  font-weight: 600;
 }
 
 /* ================= Task Lists & Rows ================= */
-.task-list {
-  display: flex;
-  flex-direction: column;
-}
+.task-list { display: flex; flex-direction: column; }
 .task-row {
   display: grid;
   grid-template-columns: auto minmax(0, 1fr) auto auto;
   align-items: center;
   gap: 14px;
-  padding: var(--row-py) var(--row-px);
+  padding: 14px var(--sp-6);
   border-bottom: 1px solid var(--md-outline-variant);
   transition: background-color var(--dur-fast) var(--ease-standard);
 }
@@ -933,15 +1109,11 @@ a:hover { text-decoration: underline; }
 .task-row.selected { background: var(--state-selected); }
 
 .task-main { min-width: 0; }
-.task-title-line {
-  display: flex;
-  align-items: flex-start;
-  gap: 8px;
-}
+.task-title-line { display: flex; align-items: flex-start; gap: 8px; min-width: 0; }
 .file-kind-ico {
   margin-top: 2px;
-  width: 20px;
-  height: 20px;
+  width: 22px;
+  height: 22px;
   border-radius: 6px;
   display: grid;
   place-items: center;
@@ -949,45 +1121,41 @@ a:hover { text-decoration: underline; }
   color: var(--md-on-surface-muted);
   flex-shrink: 0;
 }
-.task-row.st-download .file-kind-ico {
-  background: var(--md-primary-container);
-  color: var(--md-primary);
-}
-.task-row.st-done .file-kind-ico {
-  background: var(--md-success-container);
-  color: var(--md-success);
-}
-.task-row.st-err .file-kind-ico {
-  background: var(--md-error-container);
-  color: var(--md-error);
-}
+.task-row.st-download .file-kind-ico { background: var(--md-primary-container); color: var(--md-primary); }
+.task-row.st-done .file-kind-ico { background: var(--md-success-container); color: var(--md-success); }
+.task-row.st-err .file-kind-ico { background: var(--md-error-container); color: var(--md-error); }
+.task-row.st-skip .file-kind-ico { background: var(--md-warning-container); color: var(--md-warning); }
+
+/* Clean 2-line ellipsis truncation for both CJK and long underscore/ASCII filenames */
 .task-title {
+  flex: 1;
+  min-width: 0;
   font-size: 14px;
-  font-weight: 600;
+  font-weight: 500;
   color: var(--md-on-surface);
-  line-height: 1.4;
+  line-height: 1.42;
+  max-height: calc(1.42em * 2);
   overflow: hidden;
+  text-overflow: ellipsis;
   display: -webkit-box;
   -webkit-line-clamp: 2;
+  line-clamp: 2;
   -webkit-box-orient: vertical;
-  word-break: break-word;
+  overflow-wrap: anywhere;
+  word-break: normal;
 }
-
 .task-meta {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 6px 8px;
+  gap: 4px 8px;
   margin-top: 5px;
   font-size: 12px;
   color: var(--md-on-surface-muted);
 }
 .meta-sep { color: var(--md-outline-variant); user-select: none; }
 .meta-chip {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  max-width: 220px;
+  max-width: 200px;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -1007,49 +1175,51 @@ a:hover { text-decoration: underline; }
   align-items: center;
   gap: 5px;
   font-size: 11.5px;
-  font-weight: 650;
-  padding: 1px 9px;
+  font-weight: 600;
+  padding: 1px 8px;
   border-radius: var(--r-full);
   line-height: 1.65;
   white-space: nowrap;
 }
 .st-badge .bdot { width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
 .st-badge.download { background: var(--md-primary-container); color: var(--md-on-primary-container); }
-.st-badge.paused { background: var(--md-warning-container); color: var(--md-warning); }
+.st-badge.paused, .st-badge.warn { background: var(--md-warning-container); color: var(--md-warning); }
 .st-badge.waiting, .st-badge.fetch { background: var(--md-neutral-container); color: var(--md-on-neutral-container); }
 .st-badge.done { background: var(--md-success-container); color: var(--md-success); }
 .st-badge.err { background: var(--md-error-container); color: var(--md-error); }
 
-/* M3 Linear Progress Bar */
-.prog-wrap {
-  margin-top: 10px;
-  display: flex;
-  flex-direction: column;
-  gap: 5px;
-}
-.prog-bar-row {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-}
+/* M3 Linear Progress Track + Fetching Shimmer Placeholder */
+.prog-wrap { margin-top: 10px; display: flex; flex-direction: column; gap: 5px; min-width: 0; max-width: 100%; }
+.prog-bar-row { display: flex; align-items: center; gap: 10px; min-width: 0; }
 .prog-track {
-  flex: 1;
-  height: 6px;
-  border-radius: var(--r-full);
-  background: var(--md-surface-container);
-  overflow: hidden;
+  flex: 1; height: 5px; border-radius: var(--r-full);
+  background: var(--md-surface-container); overflow: hidden;
   position: relative;
 }
-.prog-fill {
-  height: 100%;
-  border-radius: var(--r-full);
-  background: var(--md-primary);
-  transition: width 0.65s var(--ease-standard);
+.prog-track.is-shimmer {
+  height: 6px;
+  background: linear-gradient(
+    90deg,
+    var(--md-surface-container) 0%,
+    color-mix(in srgb, var(--md-primary) 24%, var(--md-surface-container)) 50%,
+    var(--md-surface-container) 100%
+  );
+  background-size: 220% 100%;
+  animation: md-shimmer 1.6s ease-in-out infinite;
 }
-.prog-fill.paused { background: var(--md-warning); }
+@keyframes md-shimmer {
+  0% { background-position: 160% 0; }
+  100% { background-position: -60% 0; }
+}
+.prog-fill {
+  height: 100%; border-radius: var(--r-full);
+  background: var(--md-primary);
+  transition: width 0.55s var(--ease-standard);
+}
+.prog-fill.paused { background: var(--md-warning-strong); }
 .prog-fill.indet {
-  width: 34% !important;
-  background: var(--md-outline);
+  width: 38% !important;
+  background: linear-gradient(90deg, transparent 0%, color-mix(in srgb, var(--md-primary) 72%, transparent) 50%, transparent 100%);
   animation: md-indet 1.4s var(--ease-standard) infinite;
 }
 @keyframes md-indet {
@@ -1060,27 +1230,34 @@ a:hover { text-decoration: underline; }
   font-family: var(--font-mono);
   font-variant-numeric: tabular-nums;
   font-size: 12px;
-  font-weight: 650;
+  font-weight: 600;
   color: var(--md-on-surface-variant);
-  min-width: 46px;
+  min-width: 48px;
   text-align: right;
+  white-space: nowrap;
+}
+.prog-pct.is-fetch {
+  font-family: var(--font-sans);
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--md-on-surface-muted);
 }
 .prog-foot {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 10px;
+  flex-wrap: wrap;
+  gap: 4px 8px;
+  min-width: 0;
+  max-width: 100%;
   font-size: 11.5px;
   color: var(--md-on-surface-muted);
 }
+.js-foot-left { min-width: 0; overflow-wrap: anywhere; }
 .prog-mobile-spd { display: none; }
 
 /* Right Numeric Column (Desktop) */
-.task-nums {
-  text-align: right;
-  min-width: 112px;
-  padding-right: 4px;
-}
+.task-nums { text-align: right; min-width: 112px; padding-right: 6px; flex-shrink: 0; }
 .task-spd {
   font-family: var(--font-mono);
   font-variant-numeric: tabular-nums;
@@ -1089,7 +1266,7 @@ a:hover { text-decoration: underline; }
   color: var(--md-primary);
 }
 .task-spd.paused { color: var(--md-warning); }
-.task-spd.off { color: var(--md-on-surface-muted); font-weight: 500; }
+.task-spd.off { color: var(--md-on-surface-muted); font-weight: 500; font-family: var(--font-sans); font-size: 12.5px; }
 .task-eta {
   margin-top: 2px;
   font-family: var(--font-mono);
@@ -1097,11 +1274,21 @@ a:hover { text-decoration: underline; }
   font-size: 11.5px;
   color: var(--md-on-surface-muted);
 }
+.task-eta.is-fetch { font-family: var(--font-sans); }
+.task-actions { display: flex; align-items: center; gap: 2px; flex-shrink: 0; }
 
-.task-actions {
-  display: flex;
-  align-items: center;
-  gap: 2px;
+/* Pending Queue Index */
+.q-idx {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--md-on-surface-muted);
+  background: var(--md-surface-container);
+  padding: 2px 6px;
+  border-radius: 5px;
+  flex-shrink: 0;
+  margin-top: 2px;
 }
 
 /* Completed Path Strip */
@@ -1111,7 +1298,8 @@ a:hover { text-decoration: underline; }
   align-items: center;
   gap: 6px;
   max-width: 100%;
-  padding: 3px 6px 3px 9px;
+  overflow: hidden;
+  padding: 2px 4px 2px 9px;
   border-radius: var(--r-xs);
   background: var(--md-surface-container-low);
   color: var(--md-on-surface-muted);
@@ -1122,26 +1310,28 @@ a:hover { text-decoration: underline; }
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+  min-width: 0;
 }
 .mini-copy-btn {
-  min-width: 28px;
   min-height: 28px;
-  padding: 0 7px;
-  border-radius: 5px;
-  font-size: 11px;
+  padding: 0 8px;
+  border-radius: 6px;
+  font-size: 11.5px;
   font-weight: 600;
   color: var(--md-primary);
   display: inline-flex;
   align-items: center;
   gap: 4px;
   flex-shrink: 0;
+  position: relative;
 }
+.mini-copy-btn::after { content: ""; position: absolute; inset: -8px -4px; }
 .mini-copy-btn:hover { background: var(--md-primary-container); }
 
 /* Failed Reason & Source Link */
 .fail-reason {
   margin-top: 8px;
-  padding: 8px 11px;
+  padding: 8px 12px;
   border-radius: var(--r-sm);
   background: var(--md-error-container);
   color: var(--md-on-error-container);
@@ -1150,72 +1340,9 @@ a:hover { text-decoration: underline; }
   align-items: flex-start;
   gap: 8px;
   line-height: 1.45;
-  word-break: break-word;
+  overflow-wrap: anywhere;
 }
 .fail-reason svg { margin-top: 2px; color: var(--md-error); }
-.reason-select {
-  min-height: 40px;
-  padding: 0 12px;
-  border-radius: var(--r-full);
-  border: 1px solid var(--md-outline-variant);
-  background: var(--md-surface-container-low);
-  color: var(--md-on-surface);
-  font-size: 13px;
-  cursor: pointer;
-}
-.reason-select:focus {
-  outline: 2px solid var(--md-primary);
-  outline-offset: 1px;
-}
-.dedupe-detail {
-  margin-top: 8px;
-  padding: 9px 12px;
-  border-radius: var(--r-sm);
-  background: var(--md-surface-container-low);
-  border: 1px solid var(--md-outline-variant);
-  font-size: 12px;
-  color: var(--md-on-surface-variant);
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-}
-.dedupe-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
-  gap: 6px 14px;
-}
-.dedupe-col-title {
-  font-size: 11px;
-  font-weight: 700;
-  color: var(--md-on-surface-muted);
-  margin-bottom: 2px;
-}
-.dedupe-kv {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 4px 10px;
-  line-height: 1.45;
-}
-.dedupe-kv span strong {
-  color: var(--md-on-surface);
-  font-weight: 600;
-}
-.force-dl-btn {
-  min-height: 34px;
-  padding: 0 12px;
-  border-radius: var(--r-full);
-  background: var(--md-primary-container);
-  color: var(--md-on-primary-container);
-  font-size: 12px;
-  font-weight: 650;
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  white-space: nowrap;
-  transition: filter var(--dur-fast);
-}
-.force-dl-btn:hover { filter: brightness(0.95); }
-.force-dl-btn:disabled { opacity: 0.5; cursor: not-allowed; }
 .source-link-row {
   margin-top: 6px;
   display: flex;
@@ -1224,32 +1351,92 @@ a:hover { text-decoration: underline; }
   font-size: 12px;
   color: var(--md-on-surface-muted);
   min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
 }
-.source-link-row a {
+.source-link-row a,
+.source-link-row > span {
   font-family: var(--font-mono);
   font-size: 11.5px;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+  min-width: 0;
 }
 
-/* Pending Queue Index Pill */
-.q-idx {
-  font-family: var(--font-mono);
-  font-variant-numeric: tabular-nums;
+/* Skipped Progressive Disclosure (Collapsible Dedupe Details) */
+.dedupe-summary-bar {
+  margin-top: 8px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.dedupe-toggle-btn {
+  min-height: 30px;
+  padding: 0 10px;
+  border-radius: var(--r-xs);
+  background: var(--md-surface-container-low);
+  border: 1px solid var(--md-outline-variant);
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--md-on-surface-variant);
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  position: relative;
+  max-width: 100%;
+}
+.dedupe-toggle-btn::after { content: ""; position: absolute; inset: -8px 0; }
+.dedupe-toggle-btn:hover { background: var(--md-surface-container); }
+.dedupe-toggle-btn svg { transition: transform var(--dur-fast); }
+.dedupe-toggle-btn[aria-expanded="true"] svg { transform: rotate(180deg); }
+
+.dedupe-detail {
+  margin-top: 8px;
+  padding: 10px 12px;
+  border-radius: var(--r-sm);
+  background: var(--md-surface-container-low);
+  border: 1px solid var(--md-outline-variant);
+  font-size: 12px;
+  color: var(--md-on-surface-variant);
+}
+.dedupe-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(210px, 100%), 1fr));
+  gap: 8px 16px;
+}
+.dedupe-col-title {
   font-size: 11px;
-  font-weight: 650;
+  font-weight: 700;
   color: var(--md-on-surface-muted);
-  background: var(--md-surface-container);
-  padding: 1px 6px;
-  border-radius: 5px;
-  flex-shrink: 0;
-  margin-top: 2px;
+  margin-bottom: 3px;
 }
+.dedupe-kv { display: flex; flex-wrap: wrap; gap: 4px 10px; line-height: 1.5; }
+.dedupe-kv span strong { color: var(--md-on-surface); font-weight: 600; word-break: break-word; }
 
-/* List Footer / Infinite Scroll */
+.force-dl-btn {
+  min-height: 36px;
+  padding: 0 12px;
+  border-radius: var(--r-full);
+  background: var(--md-primary-container);
+  color: var(--md-on-primary-container);
+  font-size: 12.5px;
+  font-weight: 600;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  white-space: nowrap;
+  position: relative;
+  transition: filter var(--dur-fast);
+}
+.force-dl-btn::after { content: ""; position: absolute; inset: -6px 0; }
+.force-dl-btn:hover { filter: brightness(0.95); }
+.force-dl-btn:disabled { opacity: 0.5; cursor: not-allowed; }
+
+/* ================= Load More Footer (Progress-Aware) ================= */
 .list-footer {
-  padding: 18px 24px 28px;
+  padding: 20px var(--sp-6) 28px;
   display: flex;
   flex-direction: column;
   align-items: center;
@@ -1257,26 +1444,23 @@ a:hover { text-decoration: underline; }
   font-size: 12.5px;
   color: var(--md-on-surface-muted);
 }
-.spin-row {
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
-  font-size: 12.5px;
-  color: var(--md-on-surface-muted);
+.footer-progress-bar {
+  width: 140px;
+  height: 3px;
+  border-radius: var(--r-full);
+  background: var(--md-surface-container);
+  overflow: hidden;
 }
-.spinner {
-  width: 16px;
-  height: 16px;
-  border-radius: 50%;
-  border: 2px solid var(--md-outline-variant);
-  border-top-color: var(--md-primary);
-  animation: spin 0.75s linear infinite;
+.footer-progress-fill {
+  height: 100%;
+  background: var(--md-primary);
+  border-radius: var(--r-full);
+  transition: width var(--dur-med) var(--ease-standard);
 }
-@keyframes spin { to { transform: rotate(360deg); } }
 
 /* Empty State */
 .empty-state {
-  padding: 72px 24px;
+  padding: 64px 24px;
   text-align: center;
   display: flex;
   flex-direction: column;
@@ -1284,31 +1468,28 @@ a:hover { text-decoration: underline; }
   gap: 10px;
 }
 .empty-ico {
-  width: 56px;
-  height: 56px;
-  border-radius: var(--r-lg);
+  width: 56px; height: 56px; border-radius: var(--r-lg);
   background: var(--md-surface-container-low);
   color: var(--md-on-surface-muted);
-  display: grid;
-  place-items: center;
+  display: grid; place-items: center;
 }
-.empty-state h3 { font-size: 15px; font-weight: 650; color: var(--md-on-surface); }
-.empty-state p { font-size: 13px; color: var(--md-on-surface-muted); max-width: 320px; }
+.empty-state h3 { font-size: 15px; font-weight: 600; color: var(--md-on-surface); }
+.empty-state p { font-size: 13px; color: var(--md-on-surface-muted); max-width: 300px; }
 
 /* ================= Floating Batch Action Bar ================= */
 .batch-bar {
   position: fixed;
   left: 50%;
-  bottom: calc(22px + env(safe-area-inset-bottom));
-  transform: translate(-50%, 16px);
+  bottom: calc(20px + env(safe-area-inset-bottom));
+  transform: translate(-50%, 18px);
   z-index: 55;
   display: flex;
   align-items: center;
   gap: 8px;
   padding: 8px 10px 8px 18px;
   border-radius: var(--r-full);
-  background: var(--md-on-surface);
-  color: var(--md-surface);
+  background: #202124;
+  color: #F8F9FA;
   box-shadow: var(--elev-3);
   opacity: 0;
   pointer-events: none;
@@ -1316,22 +1497,11 @@ a:hover { text-decoration: underline; }
   max-width: calc(100vw - 24px);
   flex-wrap: wrap;
 }
-.batch-bar.show {
-  opacity: 1;
-  pointer-events: auto;
-  transform: translate(-50%, 0);
-}
-.batch-count {
-  font-size: 13px;
-  font-weight: 600;
-  white-space: nowrap;
-  margin-right: 4px;
-}
-.batch-count .num {
-  color: var(--md-primary-container);
-  font-weight: 750;
-}
-html[data-theme="dark"] .batch-count .num { color: var(--md-primary); }
+html[data-theme="dark"] .batch-bar { background: #E3E6EC; color: #1A1D24; }
+.batch-bar.show { opacity: 1; pointer-events: auto; transform: translate(-50%, 0); }
+.batch-count { font-size: 13px; font-weight: 600; white-space: nowrap; margin-right: 4px; }
+.batch-count .num { color: #A8C7FA; font-weight: 700; }
+html[data-theme="dark"] .batch-count .num { color: #0B57D0; }
 .batch-btn {
   min-height: 38px;
   padding: 0 14px;
@@ -1340,39 +1510,31 @@ html[data-theme="dark"] .batch-count .num { color: var(--md-primary); }
   align-items: center;
   gap: 6px;
   font-size: 12.5px;
-  font-weight: 650;
-  color: var(--md-surface);
+  font-weight: 600;
+  color: inherit;
   background: rgba(255, 255, 255, 0.14);
   white-space: nowrap;
 }
-html[data-theme="dark"] .batch-btn { background: rgba(0, 0, 0, 0.16); }
+html[data-theme="dark"] .batch-btn { background: rgba(0, 0, 0, 0.12); }
 .batch-btn:hover { background: rgba(255, 255, 255, 0.24); }
-html[data-theme="dark"] .batch-btn:hover { background: rgba(0, 0, 0, 0.28); }
-.batch-btn.primary {
-  background: var(--md-primary);
-  color: var(--md-on-primary);
-}
-.batch-btn.danger {
-  background: var(--md-error);
-  color: var(--md-on-error);
-}
+html[data-theme="dark"] .batch-btn:hover { background: rgba(0, 0, 0, 0.2); }
+.batch-btn.primary { background: var(--md-primary); color: var(--md-on-primary); }
+.batch-btn.danger { background: var(--md-error); color: var(--md-on-error); }
 
-/* ================= M3 Bottom Navigation Bar (Mobile) ================= */
+/* ================= Mobile Bottom Navigation Bar (4 Balanced Destinations) ================= */
 .bottom-nav {
   display: none;
   position: fixed;
-  left: 0;
-  right: 0;
-  bottom: 0;
+  left: 0; right: 0; bottom: 0;
   z-index: 45;
   background: var(--md-surface-container-low);
   border-top: 1px solid var(--md-outline-variant);
-  padding: 6px 6px calc(8px + env(safe-area-inset-bottom));
+  padding: 6px calc(8px + env(safe-area-inset-right)) calc(8px + env(safe-area-inset-bottom)) calc(8px + env(safe-area-inset-left));
 }
 .bottom-nav-in {
   display: grid;
-  grid-template-columns: repeat(5, 1fr);
-  gap: 2px;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 4px;
 }
 .bn-item {
   min-height: 56px;
@@ -1382,12 +1544,12 @@ html[data-theme="dark"] .batch-btn:hover { background: rgba(0, 0, 0, 0.28); }
   justify-content: center;
   gap: 4px;
   color: var(--md-on-surface-variant);
-  font-size: 11px;
-  font-weight: 550;
+  font-size: 11.5px;
+  font-weight: 500;
   position: relative;
 }
 .bn-pill {
-  width: 60px;
+  width: 64px;
   height: 32px;
   border-radius: var(--r-full);
   display: grid;
@@ -1395,34 +1557,29 @@ html[data-theme="dark"] .batch-btn:hover { background: rgba(0, 0, 0, 0.28); }
   position: relative;
   transition: background-color var(--dur-fast) var(--ease-standard), color var(--dur-fast);
 }
-.bn-item.active {
-  color: var(--md-on-surface);
-  font-weight: 700;
-}
-.bn-item.active .bn-pill {
-  background: var(--md-primary-container);
-  color: var(--md-on-primary-container);
-}
+.bn-item.active { color: var(--md-on-surface); font-weight: 600; }
+.bn-item.active .bn-pill { background: var(--md-primary-container); color: var(--md-on-primary-container); }
 .bn-badge {
   position: absolute;
-  top: 1px;
+  top: -1px;
   right: 6px;
   font-family: var(--font-mono);
   font-variant-numeric: tabular-nums;
-  font-size: 9.5px;
-  font-weight: 750;
+  font-size: 10px;
+  font-weight: 700;
   line-height: 1;
   padding: 2px 5px;
   border-radius: var(--r-full);
   background: var(--md-primary);
   color: var(--md-on-primary);
+  box-shadow: 0 0 0 2px var(--md-surface-container-low);
 }
-.bn-badge.warn { background: var(--md-warning); color: #FFFFFF; }
+.bn-badge.warn { background: var(--md-warning-strong); color: #FFFFFF; }
 .bn-badge.err { background: var(--md-error); color: var(--md-on-error); }
 .bn-badge:empty { display: none; }
 
-/* ================= M3 Dialog Modal ================= */
-.modal-scrim {
+/* ================= Modals & System/About Bottom Sheet ================= */
+.modal-scrim, .sheet-scrim {
   position: fixed;
   inset: 0;
   z-index: 90;
@@ -1432,153 +1589,140 @@ html[data-theme="dark"] .batch-btn:hover { background: rgba(0, 0, 0, 0.28); }
   justify-content: center;
   padding: 20px;
 }
-.modal-scrim.open { display: flex; }
+.modal-scrim.open, .sheet-scrim.open { display: flex; }
+
 .md-dialog {
   width: 100%;
-  max-width: 440px;
+  max-width: 460px;
+  max-height: min(88vh, 720px);
+  overflow-y: auto;
   background: var(--md-surface);
   border: 1px solid var(--md-outline-variant);
   border-radius: var(--r-xl);
   box-shadow: var(--elev-3);
-  padding: 24px;
+  padding: var(--sp-6);
   animation: pop-in var(--dur-fast) var(--ease-decel);
 }
 @keyframes pop-in {
   from { opacity: 0; transform: translateY(8px) scale(0.98); }
   to { opacity: 1; transform: none; }
 }
-.dialog-title { font-size: 18px; font-weight: 700; color: var(--md-on-surface); }
+.dialog-title { font-size: 18px; font-weight: 600; color: var(--md-on-surface); }
 .dialog-sub { font-size: 13px; color: var(--md-on-surface-muted); margin-top: 4px; }
 .dialog-file-box {
-  margin-top: 14px;
-  padding: 12px 14px;
-  border-radius: var(--r-md);
-  background: var(--md-surface-container-low);
-  border: 1px solid var(--md-outline-variant);
+  margin-top: 14px; padding: 12px 14px; border-radius: var(--r-md);
+  background: var(--md-surface-container-low); border: 1px solid var(--md-outline-variant);
 }
 .dialog-file-name { font-size: 13.5px; font-weight: 600; word-break: break-word; }
-.dialog-file-path {
-  margin-top: 4px;
-  font-family: var(--font-mono);
-  font-size: 11.5px;
-  color: var(--md-on-surface-muted);
-  word-break: break-all;
-}
+.dialog-file-path { margin-top: 4px; font-family: var(--font-mono); font-size: 11.5px; color: var(--md-on-surface-muted); word-break: break-all; }
 .dialog-callout {
-  margin-top: 12px;
-  padding: 10px 12px;
-  border-radius: var(--r-sm);
-  font-size: 12.5px;
-  display: flex;
-  align-items: flex-start;
-  gap: 8px;
+  margin-top: 12px; padding: 10px 12px; border-radius: var(--r-sm);
+  font-size: 12.5px; display: flex; align-items: flex-start; gap: 8px;
 }
-.dialog-callout.warn {
-  background: var(--md-warning-container);
-  color: var(--md-on-warning-container);
-  border: 1px solid var(--md-warning-border);
-}
-.dialog-callout.info {
-  background: var(--md-surface-container-low);
-  color: var(--md-on-surface-variant);
-  border: 1px solid var(--md-outline-variant);
-}
+.dialog-callout.warn { background: var(--md-warning-container); color: var(--md-on-warning-container); border: 1px solid var(--md-warning-border); }
+.dialog-callout.info { background: var(--md-surface-container-low); color: var(--md-on-surface-variant); border: 1px solid var(--md-outline-variant); }
 .dialog-check-opt {
-  margin-top: 12px;
-  padding: 6px 10px;
-  border-radius: var(--r-sm);
+  margin-top: 12px; padding: 4px 12px; border-radius: var(--r-sm);
   border: 1px solid var(--md-outline-variant);
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  min-height: 46px;
-  cursor: pointer;
-  font-size: 13.5px;
-  font-weight: 550;
+  display: flex; align-items: center; gap: 10px; min-height: 48px;
+  cursor: pointer; font-size: 13.5px; font-weight: 500;
 }
 .dialog-check-opt:hover { background: var(--state-hover); }
-.dialog-actions {
-  margin-top: 22px;
-  display: flex;
-  justify-content: flex-end;
-  gap: 8px;
-}
+.dialog-actions { margin-top: 20px; display: flex; justify-content: flex-end; gap: 8px; }
 
-/* ================= Mobile / Tablet Settings Bottom Sheet ================= */
-.sheet-scrim {
-  position: fixed;
-  inset: 0;
-  z-index: 85;
-  background: var(--scrim);
-  display: none;
-  align-items: flex-end;
-  justify-content: center;
-}
-.sheet-scrim.open { display: flex; }
-.md-sheet {
+/* System / About Sheet (Centered Modal on Desktop, Bottom Sheet on Mobile) */
+.system-sheet {
   width: 100%;
-  max-width: 520px;
+  max-width: 500px;
+  max-height: 88vh;
+  overflow-y: auto;
   background: var(--md-surface);
-  border-radius: var(--r-xl) var(--r-xl) 0 0;
-  padding: 12px 20px calc(22px + env(safe-area-inset-bottom));
+  border: 1px solid var(--md-outline-variant);
+  border-radius: var(--r-xl);
+  padding: 20px 24px 24px;
   box-shadow: var(--elev-3);
-  animation: sheet-up var(--dur-med) var(--ease-decel);
-}
-@keyframes sheet-up {
-  from { transform: translateY(100%); }
-  to { transform: translateY(0); }
+  animation: pop-in var(--dur-med) var(--ease-decel);
 }
 .sheet-handle {
-  width: 36px;
-  height: 4px;
-  border-radius: var(--r-full);
-  background: var(--md-outline-variant);
-  margin: 0 auto 14px;
+  display: none;
+  width: 36px; height: 4px; border-radius: var(--r-full);
+  background: var(--md-outline-variant); margin: 0 auto 14px;
 }
-.sheet-title {
-  font-size: 16px;
-  font-weight: 700;
-  margin-bottom: 14px;
+.sheet-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 16px;
+}
+.sheet-head-brand { display: flex; align-items: center; gap: 12px; }
+.sheet-title { font-size: 17px; font-weight: 600; color: var(--md-on-surface); }
+.sheet-subtitle { font-size: 12px; color: var(--md-on-surface-muted); }
+
+.sheet-section { margin-bottom: 16px; }
+.sheet-label {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--md-on-surface-muted);
+  margin-bottom: 8px;
   display: flex;
   align-items: center;
   justify-content: space-between;
 }
-.sheet-section { margin-bottom: 16px; }
-.sheet-label {
-  font-size: 12px;
-  font-weight: 650;
-  color: var(--md-on-surface-muted);
-  margin-bottom: 8px;
+.meta-kv-card {
+  background: var(--md-surface-container-low);
+  border: 1px solid var(--md-outline-variant);
+  border-radius: var(--r-md);
+  padding: 4px 14px;
 }
-.seg-pair {
+.meta-kv-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  min-height: 44px;
+  font-size: 13px;
+}
+.meta-kv-row + .meta-kv-row { border-top: 1px solid var(--md-outline-variant); }
+.meta-kv-k { color: var(--md-on-surface-muted); }
+.meta-kv-v {
+  font-weight: 600;
+  color: var(--md-on-surface);
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.seg-group {
   display: grid;
-  grid-template-columns: 1fr 1fr;
+  grid-template-columns: repeat(2, 1fr);
   gap: 6px;
   background: var(--md-surface-container-low);
   padding: 4px;
   border-radius: var(--r-md);
 }
-.seg-pair button {
+.seg-group button {
   min-height: 40px;
+  padding: 0 8px;
   border-radius: var(--r-sm);
-  font-size: 13px;
-  font-weight: 600;
+  font-size: 12.5px;
+  font-weight: 500;
   color: var(--md-on-surface-variant);
+  transition: background-color var(--dur-fast), color var(--dur-fast);
 }
-.seg-pair button.on {
+.seg-group button.on {
   background: var(--md-surface);
   color: var(--md-primary);
+  font-weight: 600;
   box-shadow: var(--elev-1);
 }
 
-/* ================= M3 Snackbar / Toast ================= */
+/* ================= M3 Snackbar ================= */
 .snackbar {
   position: fixed;
   right: 24px;
   bottom: 24px;
   z-index: 100;
   min-height: 48px;
-  max-width: min(92vw, 420px);
+  max-width: min(92vw, 400px);
   padding: 10px 16px;
   border-radius: var(--r-sm);
   background: #202124;
@@ -1594,15 +1738,8 @@ html[data-theme="dark"] .batch-btn:hover { background: rgba(0, 0, 0, 0.28); }
   transform: translateY(10px);
   transition: opacity var(--dur-fast), transform var(--dur-med) var(--ease-decel);
 }
-html[data-theme="dark"] .snackbar {
-  background: #E3E6EC;
-  color: #1A1D24;
-}
-.snackbar.show {
-  opacity: 1;
-  pointer-events: auto;
-  transform: none;
-}
+html[data-theme="dark"] .snackbar { background: #E3E6EC; color: #1A1D24; }
+.snackbar.show { opacity: 1; pointer-events: auto; transform: none; }
 .snackbar .sn-ico { color: #81C995; }
 .snackbar.err .sn-ico { color: #F28B82; }
 .snackbar.info .sn-ico { color: #8AB4F8; }
@@ -1610,16 +1747,25 @@ html[data-theme="dark"] .snackbar .sn-ico { color: #146C2E; }
 html[data-theme="dark"] .snackbar.err .sn-ico { color: #B3261E; }
 html[data-theme="dark"] .snackbar.info .sn-ico { color: #0B57D0; }
 
+/* ================= Spinner ================= */
+.spin-row { display: inline-flex; align-items: center; gap: 8px; font-size: 13px; color: var(--md-on-surface-muted); }
+.spinner {
+  width: 16px; height: 16px; border-radius: 50%;
+  border: 2px solid var(--md-outline-variant); border-top-color: var(--md-primary);
+  animation: spin 0.75s linear infinite;
+}
+@keyframes spin { to { transform: rotate(360deg); } }
+
 /* ================= Responsive Breakpoints ================= */
-/* Tablet (768px - 1023px): Compact Rail */
+/* Tablet (768px - 1023px): M3 Navigation Rail */
 @media (max-width: 1023px) and (min-width: 768px) {
-  :root { --rail-w: 88px; }
-  .nav-rail {
+  .nav-drawer {
+    width: var(--rail-w);
     padding: 14px 8px;
     align-items: center;
   }
   .brand-text, .global-fab span, .telemetry-card { display: none; }
-  .brand-row { padding: 4px; }
+  .brand-btn { width: 48px; padding: 6px; justify-content: center; }
   .global-fab { width: 52px; padding: 0; border-radius: var(--r-md); }
   .nav-list { width: 100%; align-items: center; gap: 6px; }
   .nav-item {
@@ -1632,77 +1778,134 @@ html[data-theme="dark"] .snackbar.info .sn-ico { color: #0B57D0; }
   }
   .nav-item .nav-label { flex: 0; text-align: center; }
   .nav-badge {
-    position: absolute;
-    top: 3px;
-    right: 6px;
-    min-width: 18px;
-    height: 17px;
-    font-size: 10px;
-    padding: 0 4px;
+    position: absolute; top: 3px; right: 4px;
+    min-width: 18px; height: 17px; font-size: 10px; padding: 0 4px;
   }
-  .rail-footer {
-    margin-top: auto;
-    flex-direction: column;
-  }
-  .rail-util-btn span { display: none; }
+  .rail-footer { margin-top: auto; flex-direction: column; }
+  .rail-util-btn span:not(.storage-mini-dot) { display: none; }
   .tablet-telemetry { display: flex; }
   .workspace-wrap { padding: 12px 14px 20px 4px; }
 }
 
-/* Mobile (< 768px): Top Bar + Bottom Nav + Sheet */
+/* Mobile (< 768px): Clean Top App Bar + Collapsible Live Cockpit + 4-Tab Bottom Nav */
 @media (max-width: 767px) {
   .app-shell { display: block; }
-  .nav-rail, .tablet-telemetry { display: none !important; }
+  .nav-drawer, .tablet-telemetry { display: none !important; }
   .mobile-topbar { display: block; }
+  .mobile-cockpit-wrap { display: block; }
   .bottom-nav { display: block; }
   .workspace-wrap { padding: 0; }
   .workspace-sheet {
-    border-radius: 0;
+    border-radius: var(--r-xl) var(--r-xl) 0 0;
     border: 0;
-    min-height: calc(100vh - 58px);
+    border-top: 1px solid var(--md-outline-variant);
+    min-height: calc(100vh - 134px);
     padding-bottom: calc(96px + env(safe-area-inset-bottom));
   }
-  .ws-header { padding: 16px 16px 10px; }
-  .ws-title { font-size: 19px; }
-  .mobile-quick-bar { display: flex; }
-  .banners-stack { padding: 0 14px 12px; }
-  .md-banner { padding: 11px 12px; gap: 10px; flex-wrap: wrap; }
+  .ws-header {
+    padding: 14px calc(16px + env(safe-area-inset-right)) 6px calc(16px + env(safe-area-inset-left));
+    gap: 8px;
+  }
+  .ws-title { font-size: 18px; }
+  .ws-subtitle { font-size: 12px; }
+  .banners-stack {
+    padding: 4px calc(16px + env(safe-area-inset-right)) 10px calc(16px + env(safe-area-inset-left));
+  }
+  .md-banner { padding: 10px 12px; gap: 10px; }
   .banner-icon { width: 32px; height: 32px; }
   .banner-metric-val { font-size: 16px; }
-  .panel-toolbar { padding: 6px 14px 10px; gap: 8px; }
-  .search-field { order: -1; max-width: none; min-width: 0; flex-basis: 100%; margin-bottom: 2px; }
+  .issues-seg-wrap {
+    padding: 4px calc(16px + env(safe-area-inset-right)) 10px calc(16px + env(safe-area-inset-left));
+  }
+  .m3-segmented { width: 100%; }
+  .panel-toolbar {
+    padding: 4px calc(16px + env(safe-area-inset-right)) 8px calc(16px + env(safe-area-inset-left));
+    gap: 8px;
+  }
+  .search-field { order: -1; max-width: none; min-width: 0; flex-basis: 100%; }
+  .chip-row {
+    padding: 8px calc(16px + env(safe-area-inset-right)) 8px calc(16px + env(safe-area-inset-left));
+  }
+  /* Safe right padding on mobile task rows — never clip speed/ETA or action icons against screen edge */
   .task-row {
     grid-template-columns: auto minmax(0, 1fr) auto;
-    gap: 8px;
-    padding: 13px 10px 13px 12px;
+    gap: 6px 6px;
+    padding: 12px calc(16px + env(safe-area-inset-right)) 12px calc(16px + env(safe-area-inset-left));
     align-items: start;
+    max-width: 100%;
+  }
+  .task-row > .check-hit {
+    margin: -10px -8px -10px -15px;
+  }
+  .meta-chip {
+    max-width: min(180px, 100%);
+  }
+  .prog-pct {
+    min-width: 44px;
   }
   .task-nums { display: none; }
   .prog-mobile-spd {
     display: inline-flex;
     align-items: center;
-    gap: 8px;
+    justify-content: flex-end;
+    flex-wrap: wrap;
+    gap: 2px 6px;
+    max-width: 100%;
+    margin-left: auto;
     font-family: var(--font-mono);
     font-variant-numeric: tabular-nums;
-    font-weight: 650;
+    font-weight: 600;
+    white-space: nowrap;
+  }
+  .prog-mobile-spd .js-mob-spd:empty,
+  .prog-mobile-spd .js-mob-eta:empty {
+    display: none;
   }
   .prog-mobile-spd .spd-live { color: var(--md-primary); }
   .prog-mobile-spd .spd-paused { color: var(--md-warning); }
-  .task-actions { flex-direction: column; gap: 0; margin-top: -4px; }
+  .task-actions {
+    flex-direction: column;
+    gap: 0;
+    margin-top: -6px;
+    margin-right: 0;
+  }
+  .cockpit-bar { gap: 6px; padding: 8px 10px 8px 12px; }
+  .cockpit-summary-btn { gap: 6px; }
+  .cockpit-speed { font-size: 16px; }
+  .cockpit-mini-spark { width: 28px; height: 18px; }
+  .cockpit-pause-btn { padding: 0 11px; }
   .batch-bar {
-    bottom: calc(80px + env(safe-area-inset-bottom));
+    bottom: calc(82px + env(safe-area-inset-bottom));
     padding: 6px 8px 6px 14px;
     gap: 6px;
   }
   .snackbar {
-    left: 14px;
-    right: 14px;
-    bottom: calc(82px + env(safe-area-inset-bottom));
+    left: 12px; right: 12px;
+    bottom: calc(84px + env(safe-area-inset-bottom));
     max-width: none;
+  }
+  /* System sheet anchors to bottom on mobile */
+  .sheet-scrim { align-items: flex-end; padding: 0; }
+  .system-sheet {
+    border-radius: var(--r-xl) var(--r-xl) 0 0;
+    border-bottom: 0;
+    padding: 12px 18px calc(22px + env(safe-area-inset-bottom));
+    animation: sheet-up var(--dur-med) var(--ease-decel);
+  }
+  .sheet-handle { display: block; }
+  @keyframes sheet-up {
+    from { transform: translateY(100%); }
+    to { transform: translateY(0); }
   }
 }
 
-/* Reduced Motion Accessibility */
+@media (max-width: 365px) {
+  .cockpit-mini-spark { display: none; }
+}
+@media (max-width: 330px) {
+  .cockpit-dots { display: none; }
+}
+
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after {
     animation-duration: 0.01ms !important;
@@ -1715,48 +1918,133 @@ html[data-theme="dark"] .snackbar.info .sn-ico { color: #0B57D0; }
 </head>
 <body>
 
-<!-- ================= Mobile Top App Bar ================= -->
+<!-- ================= Mobile Top App Bar (Clean Google M3 · Plan A: Zero Version/Storage Pills) ================= -->
 <header class="mobile-topbar">
   <div class="mobile-topbar-in">
-    <div class="mobile-brand">
-      <div class="brand-mark" aria-hidden="true">
-        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M12 4v11"/><path d="M7 10.5L12 15.5l5-5"/><path d="M5 19.5h14"/></svg>
-      </div>
-      <span class="mobile-brand-name">TG Down</span>
-    </div>
-
-    <button class="mobile-stat-pill" id="mobileStatPill" title="点击调整并发数与主题" aria-label="实时速度与并发设置">
-      <span class="status-dot" id="mobStatusDot"></span>
-      <span id="mobSpeed">0.00 B/s</span>
-      <span class="sep">|</span>
-      <span class="wk" id="mobWorkers">0/–</span>
+    <button class="mobile-brand-btn" id="mobBrandBtn" title="点击或长按查看版本与系统信息" aria-label="TG Down 系统与关于">
+      <span class="brand-mark" aria-hidden="true">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M12 4v11"/><path d="M7 10.5L12 15.5l5-5"/><path d="M5 19.5h14"/></svg>
+      </span>
+      <span class="mobile-brand-title">TG Down</span>
     </button>
 
     <button class="icon-btn" id="mobThemeBtn" aria-label="切换浅色或深色主题" title="切换主题">
       <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path class="theme-icon-path" d="M21 12.8A9 9 0 1111.2 3 7 7 0 0021 12.8z"/></svg>
     </button>
-    <button class="icon-btn" id="mobSheetBtn" aria-label="下载设置与并发数" title="下载设置">
+    <button class="icon-btn" id="mobSheetBtn" aria-label="调度设置与关于" title="调度设置与关于">
       <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M4 21v-7M4 10V3M12 21v-9M12 8V3M20 21v-5M20 12V3M1 14h6M9 8h6M17 16h6"/></svg>
     </button>
   </div>
 </header>
 
-<div class="app-shell">
-  <!-- ================= Left Navigation Rail (Desktop & Tablet) ================= -->
-  <aside class="nav-rail" aria-label="主导航与控制台">
-    <div class="brand-row">
-      <div class="brand-mark" aria-hidden="true">
-        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M12 4v11"/><path d="M7 10.5L12 15.5l5-5"/><path d="M5 19.5h14"/></svg>
-      </div>
-      <div class="brand-text">
-        <div class="brand-title">
-          TG Down
-          <span class="version-pill" id="versionChip" hidden></span>
-          <span class="version-pill storage-pill" id="storageChip" hidden title="当前存储后端"></span>
+<!-- ================= Mobile Glanceable Live Cockpit (Collapsible) ================= -->
+<div class="mobile-cockpit-wrap">
+  <section class="mobile-cockpit" id="mobileCockpit" aria-label="全局下载状态与并发调度">
+    <div class="cockpit-bar">
+      <button class="cockpit-summary-btn" id="cockpitToggle" aria-expanded="false" aria-controls="cockpitDrawer">
+        <span class="status-dot" id="mobStatusDot"></span>
+        <div class="cockpit-metrics">
+          <div class="cockpit-speed-line">
+            <span class="cockpit-speed" id="mobSpeed">0.00 B/s</span>
+          </div>
+          <div class="cockpit-sub">
+            <span id="mobStateText">同步中</span>
+            <span>·</span>
+            <span class="cockpit-dots" id="mobConcDots" aria-hidden="true"></span>
+            <span class="num" id="mobWorkers">0/–</span>
+          </div>
         </div>
-        <div class="brand-sub">Telegram 批量下载器</div>
+        <svg class="cockpit-mini-spark" viewBox="0 0 44 20" preserveAspectRatio="none" aria-hidden="true">
+          <path id="mobMiniSparkLine" d="" fill="none" stroke="var(--md-primary)" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+        </svg>
+        <svg class="cockpit-chevron" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 9l6 6 6-6"/></svg>
+      </button>
+
+      <button class="cockpit-pause-btn" id="mobGlobalPause" aria-live="polite">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor"><path d="M6 5h4v14H6zM14 5h4v14h-4z"/></svg>
+        <span>全部暂停</span>
+      </button>
+    </div>
+
+    <div class="cockpit-drawer" id="cockpitDrawer">
+      <div class="cockpit-drawer-in">
+        <div class="cockpit-drawer-body">
+          <!-- Expanded Speed Curve -->
+          <div>
+            <div class="worker-head" style="margin-bottom:6px">
+              <span class="wk-label">近 24 秒全局速率曲线</span>
+              <span class="wk-label num" id="mobPeakSpeed">峰值 0.00 B/s</span>
+            </div>
+            <div class="sparkline-wrap" aria-hidden="true">
+              <svg class="sparkline-svg" viewBox="0 0 220 32" preserveAspectRatio="none">
+                <defs>
+                  <linearGradient id="mobSparkGrad" x1="0" y1="0" x2="0" y2="1">
+                    <stop offset="0%" stop-color="var(--md-primary)" stop-opacity="0.28"/>
+                    <stop offset="100%" stop-color="var(--md-primary)" stop-opacity="0.01"/>
+                  </linearGradient>
+                </defs>
+                <path id="mobSparkArea" d="" fill="url(#mobSparkGrad)"/>
+                <path id="mobSparkLine" d="" fill="none" stroke="var(--md-primary)" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+              </svg>
+            </div>
+          </div>
+
+          <!-- Expanded Worker Slots & 1-6 Concurrency -->
+          <div>
+            <div class="worker-head">
+              <span class="wk-label">活跃 Worker / 并发上限（1–6 即时生效）</span>
+              <span class="wk-val" id="mobDrawerWorkers">0<span>/–</span></span>
+            </div>
+            <div class="worker-slots" id="mobWorkerSlots" aria-hidden="true"></div>
+            <div class="concurrency-group" role="group" aria-label="移动端并发上限">
+              <button class="conc-btn" data-n="1" aria-label="并发 1" aria-pressed="false"></button>
+              <button class="conc-btn" data-n="2" aria-label="并发 2" aria-pressed="false"></button>
+              <button class="conc-btn" data-n="3" aria-label="并发 3" aria-pressed="false"></button>
+              <button class="conc-btn" data-n="4" aria-label="并发 4" aria-pressed="false"></button>
+              <button class="conc-btn" data-n="5" aria-label="并发 5" aria-pressed="false"></button>
+              <button class="conc-btn" data-n="6" aria-label="并发 6" aria-pressed="false"></button>
+            </div>
+          </div>
+
+          <!-- Compact 1-Row Queue Summary -->
+          <div class="queue-strip" role="group" aria-label="队列统计快捷跳转">
+            <button class="qs-item" data-jump-tab="active">
+              <span class="qs-val primary" id="qsActive">0</span>
+              <span class="qs-lbl">下载中</span>
+            </button>
+            <button class="qs-item" data-jump-tab="pending">
+              <span class="qs-val warn" id="qsPending">0</span>
+              <span class="qs-lbl">待下载</span>
+            </button>
+            <button class="qs-item" data-jump-tab="completed">
+              <span class="qs-val" id="qsCompleted">0</span>
+              <span class="qs-lbl">已完成</span>
+            </button>
+            <button class="qs-item" data-jump-tab="issues">
+              <span class="qs-val err" id="qsIssues">0</span>
+              <span class="qs-lbl">失败/跳过</span>
+            </button>
+          </div>
+        </div>
       </div>
     </div>
+  </section>
+</div>
+
+<div class="app-shell">
+  <!-- ================= Left Navigation Drawer (Desktop) / Rail (Tablet) ================= -->
+  <aside class="nav-drawer" aria-label="主导航与实时控制台">
+    <button class="brand-btn" id="deskBrandBtn" title="点击或长按查看版本、存储与系统详情" aria-label="TG Down 系统与关于">
+      <span class="brand-mark" aria-hidden="true">
+        <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M12 4v11"/><path d="M7 10.5L12 15.5l5-5"/><path d="M5 19.5h14"/></svg>
+      </span>
+      <div class="brand-text">
+        <div class="brand-name-row">
+          <span class="brand-name">TG Down</span>
+        </div>
+        <div class="brand-sub">Telegram 批量下载控制台</div>
+      </div>
+    </button>
 
     <!-- Global Pause / Resume Extended FAB -->
     <button class="global-fab" id="railGlobalPause" aria-live="polite">
@@ -1764,7 +2052,7 @@ html[data-theme="dark"] .snackbar.info .sn-ico { color: #0B57D0; }
       <span>全部暂停</span>
     </button>
 
-    <!-- 4 Main Navigation Tabs -->
+    <!-- 4 Unified Navigation Destinations -->
     <nav class="nav-list" role="tablist" aria-label="任务队列视图">
       <button class="nav-item active" role="tab" aria-selected="true" data-tab="active">
         <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v12"/><path d="M7 10l5 5 5-5"/><path d="M5 19h14"/></svg>
@@ -1781,19 +2069,14 @@ html[data-theme="dark"] .snackbar.info .sn-ico { color: #0B57D0; }
         <span class="nav-label">已完成</span>
         <span class="nav-badge" id="cntCompleted" hidden></span>
       </button>
-      <button class="nav-item" role="tab" aria-selected="false" data-tab="failed">
+      <button class="nav-item" role="tab" aria-selected="false" data-tab="issues">
         <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 8v4m0 4h.01"/></svg>
-        <span class="nav-label">失败</span>
-        <span class="nav-badge err" id="cntFailed" hidden></span>
-      </button>
-      <button class="nav-item" role="tab" aria-selected="false" data-tab="skipped">
-        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="5 4 15 12 5 20 5 4"/><line x1="19" y1="5" x2="19" y2="19"/></svg>
-        <span class="nav-label">已跳过</span>
-        <span class="nav-badge warn" id="cntSkipped" hidden></span>
+        <span class="nav-label">失败 / 跳过</span>
+        <span class="nav-badge err" id="cntIssues" hidden></span>
       </button>
     </nav>
 
-    <!-- Live Telemetry & Direct Concurrency Control -->
+    <!-- Desktop Live Telemetry & Concurrency Card -->
     <section class="telemetry-card" aria-label="实时速率与并发调度">
       <div class="tele-head">
         <span class="tele-kicker">
@@ -1802,9 +2085,7 @@ html[data-theme="dark"] .snackbar.info .sn-ico { color: #0B57D0; }
         </span>
         <span class="tele-state-tag" id="railStateTag">同步中</span>
       </div>
-      <div class="tele-speed-row">
-        <div class="tele-speed-val" id="totalSpeed">0.00 B/s</div>
-      </div>
+      <div class="tele-speed-val" id="totalSpeed">0.00 B/s</div>
       <div class="sparkline-wrap" aria-hidden="true">
         <svg class="sparkline-svg" viewBox="0 0 220 32" preserveAspectRatio="none">
           <defs>
@@ -1834,15 +2115,18 @@ html[data-theme="dark"] .snackbar.info .sn-ico { color: #0B57D0; }
           <button class="conc-btn" data-n="5" aria-label="并发数 5" aria-pressed="false"></button>
           <button class="conc-btn" data-n="6" aria-label="并发数 6" aria-pressed="false"></button>
         </div>
-        <div class="conc-hint">选择 1–6 即时生效，按选择值精确拉起 worker</div>
       </div>
     </section>
 
-    <!-- Rail Footer Utilities -->
+    <!-- Quiet Rail Footer (Theme + System/About) -->
     <div class="rail-footer">
       <button class="rail-util-btn" id="themeBtn" title="切换浅色/深色主题" aria-label="切换浅色或深色主题">
         <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path class="theme-icon-path" d="M21 12.8A9 9 0 1111.2 3 7 7 0 0021 12.8z"/></svg>
         <span id="themeLabel">深色</span>
+      </button>
+      <button class="rail-util-btn" id="deskSystemBtn" title="版本、存储后端与调度设置" aria-label="系统与关于">
+        <span class="storage-mini-dot" aria-hidden="true"></span>
+        <span>系统与关于</span>
       </button>
     </div>
   </aside>
@@ -1850,14 +2134,14 @@ html[data-theme="dark"] .snackbar.info .sn-ico { color: #0B57D0; }
   <!-- ================= Main Workspace ================= -->
   <div class="workspace-wrap">
     <main class="workspace-sheet">
-      <!-- Tablet Telemetry Bar -->
+      <!-- Tablet Telemetry Strip -->
       <div class="tablet-telemetry">
         <span class="status-dot" id="tabStatusDot"></span>
         <span>总速度 <strong class="num" id="tabSpeed">0.00 B/s</strong></span>
         <span class="meta-sep">·</span>
         <span>Worker <strong class="num" id="tabWorkers">0/–</strong></span>
         <span class="toolbar-spacer"></span>
-        <button class="md-btn outlined" id="tabConcBtn">并发设置</button>
+        <button class="md-btn outlined" id="tabConcBtn">调度与关于</button>
       </div>
 
       <!-- Workspace Header -->
@@ -1869,21 +2153,8 @@ html[data-theme="dark"] .snackbar.info .sn-ico { color: #0B57D0; }
         <div class="ws-header-actions" id="wsHeaderActions"></div>
       </div>
 
-      <!-- Mobile Quick Controls (Active Tab) -->
-      <div class="mobile-quick-bar" id="mobileQuickBar">
-        <button class="md-btn tonal" id="mobGlobalPause" style="flex:1">
-          <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor"><path d="M6 5h4v14H6zM14 5h4v14h-4z"/></svg>
-          <span>全部暂停</span>
-        </button>
-        <button class="md-btn outlined" id="mobConcQuick">
-          <span>并发 <strong class="num" id="mobConcVal">–</strong></span>
-          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M6 9l6 6 6-6"/></svg>
-        </button>
-      </div>
-
-      <!-- Global Telegram Rate-Limit Banners -->
+      <!-- Global Telegram Rate-Limit Banners (FloodWait > Silent Throttle) -->
       <div class="banners-stack" id="bannersStack" aria-live="polite" hidden>
-        <!-- TG Silent Throttle Banner -->
         <div class="md-banner throttle" id="throttleBanner" role="status" hidden>
           <div class="banner-icon" aria-hidden="true">
             <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M13 2L3 14h8l-1 8 11-12h-8l0-8z"/></svg>
@@ -1901,7 +2172,6 @@ html[data-theme="dark"] .snackbar.info .sn-ico { color: #0B57D0; }
           </div>
         </div>
 
-        <!-- TG FloodWait Banner -->
         <div class="md-banner flood" id="floodBanner" role="alert" hidden>
           <div class="banner-icon" aria-hidden="true">
             <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>
@@ -1931,15 +2201,15 @@ html[data-theme="dark"] .snackbar.info .sn-ico { color: #0B57D0; }
             <span>全选</span>
           </label>
           <span class="toolbar-spacer"></span>
-          <span class="toolbar-meta num" id="activeToolbarMeta"></span>
+          <span class="toolbar-meta" id="activeToolbarMeta"></span>
         </div>
         <div class="task-list" id="listActive"></div>
         <div class="empty-state" id="emptyActive" hidden>
           <div class="empty-ico">
-            <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v12"/><path d="M7 10l5 5 5-5"/><path d="M5 19h14"/></svg>
+            <svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v12"/><path d="M7 10l5 5 5-5"/><path d="M5 19h14"/></svg>
           </div>
           <h3>暂无下载任务</h3>
-          <p>任务开始后会在这里显示</p>
+          <p>转发链接或消息给 Bot 后，任务会在此实时显示进度</p>
         </div>
       </section>
 
@@ -1956,10 +2226,10 @@ html[data-theme="dark"] .snackbar.info .sn-ico { color: #0B57D0; }
         <div class="task-list" id="listPending"></div>
         <div class="empty-state" id="emptyPending" hidden>
           <div class="empty-ico">
-            <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>
+            <svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>
           </div>
           <h3>没有待下载任务</h3>
-          <p>转发链接或消息给 bot 即可入队</p>
+          <p>队列已清空，转发链接给 Bot 即可加入下载队列</p>
         </div>
         <div class="list-footer" id="pendingFooter" hidden></div>
       </section>
@@ -1973,7 +2243,7 @@ html[data-theme="dark"] .snackbar.info .sn-ico { color: #0B57D0; }
           </label>
           <div class="search-field">
             <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="M21 21l-4.3-4.3"/></svg>
-            <input type="search" id="completedSearch" placeholder="搜索文件名 / 频道 / task..." autocomplete="off" aria-label="搜索已完成任务">
+            <input type="search" id="completedSearch" placeholder="搜索文件名 / 频道 / task 编号…" autocomplete="off" aria-label="搜索已完成任务">
             <button class="search-clear" id="completedSearchClear" title="清除搜索" aria-label="清除搜索" hidden>
               <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M18 6L6 18M6 6l12 12"/></svg>
             </button>
@@ -1988,79 +2258,96 @@ html[data-theme="dark"] .snackbar.info .sn-ico { color: #0B57D0; }
         <div class="task-list" id="listCompleted"></div>
         <div class="empty-state" id="emptyCompleted" hidden>
           <div class="empty-ico">
-            <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M20 6L9 17l-5-5"/></svg>
+            <svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M20 6L9 17l-5-5"/></svg>
           </div>
           <h3 id="emptyCompletedTitle">暂无已完成任务</h3>
-          <p id="emptyCompletedDesc">完成的下载会在这里显示</p>
+          <p id="emptyCompletedDesc">完成的下载会在这里归档</p>
         </div>
         <div class="list-footer" id="completedFooter" hidden></div>
       </section>
 
-      <!-- ========== PANEL 4: 失败 ========== -->
-      <section data-panel="failed" role="tabpanel" aria-label="失败任务" hidden>
-        <div class="panel-toolbar">
-          <label class="check-hit with-label">
-            <input type="checkbox" class="md-check" id="selAllFailed">
-            <span>全选</span>
-          </label>
-          <span class="toolbar-spacer"></span>
-          <span class="toolbar-meta" id="failedToolbarMeta"></span>
-        </div>
-        <div class="task-list" id="listFailed"></div>
-        <div class="empty-state" id="emptyFailed" hidden>
-          <div class="empty-ico">
-            <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M22 11.08V12a10 10 0 11-5.93-9.14"/><path d="M22 4L12 14.01l-3-3"/></svg>
-          </div>
-          <h3>暂无失败任务</h3>
-          <p>失败的下载会在这里显示</p>
-        </div>
-      </section>
-
-      <!-- ========== PANEL 5: 已跳过 ========== -->
-      <section data-panel="skipped" role="tabpanel" aria-label="已跳过任务" hidden>
-        <div class="panel-toolbar">
-          <label class="check-hit with-label">
-            <input type="checkbox" class="md-check" id="selAllSkipped">
-            <span>全选</span>
-          </label>
-          <div class="search-field">
-            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="M21 21l-4.3-4.3"/></svg>
-            <input type="search" id="skippedSearch" placeholder="搜索文件名 / 频道 / task..." autocomplete="off" aria-label="搜索已跳过任务">
-            <button class="search-clear" id="skippedSearchClear" title="清除搜索" aria-label="清除搜索" hidden>
-              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M18 6L6 18M6 6l12 12"/></svg>
+      <!-- ========== PANEL 4: 失败 + 已跳过（M3 Segmented 双子视图） ========== -->
+      <section data-panel="issues" role="tabpanel" aria-label="失败与已跳过任务" hidden>
+        <div class="issues-seg-wrap">
+          <div class="m3-segmented" role="tablist" aria-label="切换失败或已跳过子视图">
+            <button class="m3-seg-btn active" role="tab" aria-selected="true" data-subtab="failed">
+              <span>失败</span>
+              <span class="seg-count" id="cntFailed">0</span>
+            </button>
+            <button class="m3-seg-btn" role="tab" aria-selected="false" data-subtab="skipped">
+              <span>已跳过</span>
+              <span class="seg-count" id="cntSkipped">0</span>
             </button>
           </div>
-          <select class="reason-select" id="skippedReasonFilter" aria-label="按跳过原因筛选">
-            <option value="">全部原因</option>
-            <option value="duplicate_file">重复文件</option>
-            <option value="duplicate_version">已有更高清版本</option>
-            <option value="duplicate_inflight">重复文件正在下载</option>
-            <option value="file_exists">文件已存在</option>
-            <option value="format_excluded">格式不在下载范围</option>
-            <option value="no_media">消息无媒体</option>
-          </select>
-          <span class="toolbar-spacer"></span>
-          <span class="toolbar-meta" id="skippedToolbarMeta"></span>
-          <button class="md-btn danger-tonal" id="clearSkippedBtn" disabled title="清空已跳过审计记录（不影响去重索引与磁盘文件）">
-            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 6h18M8 6V4a1 1 0 011-1h6a1 1 0 011 1v2m3 0v14a2 2 0 01-2 2H7a2 2 0 01-2-2V6"/></svg>
-            <span>清空跳过记录</span>
-          </button>
         </div>
-        <div class="task-list" id="listSkipped"></div>
-        <div class="empty-state" id="emptySkipped" hidden>
-          <div class="empty-ico">
-            <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><polygon points="5 4 15 12 5 20 5 4"/><line x1="19" y1="5" x2="19" y2="19"/></svg>
+
+        <!-- Sub-view 4A: 失败 -->
+        <div id="subPanelFailed">
+          <div class="panel-toolbar">
+            <label class="check-hit with-label">
+              <input type="checkbox" class="md-check" id="selAllFailed">
+              <span>全选</span>
+            </label>
+            <span class="toolbar-spacer"></span>
+            <span class="toolbar-meta" id="failedToolbarMeta"></span>
           </div>
-          <h3 id="emptySkippedTitle">暂无已跳过任务</h3>
-          <p id="emptySkippedDesc">命中去重或已存在而跳过的任务会在这里显示</p>
+          <div class="task-list" id="listFailed"></div>
+          <div class="empty-state" id="emptyFailed" hidden>
+            <div class="empty-ico">
+              <svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M22 11.08V12a10 10 0 11-5.93-9.14"/><path d="M22 4L12 14.01l-3-3"/></svg>
+            </div>
+            <h3>暂无失败任务</h3>
+            <p>所有下载运行顺畅，异常任务会在此汇总并提供一键重试</p>
+          </div>
         </div>
-        <div class="list-footer" id="skippedFooter" hidden></div>
+
+        <!-- Sub-view 4B: 已跳过 -->
+        <div id="subPanelSkipped" hidden>
+          <div class="panel-toolbar">
+            <label class="check-hit with-label">
+              <input type="checkbox" class="md-check" id="selAllSkipped">
+              <span>全选</span>
+            </label>
+            <div class="search-field">
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="M21 21l-4.3-4.3"/></svg>
+              <input type="search" id="skippedSearch" placeholder="搜索文件名 / 频道 / task 编号…" autocomplete="off" aria-label="搜索已跳过任务">
+              <button class="search-clear" id="skippedSearchClear" title="清除搜索" aria-label="清除搜索" hidden>
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M18 6L6 18M6 6l12 12"/></svg>
+              </button>
+            </div>
+            <span class="toolbar-spacer"></span>
+            <span class="toolbar-meta" id="skippedToolbarMeta"></span>
+            <button class="md-btn danger-tonal" id="clearSkippedBtn" disabled title="清空已跳过审计记录（不影响去重索引与磁盘文件）">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 6h18M8 6V4a1 1 0 011-1h6a1 1 0 011 1v2m3 0v14a2 2 0 01-2 2H7a2 2 0 01-2-2V6"/></svg>
+              <span>清空跳过记录</span>
+            </button>
+          </div>
+          <!-- M3 Filter Chips -->
+          <div class="chip-row" id="skippedChips" role="group" aria-label="按跳过原因筛选">
+            <button class="md-chip selected" data-reason="">全部原因</button>
+            <button class="md-chip" data-reason="duplicate_version">已有更高清版本</button>
+            <button class="md-chip" data-reason="duplicate_file">重复文件</button>
+            <button class="md-chip" data-reason="duplicate_inflight">正在下载</button>
+            <button class="md-chip" data-reason="file_exists">文件已存在</button>
+            <button class="md-chip" data-reason="format_excluded">格式排除</button>
+            <button class="md-chip" data-reason="no_media">消息无媒体</button>
+          </div>
+          <div class="task-list" id="listSkipped"></div>
+          <div class="empty-state" id="emptySkipped" hidden>
+            <div class="empty-ico">
+              <svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><polygon points="5 4 15 12 5 20 5 4"/><line x1="19" y1="5" x2="19" y2="19"/></svg>
+            </div>
+            <h3 id="emptySkippedTitle">暂无已跳过任务</h3>
+            <p id="emptySkippedDesc">命中去重或已存在而跳过的任务会在此展示</p>
+          </div>
+          <div class="list-footer" id="skippedFooter" hidden></div>
+        </div>
       </section>
     </main>
   </div>
 </div>
 
-<!-- ================= Mobile Bottom Navigation Bar ================= -->
+<!-- ================= Mobile Bottom Navigation Bar (4 Balanced Destinations) ================= -->
 <nav class="bottom-nav" role="tablist" aria-label="移动端主导航">
   <div class="bottom-nav-in">
     <button class="bn-item active" role="tab" aria-selected="true" data-tab="active">
@@ -2084,19 +2371,12 @@ html[data-theme="dark"] .snackbar.info .sn-ico { color: #0B57D0; }
       </span>
       <span>已完成</span>
     </button>
-    <button class="bn-item" role="tab" aria-selected="false" data-tab="failed">
+    <button class="bn-item" role="tab" aria-selected="false" data-tab="issues">
       <span class="bn-pill">
         <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 8v4m0 4h.01"/></svg>
-        <span class="bn-badge err" id="bnFailed"></span>
+        <span class="bn-badge err" id="bnIssues"></span>
       </span>
-      <span>失败</span>
-    </button>
-    <button class="bn-item" role="tab" aria-selected="false" data-tab="skipped">
-      <span class="bn-pill">
-        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="5 4 15 12 5 20 5 4"/><line x1="19" y1="5" x2="19" y2="19"/></svg>
-        <span class="bn-badge warn" id="bnSkipped"></span>
-      </span>
-      <span>已跳过</span>
+      <span>失败/跳过</span>
     </button>
   </div>
 </nav>
@@ -2156,18 +2436,56 @@ html[data-theme="dark"] .snackbar.info .sn-ico { color: #0B57D0; }
   </div>
 </div>
 
-<!-- ================= Mobile / Tablet Settings Bottom Sheet ================= -->
+<!-- ================= Unified System / Settings & About Sheet (Plan A) ================= -->
 <div class="sheet-scrim" id="settingsSheetScrim" role="presentation">
-  <div class="md-sheet" role="dialog" aria-modal="true" aria-labelledby="sheetTitle">
+  <div class="system-sheet" role="dialog" aria-modal="true" aria-labelledby="sheetTitle">
     <div class="sheet-handle" aria-hidden="true"></div>
-    <div class="sheet-title" id="sheetTitle">
-      <span>下载调度与外观</span>
-      <span class="version-pill" id="sheetVersionChip" hidden></span>
+    <div class="sheet-head">
+      <div class="sheet-head-brand">
+        <span class="brand-mark" aria-hidden="true">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M12 4v11"/><path d="M7 10.5L12 15.5l5-5"/><path d="M5 19.5h14"/></svg>
+        </span>
+        <div>
+          <div class="sheet-title" id="sheetTitle">TG Down · 系统与调度</div>
+          <div class="sheet-subtitle">Telegram 频道批量下载控制台</div>
+        </div>
+      </div>
+      <button class="icon-btn" id="sheetCloseIcon" aria-label="关闭">
+        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M18 6L6 18M6 6l12 12"/></svg>
+      </button>
     </div>
 
+    <!-- Clean About & Version Metadata (Plan A: Version + Storage Backend live here) -->
     <div class="sheet-section">
-      <div class="sheet-label">并发任务数（1–6 即时生效）</div>
-      <div class="concurrency-group" id="sheetConcGroup" role="group" aria-label="移动端并发任务数">
+      <div class="sheet-label"><span>关于与运行环境</span></div>
+      <div class="meta-kv-card">
+        <div class="meta-kv-row">
+          <span class="meta-kv-k">当前版本</span>
+          <span class="meta-kv-v">
+            <code class="mono" id="aboutVersionVal">—</code>
+            <button class="mini-copy-btn" id="copyVersionBtn" title="复制完整版本号">复制</button>
+          </span>
+        </div>
+        <div class="meta-kv-row">
+          <span class="meta-kv-k">存储后端</span>
+          <span class="meta-kv-v" id="aboutStorageVal">
+            <span class="st-badge waiting" style="padding:1px 8px">检测中…</span>
+          </span>
+        </div>
+        <div class="meta-kv-row">
+          <span class="meta-kv-k">PWA 应用规范</span>
+          <span class="meta-kv-v" style="font-weight:500;color:var(--md-on-surface-variant)">Standalone · Maskable 512</span>
+        </div>
+      </div>
+    </div>
+
+    <!-- Concurrency 1-6 -->
+    <div class="sheet-section">
+      <div class="sheet-label">
+        <span>并发任务上限（1–6 即时生效）</span>
+        <span class="num" id="sheetConcLabel">– 并发</span>
+      </div>
+      <div class="concurrency-group" id="sheetConcGroup" role="group" aria-label="设置并发上限">
         <button class="conc-btn" data-n="1" aria-label="并发数 1" aria-pressed="false"></button>
         <button class="conc-btn" data-n="2" aria-label="并发数 2" aria-pressed="false"></button>
         <button class="conc-btn" data-n="3" aria-label="并发数 3" aria-pressed="false"></button>
@@ -2177,15 +2495,16 @@ html[data-theme="dark"] .snackbar.info .sn-ico { color: #0B57D0; }
       </div>
     </div>
 
+    <!-- Theme -->
     <div class="sheet-section">
-      <div class="sheet-label">界面主题</div>
-      <div class="seg-pair" id="sheetThemeSeg">
-        <button data-theme-opt="light" class="on">浅色主题</button>
+      <div class="sheet-label"><span>外观主题</span></div>
+      <div class="seg-group" id="sheetThemeSeg">
+        <button data-theme-opt="light" class="on">浅色主题（默认）</button>
         <button data-theme-opt="dark">深色主题</button>
       </div>
     </div>
 
-    <div style="display:flex;gap:8px;margin-top:8px">
+    <div style="display:flex;gap:8px;margin-top:16px">
       <button class="md-btn filled" id="sheetCloseBtn" style="flex:1">完成</button>
     </div>
   </div>
@@ -2205,10 +2524,13 @@ html[data-theme="dark"] .snackbar.info .sn-ico { color: #0B57D0; }
    ========================================================================== */
 const ICO = {
   pause: '<svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor"><path d="M6 5h4v14H6zM14 5h4v14h-4z"/></svg>',
+  pauseSm: '<svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor"><path d="M6 5h4v14H6zM14 5h4v14h-4z"/></svg>',
   play: '<svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor"><path d="M8 5v14l11-7z"/></svg>',
+  playSm: '<svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor"><path d="M8 5v14l11-7z"/></svg>',
   trash: '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6h18M8 6V4a1 1 0 011-1h6a1 1 0 011 1v2m3 0v14a2 2 0 01-2 2H7a2 2 0 01-2-2V6"/></svg>',
   remove: '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M18 6L6 18M6 6l12 12"/></svg>',
   retry: '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 11-2.6-6.3"/><path d="M21 3v6h-6"/></svg>',
+  force: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v12"/><path d="M7 10l5 5 5-5"/><path d="M5 19h14"/></svg>',
   video: '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="5" width="15" height="14" rx="2"/><path d="M17 10l5-3v10l-5-3"/></svg>',
   archive: '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 8v13H3V8"/><path d="M1 3h22v5H1z"/><path d="M10 12h4"/></svg>',
   audio: '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/></svg>',
@@ -2216,6 +2538,7 @@ const ICO = {
   warn: '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 9v4m0 4h.01M10.3 4l-8 14a1.8 1.8 0 001.6 2.7h16.2a1.8 1.8 0 001.6-2.7l-8-14a1.8 1.8 0 00-3.4 0z"/></svg>',
   link: '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M10 13a5 5 0 007.54.54l3-3a5 5 0 00-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 00-7.54-.54l-3 3a5 5 0 007.07 7.07l1.71-1.71"/></svg>',
   copy: '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 01-2-2V4a2 2 0 012-2h9a2 2 0 012 2v1"/></svg>',
+  chevDown: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 9l6 6 6-6"/></svg>',
   sun: 'M12 3v1m0 16v1m9-9h-1M4 12H3m15.36 6.36l-.7-.7M6.34 6.34l-.7-.7m12.02 0l-.7.7M6.34 17.66l-.7.7M12 8a4 4 0 100 8 4 4 0 000-8z',
   moon: 'M21 12.8A9 9 0 1111.2 3 7 7 0 0021 12.8z'
 };
@@ -2242,6 +2565,14 @@ async function apiJson(url, opts) {
   return r.json();
 }
 
+function fmtNum(n) { return Number(n || 0).toLocaleString('en-US'); }
+function fmtCompactBadge(n) {
+  const v = Number(n || 0);
+  if (!v || v <= 0) return '';
+  if (v >= 1000) return (v / 1000).toFixed(1).replace(/\.0$/, '') + 'k';
+  if (v > 99) return '99+';
+  return String(v);
+}
 function fmtFlood(s) {
   const sec = Math.max(0, Math.floor(Number(s) || 0));
   const m = Math.floor(sec / 60), ss = sec % 60;
@@ -2340,9 +2671,12 @@ function fallbackCopy(text) {
    ========================================================================== */
 const savedTheme = localStorage.getItem('tgdown-m3-theme') || localStorage.getItem('tw-theme') || 'light';
 const state = {
-  tab: 'active',
+  tab: 'active',       // active | pending | completed | issues
+  issuesSub: 'failed', // failed | skipped
   theme: savedTheme === 'dark' ? 'dark' : 'light',
   version: '',
+  storageBackend: '',
+  cockpitExpanded: false,
   downloadSpeed: '0.00 B/s',
   speedHistory: new Array(24).fill(0),
   isDownloading: true,
@@ -2382,6 +2716,7 @@ const state = {
   skippedSearch: '',
   skippedReason: '',
   skippedSearchTimer: null,
+  expandedDedupe: new Set(),
   clearingSkipped: false,
   pendingOffset: 0,
   pendingLimit: 100,
@@ -2421,6 +2756,10 @@ const inFlight = {
   skippedPoll: false
 };
 
+function activeScopeKey() {
+  return state.tab === 'issues' ? state.issuesSub : state.tab;
+}
+
 /* ==========================================================================
    Toast / M3 Snackbar
    ========================================================================== */
@@ -2459,37 +2798,53 @@ function applyTheme() {
   $$('#sheetThemeSeg button').forEach(b => b.classList.toggle('on', b.dataset.themeOpt === state.theme));
 
   // Sync browser / PWA status bar color
-  document.querySelectorAll('meta[name="theme-color"]').forEach(m => m.remove());
-  const meta = document.createElement('meta');
-  meta.name = 'theme-color';
-  meta.content = isDark ? '#13161C' : '#F0F4F9';
-  document.head.appendChild(meta);
+  const metaTheme = $('#metaThemeColor');
+  if (metaTheme) {
+    metaTheme.setAttribute('content', isDark ? '#13161C' : '#F0F4F9');
+  } else {
+    const meta = document.createElement('meta');
+    meta.id = 'metaThemeColor';
+    meta.name = 'theme-color';
+    meta.content = isDark ? '#13161C' : '#F0F4F9';
+    document.head.appendChild(meta);
+  }
   const appleMeta = $('#metaAppleStatus');
   if (appleMeta) appleMeta.setAttribute('content', isDark ? 'black-translucent' : 'default');
 }
 
 /* ==========================================================================
-   Telemetry, Banners, Counts & Header
+   Telemetry, Sparklines, Banners, Counts & Header
    ========================================================================== */
-function renderSparkline() {
-  const lineEl = $('#sparkLine');
-  const areaEl = $('#sparkArea');
-  if (!lineEl || !areaEl) return;
-  const rawHist = Array.isArray(state.speedHistory) && state.speedHistory.length >= 2
-    ? state.speedHistory
-    : [0, 0];
-  const hist = rawHist.map(v => (typeof v === 'number' && isFinite(v) && v > 0 ? v : 0));
+function renderSparklinePath(lineSel, areaSel, w, h, hist) {
+  const lineEl = $(lineSel);
+  if (!lineEl) return;
   const maxVal = Math.max(0.05, ...hist) * 1.15;
-  const w = 220, h = 30;
   const pts = hist.map((v, i) => {
     const x = (i / (hist.length - 1)) * w;
     const y = h - (v / maxVal) * (h - 4) - 2;
     return [x.toFixed(1), y.toFixed(1)];
   });
   const lineD = pts.map((p, i) => `${i === 0 ? 'M' : 'L'}${p[0]},${p[1]}`).join(' ');
-  const areaD = `${lineD} L${w},${h} L0,${h} Z`;
   lineEl.setAttribute('d', lineD);
-  areaEl.setAttribute('d', areaD);
+  if (areaSel) {
+    const areaEl = $(areaSel);
+    if (areaEl) areaEl.setAttribute('d', `${lineD} L${w},${h} L0,${h} Z`);
+  }
+}
+
+function renderSparkline() {
+  const rawHist = Array.isArray(state.speedHistory) && state.speedHistory.length >= 2
+    ? state.speedHistory
+    : [0, 0];
+  const hist = rawHist.map(v => (typeof v === 'number' && isFinite(v) && v > 0 ? v : 0));
+  renderSparklinePath('#sparkLine', '#sparkArea', 220, 30, hist);
+  renderSparklinePath('#mobSparkLine', '#mobSparkArea', 220, 30, hist);
+  renderSparklinePath('#mobMiniSparkLine', null, 44, 20, hist);
+  const peakEl = $('#mobPeakSpeed');
+  if (peakEl) {
+    const peak = Math.max(0, ...hist);
+    peakEl.textContent = `峰值 ${formatSpeedBps(peak * 1024 * 1024)}`;
+  }
 }
 
 function renderTelemetry() {
@@ -2509,65 +2864,91 @@ function renderTelemetry() {
 
     const activeStatEl = $('#activeStat');
     if (activeStatEl) activeStatEl.innerHTML = `${activeWorkers}<span>/${maxWText}</span>`;
+    const mobDrawerWorkersEl = $('#mobDrawerWorkers');
+    if (mobDrawerWorkersEl) mobDrawerWorkersEl.innerHTML = `${activeWorkers}<span>/${maxWText}</span>`;
     const mobWorkersEl = $('#mobWorkers');
-    if (mobWorkersEl) mobWorkersEl.textContent = `${activeWorkers}/${maxWText}`;
+    if (mobWorkersEl) mobWorkersEl.textContent = `${activeWorkers}/${maxWText} 并发`;
     const tabWorkersEl = $('#tabWorkers');
     if (tabWorkersEl) tabWorkersEl.textContent = `${activeWorkers}/${maxWText}`;
-    const mobConcEl = $('#mobConcVal');
-    if (mobConcEl) mobConcEl.textContent = maxWText;
+    const sheetConcLabelEl = $('#sheetConcLabel');
+    if (sheetConcLabelEl) sheetConcLabelEl.textContent = `${maxWText} 并发`;
 
     // Status dot & tag
     const isFlood = !!(state.floodWait && state.floodWait.active && state.floodWait.remaining > 0);
-    const dotCls = isFlood ? 'flood' : (!state.isDownloading ? 'paused' : '');
+    const isThrottle = !!(state.throttle && state.throttle.active && !isFlood);
+    let dotCls = '';
+    let stateLabel = activeWorkers > 0 ? '下载中' : '队列空闲';
+    let tagCls = activeWorkers > 0 ? '' : 'idle';
+    let tagTitle = '';
+
+    if (isFlood) {
+      dotCls = 'flood';
+      stateLabel = 'TG 限速等待';
+      tagCls = 'flood';
+      tagTitle = state.floodWait.reason || 'Telegram 官方 FloodWait 420 冷却中';
+    } else if (!state.isDownloading) {
+      dotCls = 'paused';
+      stateLabel = '已全部暂停';
+      tagCls = 'paused';
+    } else if (isThrottle) {
+      dotCls = 'paused';
+      stateLabel = '静默限速';
+      tagCls = 'paused';
+      tagTitle = state.throttle.triggerReason === 'task_starvation'
+        ? `${state.throttle.starvedTasks || 0}/${state.throttle.activeTasks || 0} 任务持续无数据 ${state.throttle.taskStarvationSustain || 0}s（任务饿死型限速）`
+        : (state.throttle.triggerReason === 'no_progress'
+          ? `连续 ${state.throttle.noProgressSec}s 无新增字节`
+          : (state.throttle.triggerReason === 'stall_pattern'
+            ? `近 ${state.throttle.stallWindowSec || 60}s 零速桶占比 ${Math.round((state.throttle.zeroBucketRatio || 0) * 100)}%，中位速率 ${Number(state.throttle.p50Kbps || 0).toFixed(1)} KB/s`
+            : `近 ${Math.max(1, Math.round((state.throttle.windowSec || 120) / 60))} 分钟均速 ${Number(state.throttle.avgKbps || 0).toFixed(1)} KB/s (阈值 ${state.throttle.thresholdKbps || 80} KB/s)`));
+    } else if (activeWorkers === 0) {
+      dotCls = 'idle';
+    }
+
     ['#railStatusDot', '#mobStatusDot', '#tabStatusDot'].forEach(sel => {
       const el = $(sel);
       if (el) el.className = 'status-dot' + (dotCls ? ' ' + dotCls : '');
     });
     const tag = $('#railStateTag');
     if (tag) {
-      if (isFlood) {
-        tag.textContent = 'TG 限速等待';
-        tag.className = 'tele-state-tag flood';
-        tag.title = state.floodWait.reason || 'Telegram 官方 FloodWait 420 冷却中';
-      } else if (!state.isDownloading) {
-        tag.textContent = '已全部暂停';
-        tag.className = 'tele-state-tag paused';
-        tag.title = '';
-      } else if (state.throttle && state.throttle.active) {
-        tag.textContent = '静默限速';
-        tag.className = 'tele-state-tag paused';
-        tag.title = state.throttle.triggerReason === 'task_starvation'
-          ? `${state.throttle.starvedTasks || 0}/${state.throttle.activeTasks || 0} 任务持续无数据 ${state.throttle.taskStarvationSustain || 0}s（任务饿死型限速）`
-          : (state.throttle.triggerReason === 'no_progress'
-            ? `连续 ${state.throttle.noProgressSec}s 无新增字节`
-            : (state.throttle.triggerReason === 'stall_pattern'
-              ? `近 ${state.throttle.stallWindowSec || 60}s 零速桶占比 ${Math.round((state.throttle.zeroBucketRatio || 0) * 100)}%，中位速率 ${Number(state.throttle.p50Kbps || 0).toFixed(1)} KB/s`
-              : `近 ${Math.max(1, Math.round((state.throttle.windowSec || 120) / 60))} 分钟均速 ${Number(state.throttle.avgKbps || 0).toFixed(1)} KB/s (阈值 ${state.throttle.thresholdKbps || 80} KB/s)`));
-      } else {
-        tag.textContent = activeWorkers > 0 ? '下载中' : '队列空闲';
-        tag.className = 'tele-state-tag';
-        tag.title = '';
-      }
+      tag.textContent = stateLabel;
+      tag.className = 'tele-state-tag' + (tagCls ? ' ' + tagCls : '');
+      tag.title = tagTitle;
     }
+    const mobStateEl = $('#mobStateText');
+    if (mobStateEl) mobStateEl.textContent = stateLabel;
 
-    // Worker slots (only update DOM when signature changes)
+    // Worker 6-slot bars (Desktop + Mobile expanded drawer) & Mobile compact concurrency dots
+    const limit = maxW || 0;
+    const slotsSig = `${limit}|${activeWorkers}|${fetchingCount}|${pausedCount}|${state.isDownloading}|${isFlood}`;
     const slotsEl = $('#workerSlots');
-    if (slotsEl) {
-      const limit = maxW || 0;
-      const slotsSig = `${limit}|${activeWorkers}|${fetchingCount}|${pausedCount}|${state.isDownloading}|${isFlood}`;
-      if (slotsEl.dataset.sig !== slotsSig) {
-        slotsEl.dataset.sig = slotsSig;
-        let slotsHtml = '';
-        for (let i = 0; i < 6; i++) {
-          let cls = 'slot-bar';
-          if (limit > 0 && i >= limit) cls += ' off';
-          else if (i < activeWorkers && state.isDownloading && !isFlood) cls += ' active';
-          else if (i < activeWorkers + fetchingCount && state.isDownloading) cls += ' fetch';
-          else if (i < activeWorkers + fetchingCount + pausedCount) cls += ' paused';
-          slotsHtml += `<span class="${cls}"></span>`;
+    const mobSlotsEl = $('#mobWorkerSlots');
+    const mobDotsEl = $('#mobConcDots');
+    if ((slotsEl && slotsEl.dataset.sig !== slotsSig) || (mobSlotsEl && mobSlotsEl.dataset.sig !== slotsSig)) {
+      let slotsHtml = '';
+      let dotsHtml = '';
+      const dotTotal = limit > 0 ? limit : 0;
+      for (let i = 0; i < 6; i++) {
+        let cls = 'slot-bar';
+        let dCls = 'cockpit-dot';
+        if (limit > 0 && i >= limit) {
+          cls += ' off';
+        } else if (i < activeWorkers && state.isDownloading && !isFlood) {
+          cls += ' active';
+          dCls += ' active';
+        } else if (i < activeWorkers + fetchingCount && state.isDownloading) {
+          cls += ' fetch';
+          dCls += ' fetch';
+        } else if (i < activeWorkers + fetchingCount + pausedCount) {
+          cls += ' paused';
+          dCls += ' paused';
         }
-        slotsEl.innerHTML = slotsHtml;
+        slotsHtml += `<span class="${cls}"></span>`;
+        if (i < dotTotal) dotsHtml += `<span class="${dCls}"></span>`;
       }
+      if (slotsEl) { slotsEl.dataset.sig = slotsSig; slotsEl.innerHTML = slotsHtml; }
+      if (mobSlotsEl) { mobSlotsEl.dataset.sig = slotsSig; mobSlotsEl.innerHTML = slotsHtml; }
+      if (mobDotsEl) { mobDotsEl.innerHTML = dotsHtml; }
     }
 
     // Concurrency buttons pressed & disabled state
@@ -2590,14 +2971,14 @@ function renderGlobalPause() {
   railBtn.dataset.state = desired;
   if (state.isDownloading) {
     railBtn.classList.remove('is-paused');
-    railBtn.innerHTML = `${ICO.pause}<span>全部暂停</span>`;
-    mobBtn.className = 'md-btn tonal';
-    mobBtn.innerHTML = `${ICO.pause}<span>全部暂停</span>`;
+    railBtn.innerHTML = `${ICO.pauseSm}<span>全部暂停</span>`;
+    mobBtn.classList.remove('is-paused');
+    mobBtn.innerHTML = `${ICO.pauseSm}<span>全部暂停</span>`;
   } else {
     railBtn.classList.add('is-paused');
-    railBtn.innerHTML = `${ICO.play}<span>全部继续</span>`;
-    mobBtn.className = 'md-btn filled';
-    mobBtn.innerHTML = `${ICO.play}<span>全部继续</span>`;
+    railBtn.innerHTML = `${ICO.playSm}<span>全部继续</span>`;
+    mobBtn.classList.add('is-paused');
+    mobBtn.innerHTML = `${ICO.playSm}<span>全部继续</span>`;
   }
 }
 
@@ -2654,66 +3035,82 @@ function renderCountsAndHeader() {
   const cCompleted = state.completedTotal;
   const cFailed = state.failedTasks.length;
   const cSkipped = state.skippedTotal;
+  const cIssues = cFailed + cSkipped;
 
-  const setBadge = (id, n) => {
+  const setBadge = (id, n, useFmt) => {
     const el = document.getElementById(id);
     if (!el) return;
-    el.textContent = n > 0 ? String(n) : '';
+    el.textContent = n > 0 ? (useFmt ? fmtNum(n) : String(n)) : '';
     el.hidden = n <= 0;
   };
-  setBadge('cntActive', cActive);
-  setBadge('cntPending', cPending);
-  setBadge('cntCompleted', cCompleted);
-  setBadge('cntFailed', cFailed);
-  setBadge('cntSkipped', cSkipped);
+  setBadge('cntActive', cActive, false);
+  setBadge('cntPending', cPending, true);
+  setBadge('cntCompleted', cCompleted, true);
+  setBadge('cntIssues', cIssues, true);
+  const issuesBadge = $('#cntIssues');
+  if (issuesBadge) issuesBadge.className = 'nav-badge ' + (cFailed > 0 ? 'err' : 'warn');
 
-  $('#bnActive').textContent = cActive > 0 ? String(cActive) : '';
-  $('#bnPending').textContent = cPending > 0 ? (cPending > 99 ? '99+' : String(cPending)) : '';
-  $('#bnCompleted').textContent = cCompleted > 0 ? (cCompleted > 99 ? '99+' : String(cCompleted)) : '';
-  $('#bnFailed').textContent = cFailed > 0 ? String(cFailed) : '';
-  $('#bnSkipped').textContent = cSkipped > 0 ? (cSkipped > 99 ? '99+' : String(cSkipped)) : '';
+  // Mobile Bottom Nav Badges (compact format; empty auto-hides via CSS :empty)
+  const setBn = (id, text) => { const el = document.getElementById(id); if (el) el.textContent = text; };
+  setBn('bnActive', fmtCompactBadge(cActive));
+  setBn('bnPending', fmtCompactBadge(cPending));
+  setBn('bnCompleted', fmtCompactBadge(cCompleted));
+  setBn('bnIssues', fmtCompactBadge(cIssues));
+  const bnIssues = $('#bnIssues');
+  if (bnIssues) bnIssues.className = 'bn-badge ' + (cFailed > 0 ? 'err' : 'warn');
+
+  // Mobile Collapsible Summary Strip
+  const setTxt = (id, text) => { const el = document.getElementById(id); if (el) el.textContent = text; };
+  setTxt('qsActive', fmtNum(cActive));
+  setTxt('qsPending', fmtNum(cPending));
+  setTxt('qsCompleted', fmtNum(cCompleted));
+  setTxt('qsIssues', fmtNum(cIssues));
+
+  // Panel 4 Segmented Sub-tab counts
+  setTxt('cntFailed', fmtNum(cFailed));
+  setTxt('cntSkipped', fmtNum(cSkipped));
 
   const dl = state.activeTasks.filter(t => t.status === 'active' && t.phase !== 'fetching').length;
+  const fetchN = state.activeTasks.filter(t => t.status === 'active' && t.phase === 'fetching').length;
   const paused = state.activeTasks.filter(t => t.status === 'paused').length;
-  const other = cActive - dl - paused;
-  const maxWStr = state.maxWorkers ? ` · 当前并发上限 ${state.maxWorkers}` : '';
+  const other = Math.max(0, cActive - dl - fetchN - paused);
+  const maxWStr = state.maxWorkers ? ` · 并发上限 ${state.maxWorkers}` : '';
 
   const titles = {
-    active: ['下载中', cActive ? `${dl} 个下载中${paused ? ` · ${paused} 个已暂停` : ''}${other ? ` · ${other} 个准备中` : ''}${maxWStr}` : '暂无下载任务，队列空闲'],
-    pending: ['待下载', cPending ? `${cPending} 个待下载 · 队列按消息顺序处理` : '没有待下载任务'],
-    completed: ['已完成', `${cCompleted} 条完成记录 · 支持按文件名 / 频道 / task 搜索`],
-    failed: ['失败', cFailed ? `${cFailed} 个失败任务 · 可查看失败原因、源链接或重试` : '暂无失败任务'],
-    skipped: ['已跳过', `${cSkipped} 条跳过记录 · 支持按原因筛选、查看命中详情或强制下载`]
+    active: ['下载中', cActive ? `${dl} 个传输中${fetchN ? ` · ${fetchN} 个获取信息` : ''}${paused ? ` · ${paused} 个已暂停` : ''}${other ? ` · ${other} 个准备中` : ''}${maxWStr}` : '暂无下载任务，队列空闲'],
+    pending: ['待下载', cPending ? `共 ${fmtNum(cPending)} 个待下载 · 按入队顺序调度` : '没有待下载任务'],
+    completed: ['已完成', `共 ${fmtNum(cCompleted)} 条归档记录 · 支持即时搜索与路径复制`],
+    issues: ['失败 / 跳过', `${fmtNum(cFailed)} 个失败任务 · ${fmtNum(cSkipped)} 条去重/跳过审计记录`]
   };
-  const [title, sub] = titles[state.tab];
+  const [title, sub] = titles[state.tab] || titles.active;
   $('#wsTitle').textContent = title;
   $('#wsSubtitle').textContent = sub;
 
   // Toolbar counters
-  $('#pendingToolbarMeta').textContent = cPending > 0 ? `${cPending} 个待下载 · 队列按消息顺序处理` : '';
+  $('#pendingToolbarMeta').textContent = cPending > 0 ? `共 ${fmtNum(cPending)} 项` : '';
   const shownCompTotal = state.completedSearch ? state.completedSearchTotal : state.completedTotal;
   $('#completedToolbarMeta').textContent = state.completedSearch
-    ? `匹配 ${shownCompTotal} 条记录`
-    : `${state.completedTotal} 条完成记录`;
-  $('#failedToolbarMeta').textContent = cFailed > 0 ? `${cFailed} 个失败任务` : '';
+    ? `匹配 ${fmtNum(shownCompTotal)} 条记录`
+    : `共 ${fmtNum(state.completedTotal)} 条记录`;
+  $('#failedToolbarMeta').textContent = cFailed > 0 ? `${fmtNum(cFailed)} 个失败任务` : '';
   const hasSkipFilter = !!(state.skippedSearch || state.skippedReason);
   const shownSkipTotal = hasSkipFilter ? state.skippedFilteredTotal : state.skippedTotal;
   const skipMetaEl = $('#skippedToolbarMeta');
   if (skipMetaEl) {
     skipMetaEl.textContent = hasSkipFilter
-      ? `匹配 ${shownSkipTotal} 条记录`
-      : `${state.skippedTotal} 条跳过记录`;
+      ? `匹配 ${fmtNum(shownSkipTotal)} 条记录`
+      : `共 ${fmtNum(state.skippedTotal)} 条记录`;
   }
 
-  // Clear Completed Button disabled when no completed records
+  // Clear Buttons disabled state
   const clearBtn = $('#clearCompletedBtn');
   if (clearBtn) clearBtn.disabled = state.completedTotal <= 0 || state.clearingCompleted;
   const clearSkipBtn = $('#clearSkippedBtn');
   if (clearSkipBtn) clearSkipBtn.disabled = state.skippedTotal <= 0 || state.clearingSkipped;
 
-  // Contextual Header Actions (Retry All on Failed Tab)
+  // Contextual Header Actions (Retry All on Issues -> Failed sub-tab)
   const headerAct = $('#wsHeaderActions');
-  const showRetryAll = state.tab === 'failed' && cFailed > 0;
+  const showRetryAll = state.tab === 'issues' && state.issuesSub === 'failed' && cFailed > 0;
   const headerSig = showRetryAll ? 'retryAll' : 'none';
   if (headerAct.dataset.sig !== headerSig) {
     headerAct.dataset.sig = headerSig;
@@ -2724,8 +3121,6 @@ function renderCountsAndHeader() {
       headerAct.innerHTML = '';
     }
   }
-
-  $('#mobileQuickBar').hidden = state.tab !== 'active';
 }
 
 /* ==========================================================================
@@ -2737,13 +3132,9 @@ async function fetchVersion() {
   } catch (e) {
     state.version = '';
   }
-  if (state.version) {
-    const vText = 'v' + state.version;
-    const v1 = $('#versionChip');
-    v1.textContent = vText;
-    v1.hidden = false;
-    const v2 = $('#sheetVersionChip');
-    if (v2) { v2.textContent = vText; v2.hidden = false; }
+  const el = $('#aboutVersionVal');
+  if (el) {
+    el.textContent = state.version ? ('v' + state.version) : '未知';
   }
 }
 
@@ -2752,13 +3143,13 @@ async function fetchStorageBackend() {
     const d = await apiJson('/get_storage_backend');
     const backend = (d && d.backend ? String(d.backend) : '').toLowerCase();
     if (!backend) return;
-    const el = $('#storageChip');
+    state.storageBackend = backend;
+    const el = $('#aboutStorageVal');
     if (!el) return;
     const isPg = backend === 'postgres';
-    el.textContent = isPg ? 'PG' : 'FILE';
-    el.title = isPg ? '存储后端: PostgreSQL' : '存储后端: 本地 JSON 文件';
-    el.classList.toggle('is-pg', isPg);
-    el.hidden = false;
+    el.innerHTML = isPg
+      ? '<span class="st-badge download" style="padding:1px 8px">PostgreSQL · 已连接</span>'
+      : '<span class="st-badge waiting" style="padding:1px 8px">本地 JSON 文件</span>';
   } catch (e) {}
 }
 
@@ -2875,22 +3266,23 @@ async function fetchActive() {
 function activeStatusInfo(t) {
   if (t.status === 'paused') return ['paused', '已暂停'];
   if (t.status === 'waiting') return ['waiting', '等待中'];
-  if (t.phase === 'fetching') return ['fetch', '获取文件信息'];
+  if (t.phase === 'fetching') return ['fetch', '获取信息'];
   return ['download', '下载中'];
 }
 
 function computeActiveMetrics(t) {
   const [cls, label] = activeStatusInfo(t);
-  const isIndet = cls === 'fetch' || cls === 'waiting';
+  const isFetch = cls === 'fetch';
+  const isIndet = isFetch || cls === 'waiting';
   const isPaused = cls === 'paused';
   const pct = Math.max(0, Math.min(100, Number(t.download_progress_raw ?? 0)));
-  const spdLabel = isIndet ? '—' : (isPaused ? '已暂停' : normalizeSpeedLabel(t.download_speed));
+  const spdLabel = isFetch ? '获取中' : (cls === 'waiting' ? '等待中' : (isPaused ? '已暂停' : normalizeSpeedLabel(t.download_speed)));
   const spdCls = isPaused ? 'paused' : (isIndet ? 'off' : '');
   const sizeTxt = (t.total_size && t.total_size !== '未知') ? t.total_size : '';
-  const etaTxt = (cls === 'download' && t.eta) ? ('剩余 ' + t.eta) : '';
+  const etaTxt = isFetch ? '解析分片…' : (cls === 'waiting' ? '排队中' : ((cls === 'download' && t.eta) ? ('剩余 ' + t.eta) : ''));
   const totalBytes = Number(t.total_size_bytes || 0);
   let footLeft = '';
-  if (cls === 'fetch') {
+  if (isFetch) {
     footLeft = '正在向 Telegram 获取文件大小与分片信息…';
   } else if (cls === 'waiting') {
     footLeft = '等待空闲 Worker 槽位…';
@@ -2899,7 +3291,7 @@ function computeActiveMetrics(t) {
   } else if (sizeTxt) {
     footLeft = sizeTxt;
   }
-  return { cls, label, isIndet, isPaused, pct, spdLabel, spdCls, sizeTxt, etaTxt, footLeft };
+  return { cls, label, isFetch, isIndet, isPaused, pct, spdLabel, spdCls, sizeTxt, etaTxt, footLeft };
 }
 
 function activeRowHtml(t) {
@@ -2916,6 +3308,7 @@ function activeRowHtml(t) {
   const chatTxt = t.chat_title || t.chat || '';
   const tidTxt = t.task_id_display || t.task_id;
   const mobSpdCls = m.cls === 'download' ? 'spd-live' : (m.isPaused ? 'spd-paused' : '');
+  const pctText = m.isFetch ? '获取中' : (m.isIndet ? '等待中' : m.pct.toFixed(1) + '%');
 
   return `
     <div class="task-row st-${m.cls}${sel ? ' selected' : ''}" data-id="${esc(t.task_id)}" data-kind="active" data-st="${m.cls}" data-fn="${esc(t.filename || '')}">
@@ -2936,30 +3329,30 @@ function activeRowHtml(t) {
         </div>
         <div class="prog-wrap">
           <div class="prog-bar-row">
-            <div class="prog-track" role="progressbar" aria-valuenow="${m.isIndet ? 0 : m.pct.toFixed(1)}" aria-valuemin="0" aria-valuemax="100">
-              <div class="prog-fill ${m.isIndet ? 'indet' : (m.isPaused ? 'paused' : '')}" style="width:${m.isIndet ? 34 : m.pct.toFixed(1)}%"></div>
+            <div class="prog-track${m.isIndet ? ' is-shimmer' : ''}" role="progressbar" aria-valuenow="${m.isIndet ? 0 : m.pct.toFixed(1)}" aria-valuemin="0" aria-valuemax="100">
+              <div class="prog-fill ${m.isIndet ? 'indet' : (m.isPaused ? 'paused' : '')}" style="width:${m.isIndet ? 38 : m.pct.toFixed(1)}%"></div>
             </div>
-            <span class="prog-pct">${m.isIndet ? '—' : m.pct.toFixed(1) + '%'}</span>
+            <span class="prog-pct${m.isIndet ? ' is-fetch' : ''}">${pctText}</span>
           </div>
           <div class="prog-foot">
             <span class="num js-foot-left">${esc(m.footLeft)}</span>
             <span class="prog-mobile-spd">
-              <span class="js-mob-spd ${mobSpdCls}">${esc(m.spdLabel)}</span>
-              <span class="js-mob-eta">${m.etaTxt ? '· ' + esc(t.eta) : ''}</span>
+              <span class="js-mob-spd ${mobSpdCls}">${m.isIndet ? '' : esc(m.spdLabel)}</span>
+              <span class="js-mob-eta">${(m.cls === 'download' && t.eta) ? '· ' + esc(t.eta) : ''}</span>
             </span>
           </div>
         </div>
       </div>
       <div class="task-nums">
         <div class="task-spd ${m.spdCls}">${esc(m.spdLabel)}</div>
-        <div class="task-eta">${esc(m.etaTxt)}</div>
+        <div class="task-eta${m.isIndet ? ' is-fetch' : ''}">${esc(m.etaTxt)}</div>
       </div>
       <div class="task-actions">${actionBtns}</div>
     </div>`;
 }
 
 function pruneSelectedForTab(tab, tasks) {
-  if (state.tab !== tab || state.selected.size === 0) return;
+  if (activeScopeKey() !== tab || state.selected.size === 0) return;
   const valid = new Set(tasks.map(t => String(t.task_id)));
   for (const id of [...state.selected]) {
     if (!valid.has(String(id))) state.selected.delete(id);
@@ -3023,9 +3416,10 @@ function renderActive() {
     const etaEl = row.querySelector('.task-eta');
     if (etaEl && etaEl.textContent !== m.etaTxt) etaEl.textContent = m.etaTxt;
     const mobSpd = row.querySelector('.js-mob-spd');
-    if (mobSpd && mobSpd.textContent !== m.spdLabel) mobSpd.textContent = m.spdLabel;
+    const mobSpdTxt = m.isIndet ? '' : m.spdLabel;
+    if (mobSpd && mobSpd.textContent !== mobSpdTxt) mobSpd.textContent = mobSpdTxt;
     const mobEta = row.querySelector('.js-mob-eta');
-    const mobEtaTxt = m.etaTxt ? '· ' + t.eta : '';
+    const mobEtaTxt = (m.cls === 'download' && t.eta) ? '· ' + t.eta : '';
     if (mobEta && mobEta.textContent !== mobEtaTxt) mobEta.textContent = mobEtaTxt;
     const szEl = row.querySelector('.js-sz');
     if (szEl && m.sizeTxt && szEl.textContent !== m.sizeTxt) szEl.textContent = m.sizeTxt;
@@ -3048,7 +3442,7 @@ async function fetchPending(reset = false) {
   if (state.pendingLoading || !state.pendingHasMore) return;
   const reqSeq = state.pendingSeq;
   state.pendingLoading = true;
-  renderPending();          // 立即用 loading 态重渲染：隐藏"暂无待下载任务"空态，避免切换瞬间闪空态
+  renderPending();
   renderPendingFooter();
   try {
     const d = await apiJson(`/get_pending_list?offset=${state.pendingOffset}&limit=${state.pendingLimit}`);
@@ -3150,12 +3544,14 @@ function renderPendingFooter() {
   if (state.pendingLoading) {
     foot.innerHTML = '<div class="spin-row"><span class="spinner"></span>加载中…</div>';
   } else if (state.pendingHasMore) {
+    const pct = Math.min(100, Math.round((count / Math.max(1, total)) * 100));
     foot.innerHTML = `
-      <span class="num">已加载 ${count} / ${total} · 继续滚动加载更多</span>
+      <span class="num">已显示 ${fmtNum(count)} / ${fmtNum(total)} 条</span>
+      <div class="footer-progress-bar"><div class="footer-progress-fill" style="width:${pct}%"></div></div>
       <button class="md-btn outlined" id="loadMorePendingBtn">加载更多</button>`;
     $('#loadMorePendingBtn').addEventListener('click', () => fetchPending(false));
   } else {
-    foot.innerHTML = `<span class="num">已加载全部 ${total} 条</span>`;
+    foot.innerHTML = `<span class="num">已加载全部 ${fmtNum(total)} 条</span>`;
   }
 }
 
@@ -3245,12 +3641,14 @@ function renderCompletedFooter() {
   if (state.completedLoading) {
     foot.innerHTML = '<div class="spin-row"><span class="spinner"></span>加载中…</div>';
   } else if (state.completedHasMore) {
+    const pct = Math.min(100, Math.round((count / Math.max(1, total)) * 100));
     foot.innerHTML = `
-      <span class="num">已加载 ${count} / ${total} · 继续滚动加载更多</span>
+      <span class="num">已显示 ${fmtNum(count)} / ${fmtNum(total)} 条</span>
+      <div class="footer-progress-bar"><div class="footer-progress-fill" style="width:${pct}%"></div></div>
       <button class="md-btn outlined" id="loadMoreCompletedBtn">加载更多</button>`;
     $('#loadMoreCompletedBtn').addEventListener('click', loadMoreCompleted);
   } else {
-    foot.innerHTML = `<span class="num">已加载全部 ${total} 条</span>`;
+    foot.innerHTML = `<span class="num">已加载全部 ${fmtNum(total)} 条</span>`;
   }
 }
 
@@ -3263,7 +3661,7 @@ function renderCompleted() {
     $('#emptyCompletedTitle').textContent = state.completedSearch ? '没有匹配的已完成任务' : '暂无已完成任务';
     $('#emptyCompletedDesc').textContent = state.completedSearch
       ? `未找到包含 “${state.completedSearch}” 的文件名、频道或 task 编号`
-      : '完成的下载会在这里显示';
+      : '完成的下载会在这里归档';
   }
 
   const sig = tasks.map(t => t.task_id).join('|');
@@ -3280,13 +3678,12 @@ async function loadMoreCompleted() {
   if (state.completedLoading || !state.completedHasMore) return;
   const reqSeq = state.completedSeq;
   state.completedLoading = true;
-  renderCompleted();        // 同上：loading 期间隐藏空态，避免闪"暂无已完成任务"
+  renderCompleted();
   renderCompletedFooter();
   try {
     const reqSearch = state.completedSearch;
     const searchParam = reqSearch ? `&search=${encodeURIComponent(reqSearch)}` : '';
     const d = await apiJson(`/get_download_list?already_down=true&offset=${state.completedOffset}&limit=${state.completedLimit}${searchParam}`);
-    // Discard stale response if list was reset/cleared or search changed while in flight
     if (reqSeq !== state.completedSeq || reqSearch !== state.completedSearch) {
       return;
     }
@@ -3454,7 +3851,7 @@ function renderFailed() {
 }
 
 /* ==========================================================================
-   Skipped Tasks (Dedupe Audit, Search, Reason Filter, Pagination, Force Download)
+   Skipped Tasks (Dedupe Audit, Search, Filter Chips, Collapsible Dedupe, Force DL)
    ========================================================================== */
 function fmtDurationSec(sec) {
   const s = Math.max(0, Math.floor(Number(sec) || 0));
@@ -3468,6 +3865,7 @@ function fmtDurationSec(sec) {
 
 function skippedRowHtml(t) {
   const sel = state.selected.has(t.task_id);
+  const expanded = state.expandedDedupe.has(String(t.task_id));
   const tidTxt = t.task_id_display || t.task_id;
   const chatTxt = t.chat_title || t.chat || '';
   const dedupe = (t.dedupe && typeof t.dedupe === 'object') ? t.dedupe : {};
@@ -3478,6 +3876,7 @@ function skippedRowHtml(t) {
   const curDur = fmtDurationSec(cur.duration_sec);
   const curSize = cur.file_size_label || (t.total_size && t.total_size !== '未知' ? t.total_size : '');
 
+  let summaryText = '查看原任务信息';
   let matchedHtml = '';
   if (matched) {
     const mChan = matched.chat_title || (matched.chat_id ? String(matched.chat_id) : '');
@@ -3486,11 +3885,13 @@ function skippedRowHtml(t) {
     const mDur = fmtDurationSec(matched.duration_sec);
     const mSize = matched.file_size_label || (matched.file_size ? formatBytes(matched.file_size) : '');
     const mFile = matched.file_name || matched.rel_path || '';
+    const sumParts = [mDid ? `命中 #${mDid}` : '查看命中记录', mRes, mSize].filter(Boolean);
+    summaryText = sumParts.join(' · ');
     matchedHtml = `
       <div>
         <div class="dedupe-col-title">命中记录</div>
         <div class="dedupe-kv">
-          ${mChan ? `<span>频道: <strong>${esc(mChan)}</strong></span>` : ''}
+          ${mChan ? `<span>来源: <strong>${esc(mChan)}</strong></span>` : ''}
           ${mDid ? `<span>任务: <strong class="mono">#${esc(mDid)}</strong></span>` : ''}
           ${mRes ? `<span>分辨率: <strong>${esc(mRes)}</strong></span>` : ''}
           ${mSize ? `<span>大小: <strong class="num">${esc(mSize)}</strong></span>` : ''}
@@ -3501,7 +3902,7 @@ function skippedRowHtml(t) {
   }
 
   return `
-    <div class="task-row${sel ? ' selected' : ''}" data-id="${esc(t.task_id)}" data-kind="skipped">
+    <div class="task-row st-skip${sel ? ' selected' : ''}" data-id="${esc(t.task_id)}" data-kind="skipped">
       <label class="check-hit" aria-label="选择已跳过任务 ${esc(tidTxt)}">
         <input type="checkbox" class="md-check" ${sel ? 'checked' : ''}>
       </label>
@@ -3514,12 +3915,18 @@ function skippedRowHtml(t) {
           <span class="st-badge warn"><span class="bdot"></span>${esc(reasonLbl)}</span>
           ${chatTxt ? `<span class="meta-chip" title="${esc(chatTxt)}">${esc(chatTxt)}</span><span class="meta-sep">·</span>` : ''}
           <span class="meta-tid">task ${esc(tidTxt)}</span>
-          ${t.skipped_time ? `<span class="meta-sep">·</span><span>${esc(t.skipped_time)}</span>` : ''}
           ${curSize ? `<span class="meta-sep">·</span><span class="num">${esc(curSize)}</span>` : ''}
           ${curRes ? `<span class="meta-sep">·</span><span>${esc(curRes)}</span>` : ''}
           ${curDur ? `<span class="meta-sep">·</span><span class="num">${esc(curDur)}</span>` : ''}
         </div>
-        <div class="dedupe-detail">
+        <div class="dedupe-summary-bar">
+          <button class="dedupe-toggle-btn" data-act="toggle-dedupe" aria-expanded="${expanded}">
+            <span>${esc(summaryText)}</span>
+            ${ICO.chevDown}
+          </button>
+          ${t.force_downloadable ? `<button class="force-dl-btn" data-act="force-download" title="跳过查重并强制加入下载队列">${ICO.force}<span>强制下载</span></button>` : ''}
+        </div>
+        <div class="dedupe-detail" ${expanded ? '' : 'hidden'}>
           <div class="dedupe-grid">
             <div>
               <div class="dedupe-col-title">原任务信息</div>
@@ -3534,19 +3941,18 @@ function skippedRowHtml(t) {
             </div>
             ${matchedHtml}
           </div>
+          ${t.source_link ? `
+            <div class="source-link-row" style="margin-top:8px">
+              ${ICO.link}
+              ${safeHttpUrl(t.source_link)
+                ? `<a href="${esc(safeHttpUrl(t.source_link))}" target="_blank" rel="noopener noreferrer">${esc(safeHttpUrl(t.source_link))}</a>`
+                : `<span>${esc(t.source_link)}</span>`}
+              <button class="mini-copy-btn" data-act="copy-link" data-val="${esc(t.source_link)}" title="复制源链接">${ICO.copy}<span>复制</span></button>
+            </div>` : ''}
         </div>
-        ${t.source_link ? `
-          <div class="source-link-row">
-            ${ICO.link}
-            ${safeHttpUrl(t.source_link)
-              ? `<a href="${esc(safeHttpUrl(t.source_link))}" target="_blank" rel="noopener noreferrer">${esc(safeHttpUrl(t.source_link))}</a>`
-              : `<span>${esc(t.source_link)}</span>`}
-            <button class="mini-copy-btn" data-act="copy-link" data-val="${esc(t.source_link)}" title="复制源链接">${ICO.copy}<span>复制</span></button>
-          </div>` : ''}
       </div>
       <div class="task-nums"></div>
       <div class="task-actions">
-        ${t.force_downloadable ? `<button class="force-dl-btn" data-act="force-download" title="跳过查重并强制加入下载队列">⬇️ 强制下载</button>` : ''}
         <button class="icon-btn danger" data-act="delete" title="删除审计记录" aria-label="删除跳过记录">${ICO.trash}</button>
       </div>
     </div>`;
@@ -3570,11 +3976,15 @@ function renderSkippedFooter() {
   const hasFilter = !!(state.skippedSearch || state.skippedReason);
   const total = hasFilter ? state.skippedFilteredTotal : state.skippedTotal;
   if (state.skippedHasMore) {
-    footer.innerHTML = `<span>已加载 ${tasks.length} / ${total} 条</span><button class="md-btn outlined" id="loadMoreSkippedBtn">加载更多</button>`;
+    const pct = Math.min(100, Math.round((tasks.length / Math.max(1, total)) * 100));
+    footer.innerHTML = `
+      <span class="num">已显示 ${fmtNum(tasks.length)} / ${fmtNum(total)} 条</span>
+      <div class="footer-progress-bar"><div class="footer-progress-fill" style="width:${pct}%"></div></div>
+      <button class="md-btn outlined" id="loadMoreSkippedBtn">加载更多</button>`;
     const btn = $('#loadMoreSkippedBtn');
     if (btn) btn.addEventListener('click', () => loadMoreSkipped());
   } else {
-    footer.innerHTML = `<span>已显示全部 ${tasks.length} 条跳过记录</span>`;
+    footer.innerHTML = `<span class="num">已显示全部 ${fmtNum(tasks.length)} 条跳过记录</span>`;
   }
 }
 
@@ -3588,10 +3998,10 @@ function renderSkipped() {
     const tEl = $('#emptySkippedTitle');
     const dEl = $('#emptySkippedDesc');
     if (tEl) tEl.textContent = hasFilter ? '没有匹配的跳过记录' : '暂无已跳过任务';
-    if (dEl) dEl.textContent = hasFilter ? '尝试更换关键词或跳过原因筛选' : '命中去重或已存在而跳过的任务会在这里显示';
+    if (dEl) dEl.textContent = hasFilter ? '尝试更换关键词或跳过原因筛选' : '命中去重或已存在而跳过的任务会在此展示';
   }
   pruneSelectedForTab('skipped', tasks);
-  const sig = tasks.map(t => `${t.task_id}:${t.skipped_at || ''}:${t.skip_reason || ''}:${t.force_downloadable ? 1 : 0}`).join('|');
+  const sig = tasks.map(t => `${t.task_id}:${t.skipped_at || ''}:${t.skip_reason || ''}:${t.force_downloadable ? 1 : 0}:${state.expandedDedupe.has(String(t.task_id)) ? 1 : 0}`).join('|');
   if (list.dataset.sig !== sig) {
     list.dataset.sig = sig;
     list.innerHTML = tasks.map(skippedRowHtml).join('');
@@ -3671,7 +4081,7 @@ async function pollSkippedCount() {
     const newTotal = Number(d.total ?? 0);
     const changed = newTotal !== state.skippedTotal;
     state.skippedTotal = newTotal;
-    if (changed && state.tab === 'skipped' && state.skippedLoadedOnce) {
+    if (changed && activeScopeKey() === 'skipped' && state.skippedLoadedOnce) {
       resetSkippedList();
     }
     renderCountsAndHeader();
@@ -3707,7 +4117,7 @@ async function forceDownloadSkipped(taskId) {
 
 function openClearSkippedModal() {
   if (state.skippedTotal <= 0 || state.clearingSkipped) return;
-  $('#clearSkippedModalInfoText').textContent = `当前共有 ${state.skippedTotal} 条已跳过审计记录。确认后仅清空已跳过列表，不会清除去重索引，也不会影响本地文件。`;
+  $('#clearSkippedModalInfoText').textContent = `当前共有 ${fmtNum(state.skippedTotal)} 条已跳过审计记录。确认后仅清空已跳过列表，不会清除去重索引，也不会影响本地文件。`;
   $('#clearSkippedConfirm').disabled = false;
   $('#clearSkippedModalScrim').classList.add('open');
 }
@@ -3726,7 +4136,7 @@ async function executeClearSkipped() {
     if (d && d.code === '1') {
       closeClearSkippedModal();
       const cleared = Number(d.cleared ?? 0);
-      showToast(`已清空 ${cleared} 条跳过审计记录`);
+      showToast(`已清空 ${fmtNum(cleared)} 条跳过审计记录`);
       state.skippedSeq++;
       state.skippedLoading = false;
       state.skippedTasks = [];
@@ -3735,7 +4145,8 @@ async function executeClearSkipped() {
       state.skippedOffset = 0;
       state.skippedHasMore = false;
       state.skippedLoadedOnce = true;
-      if (state.tab === 'skipped') state.selected.clear();
+      state.expandedDedupe.clear();
+      if (activeScopeKey() === 'skipped') state.selected.clear();
       $('#listSkipped').dataset.sig = '';
       renderSkipped();
       renderCountsAndHeader();
@@ -3752,9 +4163,26 @@ async function executeClearSkipped() {
 }
 
 /* ==========================================================================
-   Tab Switching & Selection / Batch Bar
+   Tab Switching (4 Tabs + Issues Segmented Sub-View) & Selection / Batch Bar
    ========================================================================== */
+function syncIssuesSubView() {
+  const sub = state.issuesSub;
+  $$('[data-subtab]').forEach(el => {
+    const on = el.dataset.subtab === sub;
+    el.classList.toggle('active', on);
+    el.setAttribute('aria-selected', String(on));
+  });
+  const failEl = $('#subPanelFailed');
+  const skipEl = $('#subPanelSkipped');
+  if (failEl) failEl.hidden = sub !== 'failed';
+  if (skipEl) skipEl.hidden = sub !== 'skipped';
+}
+
 function switchTab(tab) {
+  if (tab === 'failed' || tab === 'skipped') {
+    state.issuesSub = tab;
+    tab = 'issues';
+  }
   state.tab = tab;
   state.selected.clear();
   $$('[data-tab]').forEach(el => {
@@ -3765,13 +4193,15 @@ function switchTab(tab) {
   $$('section[data-panel]').forEach(sec => {
     sec.hidden = sec.dataset.panel !== tab;
   });
-  if (tab === 'completed' && !state.completedLoadedOnce) resetCompletedList();
-  if (tab === 'skipped') {
-    if (!state.skippedLoadedOnce) resetSkippedList();
-    else pollSkippedCount();
+  if (tab === 'issues') {
+    syncIssuesSubView();
+    if (state.issuesSub === 'skipped') {
+      if (!state.skippedLoadedOnce) resetSkippedList();
+      else pollSkippedCount();
+    }
   }
+  if (tab === 'completed' && !state.completedLoadedOnce) resetCompletedList();
   if (tab === 'pending') {
-    // 切页即拉最新：首次全量 reset；已有数据时静默增量刷新（服务端 2ms 级）
     if (state.pendingTasks.length === 0) fetchPending(true);
     else pollPendingRefresh();
   }
@@ -3780,28 +4210,42 @@ function switchTab(tab) {
   window.scrollTo({ top: 0 });
 }
 
+function switchIssuesSub(sub) {
+  state.issuesSub = sub === 'skipped' ? 'skipped' : 'failed';
+  state.selected.clear();
+  syncIssuesSubView();
+  if (state.issuesSub === 'skipped') {
+    if (!state.skippedLoadedOnce) resetSkippedList();
+    else pollSkippedCount();
+  }
+  renderCountsAndHeader();
+  updateBatchBar();
+}
+
 function currentVisibleIds() {
-  if (state.tab === 'active') return state.activeTasks.map(t => t.task_id);
-  if (state.tab === 'pending') return state.pendingTasks.map(t => t.task_id);
-  if (state.tab === 'completed') return state.completedTasks.map(t => t.task_id);
-  if (state.tab === 'failed') return state.failedTasks.map(t => t.task_id);
-  if (state.tab === 'skipped') return state.skippedTasks.map(t => t.task_id);
+  const scope = activeScopeKey();
+  if (scope === 'active') return state.activeTasks.map(t => t.task_id);
+  if (scope === 'pending') return state.pendingTasks.map(t => t.task_id);
+  if (scope === 'completed') return state.completedTasks.map(t => t.task_id);
+  if (scope === 'failed') return state.failedTasks.map(t => t.task_id);
+  if (scope === 'skipped') return state.skippedTasks.map(t => t.task_id);
   return [];
 }
 
 function updateBatchBar() {
+  const scope = activeScopeKey();
   const n = state.selected.size;
   const bar = $('#batchBar');
   bar.classList.toggle('show', n > 0);
   $('#batchCount').textContent = String(n);
 
-  $('#batchPauseBtn').hidden = state.tab !== 'active';
-  $('#batchResumeBtn').hidden = state.tab !== 'active';
-  $('#batchRetryBtn').hidden = state.tab !== 'failed';
-  $('#batchDeleteBtn').textContent = state.tab === 'pending' ? '移出队列' : '删除选中';
+  $('#batchPauseBtn').hidden = scope !== 'active';
+  $('#batchResumeBtn').hidden = scope !== 'active';
+  $('#batchRetryBtn').hidden = scope !== 'failed';
+  $('#batchDeleteBtn').textContent = scope === 'pending' ? '移出队列' : '删除选中';
 
   const map = { active: '#selAllActive', pending: '#selAllPending', completed: '#selAllCompleted', failed: '#selAllFailed', skipped: '#selAllSkipped' };
-  const selAll = $(map[state.tab]);
+  const selAll = $(map[scope]);
   if (selAll) {
     const ids = currentVisibleIds();
     const selCount = ids.filter(id => state.selected.has(id)).length;
@@ -3809,7 +4253,7 @@ function updateBatchBar() {
     selAll.indeterminate = selCount > 0 && selCount < ids.length;
   }
 
-  $$(`section[data-panel="${state.tab}"] .task-row`).forEach(row => {
+  $$(`.task-row[data-kind="${scope}"]`).forEach(row => {
     const on = state.selected.has(row.dataset.id);
     row.classList.toggle('selected', on);
     const cb = row.querySelector('.md-check');
@@ -3889,11 +4333,12 @@ async function batchRetryIds(ids) {
 async function batchDelete() {
   const ids = [...state.selected];
   if (!ids.length) return;
-  if (state.tab === 'completed') {
+  const scope = activeScopeKey();
+  if (scope === 'completed') {
     openDeleteModal(ids, true);
     return;
   }
-  if (state.tab === 'pending') {
+  if (scope === 'pending') {
     try {
       const d = await apiJson('/batch_delete', {
         method: 'POST',
@@ -3917,7 +4362,7 @@ async function batchDelete() {
     const d = await apiJson('/batch_delete', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ task_ids: ids, scope: state.tab })
+      body: JSON.stringify({ task_ids: ids, scope })
     });
     if (d.code === '1') {
       showToast('已删除 ' + d.deleted + ' 个任务');
@@ -3927,7 +4372,7 @@ async function batchDelete() {
       fetchPending(true).catch(() => {});
       fetchFailed().catch(() => {});
       refreshCompletedCount();
-      if (state.tab === 'skipped') {
+      if (scope === 'skipped') {
         resetSkippedList();
         refreshSkippedCount();
       }
@@ -4081,7 +4526,7 @@ async function executeDelete() {
 
   // L14: Only optimistically remove rows from local state when backend returns code === '1'
   let ok = false;
-  const scope = state.tab || 'completed';
+  const scope = activeScopeKey() || 'completed';
 
   if (dm.isBatch) {
     try {
@@ -4138,9 +4583,9 @@ async function executeDelete() {
   }
   updateBatchBar();
 
-  if (state.tab === 'active') renderActive();
-  if (state.tab === 'pending') renderPending();
-  if (state.tab === 'completed') {
+  if (scope === 'active') renderActive();
+  if (scope === 'pending') renderPending();
+  if (scope === 'completed') {
     $('#listCompleted').dataset.sig = '';
     renderCompleted();
     if (state.completedHasMore && delIds.size > 0) {
@@ -4165,7 +4610,7 @@ async function executeDelete() {
         }).catch(() => {});
     }
   }
-  if (state.tab === 'failed') renderFailed();
+  if (scope === 'failed') renderFailed();
   fetchFailed().catch(() => {});
   refreshCompletedCount();
 }
@@ -4175,7 +4620,7 @@ async function executeDelete() {
    ========================================================================== */
 function openClearCompletedModal() {
   if (state.completedTotal <= 0 || state.clearingCompleted) return;
-  $('#clearModalInfoText').textContent = `当前共有 ${state.completedTotal} 条已完成下载记录。确认后记录将被清空且无法恢复，本地磁盘文件不受影响。`;
+  $('#clearModalInfoText').textContent = `当前共有 ${fmtNum(state.completedTotal)} 条已完成下载记录。确认后记录将被清空且无法恢复，本地磁盘文件不受影响。`;
   $('#clearModalConfirm').disabled = false;
   $('#clearCompletedModalScrim').classList.add('open');
 }
@@ -4194,7 +4639,7 @@ async function executeClearCompleted() {
     if (d && d.code === '1') {
       closeClearCompletedModal();
       const cleared = Number(d.cleared ?? 0);
-      showToast(`已清空 ${cleared} 条已完成下载记录`);
+      showToast(`已清空 ${fmtNum(cleared)} 条已完成下载记录`);
       state.completedSeq++;
       state.completedLoading = false;
       state.completedTasks = [];
@@ -4204,7 +4649,7 @@ async function executeClearCompleted() {
       state.completedOffset = 0;
       state.completedHasMore = false;
       state.completedLoadedOnce = true;
-      if (state.tab === 'completed') state.selected.clear();
+      if (activeScopeKey() === 'completed') state.selected.clear();
       $('#listCompleted').dataset.sig = '';
       $('#completedFooter').dataset.sig = '';
       renderCompleted();
@@ -4224,16 +4669,36 @@ async function executeClearCompleted() {
 /* ==========================================================================
    Event Wiring
    ========================================================================== */
-// Tabs (Desktop rail + Mobile bottom nav)
+// Primary 4 Tabs (Desktop drawer + Mobile bottom nav)
 $$('[data-tab]').forEach(btn => {
   btn.addEventListener('click', () => switchTab(btn.dataset.tab));
+});
+
+// Issues Segmented Sub-tabs (Failed / Skipped)
+$$('[data-subtab]').forEach(btn => {
+  btn.addEventListener('click', () => switchIssuesSub(btn.dataset.subtab));
+});
+
+// Mobile Cockpit Expand / Collapse & Quick Jump
+$('#cockpitToggle').addEventListener('click', () => {
+  state.cockpitExpanded = !state.cockpitExpanded;
+  $('#mobileCockpit').classList.toggle('expanded', state.cockpitExpanded);
+  $('#cockpitToggle').setAttribute('aria-expanded', String(state.cockpitExpanded));
+});
+$$('[data-jump-tab]').forEach(btn => {
+  btn.addEventListener('click', () => {
+    state.cockpitExpanded = false;
+    $('#mobileCockpit').classList.remove('expanded');
+    $('#cockpitToggle').setAttribute('aria-expanded', 'false');
+    switchTab(btn.dataset.jumpTab);
+  });
 });
 
 // Global Pause / Resume
 $('#railGlobalPause').addEventListener('click', toggleGlobalPause);
 $('#mobGlobalPause').addEventListener('click', toggleGlobalPause);
 
-// Concurrency 1~6 buttons (Rail & Mobile Sheet)
+// Concurrency 1~6 buttons (Desktop Card, Mobile Cockpit Drawer & System Sheet)
 $$('.conc-btn').forEach(btn => {
   btn.addEventListener('click', () => setConcurrency(btn.dataset.n));
 });
@@ -4252,16 +4717,45 @@ $$('#sheetThemeSeg button').forEach(btn => {
   });
 });
 
-// Mobile / Tablet Settings Bottom Sheet
+// Unified System / Settings & About Sheet (Plan A: Click or Long-Press Brand Logo, or System button)
 function openSheet() { $('#settingsSheetScrim').classList.add('open'); }
 function closeSheet() { $('#settingsSheetScrim').classList.remove('open'); }
-$('#mobSheetBtn').addEventListener('click', openSheet);
-$('#mobConcQuick').addEventListener('click', openSheet);
-$('#mobileStatPill').addEventListener('click', openSheet);
-$('#tabConcBtn').addEventListener('click', openSheet);
+
+['#mobSheetBtn', '#deskSystemBtn', '#tabConcBtn'].forEach(sel => {
+  const el = $(sel);
+  if (el) el.addEventListener('click', openSheet);
+});
+
+['#mobBrandBtn', '#deskBrandBtn'].forEach(sel => {
+  const el = $(sel);
+  if (!el) return;
+  let lpTimer = null;
+  let lpFired = false;
+  el.addEventListener('pointerdown', () => {
+    lpFired = false;
+    clearTimeout(lpTimer);
+    lpTimer = setTimeout(() => { lpFired = true; openSheet(); }, 480);
+  });
+  const clearLp = () => { clearTimeout(lpTimer); };
+  el.addEventListener('pointerup', clearLp);
+  el.addEventListener('pointercancel', clearLp);
+  el.addEventListener('pointerleave', clearLp);
+  el.addEventListener('click', () => {
+    if (lpFired) { lpFired = false; return; }
+    openSheet();
+  });
+});
+
 $('#sheetCloseBtn').addEventListener('click', closeSheet);
+$('#sheetCloseIcon').addEventListener('click', closeSheet);
 $('#settingsSheetScrim').addEventListener('click', e => {
   if (e.target === $('#settingsSheetScrim')) closeSheet();
+});
+$('#copyVersionBtn').addEventListener('click', () => {
+  const v = state.version ? ('v' + state.version) : '';
+  if (!v) { showToast('版本信息尚未加载', 'info'); return; }
+  copyText(v);
+  showToast('已复制版本号 ' + v);
 });
 
 // Select-All checkboxes
@@ -4304,6 +4798,17 @@ document.addEventListener('click', async e => {
   const id = row.dataset.id;
   const kind = row.dataset.kind;
 
+  if (act === 'toggle-dedupe') {
+    const key = String(id);
+    const nextExp = !state.expandedDedupe.has(key);
+    if (nextExp) state.expandedDedupe.add(key);
+    else state.expandedDedupe.delete(key);
+    btn.setAttribute('aria-expanded', String(nextExp));
+    const detail = row.querySelector('.dedupe-detail');
+    if (detail) detail.hidden = !nextExp;
+    return;
+  }
+
   if (act === 'pause') {
     try {
       const d = await apiJson('/pause_task?task_id=' + encodeURIComponent(id), { method: 'POST' });
@@ -4343,7 +4848,7 @@ document.addEventListener('click', async e => {
     } else {
       try {
         const d = await apiJson(
-          '/delete_task?task_id=' + encodeURIComponent(id) + '&scope=' + encodeURIComponent(kind || state.tab || ''),
+          '/delete_task?task_id=' + encodeURIComponent(id) + '&scope=' + encodeURIComponent(kind || activeScopeKey() || ''),
           { method: 'POST' }
         );
         if (d.code === '1') {
@@ -4393,18 +4898,21 @@ $('#clearCompletedModalScrim').addEventListener('click', e => {
   if (e.target === $('#clearCompletedModalScrim')) closeClearCompletedModal();
 });
 
-// Clear Skipped Modal & Filters controls
+// Clear Skipped Modal & Filter Chips controls
 $('#clearSkippedBtn').addEventListener('click', openClearSkippedModal);
 $('#clearSkippedCancel').addEventListener('click', closeClearSkippedModal);
 $('#clearSkippedConfirm').addEventListener('click', executeClearSkipped);
 $('#clearSkippedModalScrim').addEventListener('click', e => {
   if (e.target === $('#clearSkippedModalScrim')) closeClearSkippedModal();
 });
-$('#skippedReasonFilter').addEventListener('change', e => {
-  state.skippedReason = (e.target.value || '').trim();
-  state.selected.clear();
-  updateBatchBar();
-  resetSkippedList();
+$$('#skippedChips .md-chip').forEach(chip => {
+  chip.addEventListener('click', () => {
+    state.skippedReason = (chip.dataset.reason || '').trim();
+    $$('#skippedChips .md-chip').forEach(c => c.classList.toggle('selected', c === chip));
+    state.selected.clear();
+    updateBatchBar();
+    resetSkippedList();
+  });
 });
 $('#skippedSearch').addEventListener('input', e => {
   const val = e.target.value;
@@ -4457,9 +4965,10 @@ window.addEventListener('scroll', () => {
   const scrollHeight = document.documentElement.scrollHeight;
   const clientHeight = document.documentElement.clientHeight;
   if (scrollTop + clientHeight < scrollHeight - 300) return;
-  if (state.tab === 'completed') loadMoreCompleted();
-  else if (state.tab === 'skipped') loadMoreSkipped();
-  else if (state.tab === 'pending') fetchPending(false);
+  const scope = activeScopeKey();
+  if (scope === 'completed') loadMoreCompleted();
+  else if (scope === 'skipped') loadMoreSkipped();
+  else if (scope === 'pending') fetchPending(false);
 }, { passive: true });
 
 // Escape key closes overlays
