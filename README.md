@@ -21,6 +21,7 @@
   <a href="#bot-命令">Bot 命令</a> ·
   <a href="#web-api">Web API</a> ·
   <a href="./DEPLOY.md">部署指南</a> ·
+  <a href="./VERSIONING.md">版本规范</a> ·
   <a href="#相比上游的改动">相比上游的改动</a>
 </p>
 
