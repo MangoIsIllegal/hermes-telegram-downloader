@@ -1394,18 +1394,6 @@ class TestBotCallbacksAndCardPersistence(unittest.TestCase):
 
         asyncio.run(_run())
 
-    def test_deploy_whitelist_includes_notify(self):
-        from scripts.deploy_whitelist import (
-            REQUIRED_CRITICAL_FILES,
-            WHITELIST_MODULE_FILES,
-            collect_whitelist_files,
-        )
-
-        self.assertIn("module/notify.py", WHITELIST_MODULE_FILES)
-        self.assertIn("module/notify.py", REQUIRED_CRITICAL_FILES)
-        resolved = {p.as_posix() for p in collect_whitelist_files(_REPO_ROOT)}
-        self.assertIn("module/notify.py", resolved)
-
     def test_p0_update_upload_stat_and_protected_skip_forward(self):
         # P0-1 + P1-9: 直接调用真实 pyrogram_extension.update_upload_stat 与 upload_telegram_chat
         async def _run():

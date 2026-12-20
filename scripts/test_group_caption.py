@@ -87,8 +87,8 @@ class _FakeClient:
 def _make_video_msg(
     *,
     msg_id: int = 3771,
-    chat_id: int = -1002533442302,
-    chat_title: str = "西瓜短剧|AI短剧|AI漫剧",
+    chat_id: int = -1001234567890,
+    chat_title: str = "示例频道|短剧合集",
     mgid=14374568641450021,
     caption=None,
     file_name: str = "12月5日 (1)(19).mp4",
@@ -104,7 +104,7 @@ def _make_video_msg(
         width=1080,
         height=1920,
     )
-    chat = types.SimpleNamespace(id=chat_id, title=chat_title, username="xgduanju")
+    chat = types.SimpleNamespace(id=chat_id, title=chat_title, username="example_channel")
     return types.SimpleNamespace(
         id=msg_id,
         chat=chat,
@@ -188,17 +188,17 @@ class TestGroupCaption(unittest.TestCase):
         app._max_caption_cache = 100
         app.naming = NamingConfig(enabled=True)
 
-        xigua_cap = "😀😀   #《我获得催眠系统后我把全家都睡了》 EP1\n正文\n关键词：#西瓜短剧"
-        client = _FakeClient([xigua_cap, ""])
+        sample_cap = "😀😀   #《示例剧名》 EP1\n正文\n关键词：#示例频道"
+        client = _FakeClient([sample_cap, ""])
         msg3771 = _make_video_msg(msg_id=3771, mgid=14374568641450021, file_name="12月5日 (1)(19).mp4")
 
         cap = asyncio.run(
             gc.ensure_group_caption(client, msg3771.chat.id, msg3771.media_group_id, msg3771.id, app)
         )
-        self.assertEqual(cap, xigua_cap)
+        self.assertEqual(cap, sample_cap)
         # Lookup with int mgid (as Pyrogram returns) AND str mgid must both hit!
-        self.assertEqual(app.get_raw_caption_name(-1002533442302, 14374568641450021), xigua_cap)
-        self.assertEqual(app.get_raw_caption_name("-1002533442302", "14374568641450021"), xigua_cap)
+        self.assertEqual(app.get_raw_caption_name(-1001234567890, 14374568641450021), sample_cap)
+        self.assertEqual(app.get_raw_caption_name("-1001234567890", "14374568641450021"), sample_cap)
 
         cand = extract_media_candidate(
             msg3771,
@@ -209,13 +209,13 @@ class TestGroupCaption(unittest.TestCase):
         self.assertIsNotNone(cand)
         self.assertEqual(
             resolve_candidate_display_name(cand),
-            "《我获得催眠系统后我把全家都睡了》 EP1.mp4",
+            "《示例剧名》 EP1.mp4",
         )
 
     def test_resolve_bad_name_cache_miss_with_client_succeeds(self):
         """Cache miss + usable client -> fetches sibling photo caption and derives good name."""
         app = _FakeApp()
-        client = _FakeClient(["😀   #《我获得催眠系统后我把全家都睡了》 EP2\n剧情", ""])
+        client = _FakeClient(["😀   #《示例剧名》 EP2\n剧情", ""])
         msg3773 = _make_video_msg(msg_id=3773, mgid=14374579748856397, file_name="12月5日 (1)(20).mp4")
 
         resolved = asyncio.run(
@@ -223,13 +223,13 @@ class TestGroupCaption(unittest.TestCase):
                 msg3773,
                 app=app,
                 client=client,
-                chat_id=-1002533442302,
-                chat_title="西瓜短剧|AI短剧|AI漫剧",
+                chat_id=-1001234567890,
+                chat_title="示例频道|短剧合集",
                 current_name="12月5日 (1)(20).mp4",
                 media_type="video",
             )
         )
-        self.assertEqual(resolved, "《我获得催眠系统后我把全家都睡了》 EP2.mp4")
+        self.assertEqual(resolved, "《示例剧名》 EP2.mp4")
         self.assertEqual(client.calls, 1)
 
     def test_client_none_safe_path_no_crash(self):
@@ -243,8 +243,8 @@ class TestGroupCaption(unittest.TestCase):
                 msg,
                 app=app,
                 client=None,
-                chat_id=-1002533442302,
-                chat_title="西瓜短剧",
+                chat_id=-1001234567890,
+                chat_title="示例频道",
                 current_name="12月5日 (1)(19).mp4",
             )
         )
@@ -256,7 +256,7 @@ class TestGroupCaption(unittest.TestCase):
             gc.fix_task_bad_name_once(
                 app=app,
                 client=None,
-                chat_id=-1002533442302,
+                chat_id=-1001234567890,
                 message_id=3771,
                 current_name="12月5日 (1)(19).mp4",
                 message=msg,
@@ -267,14 +267,14 @@ class TestGroupCaption(unittest.TestCase):
         self.assertEqual(node.current_file_name, "12月5日 (1)(19).mp4")
 
         # Cache hit + client=None -> still resolves from cache without RPC
-        app.set_raw_caption_name(-1002533442302, 14374568641450021, "#《缓存命中》 EP1")
+        app.set_raw_caption_name(-1001234567890, 14374568641450021, "#《缓存命中》 EP1")
         resolved_cached = asyncio.run(
             gc.resolve_bad_name_with_group_caption(
                 msg,
                 app=app,
                 client=None,
-                chat_id=-1002533442302,
-                chat_title="西瓜短剧",
+                chat_id=-1001234567890,
+                chat_title="示例频道",
                 current_name="12月5日 (1)(19).mp4",
             )
         )
@@ -286,15 +286,15 @@ class TestGroupCaption(unittest.TestCase):
         client = _FakeClient(["#《不应该被拉取》 EP9"])
 
         # 1. Good name pre-guard: 0 RPC, returns ""
-        good_msg = _make_video_msg(file_name="《圣女承欢录》 EP4.mp4")
+        good_msg = _make_video_msg(file_name="《示例好名剧集》 EP4.mp4")
         res = asyncio.run(
             gc.resolve_bad_name_with_group_caption(
                 good_msg,
                 app=app,
                 client=client,
-                chat_id=-1002533442302,
-                chat_title="西瓜短剧",
-                current_name="《圣女承欢录》 EP4.mp4",
+                chat_id=-1001234567890,
+                chat_title="示例频道",
+                current_name="《示例好名剧集》 EP4.mp4",
             )
         )
         self.assertEqual(res, "")
@@ -308,8 +308,8 @@ class TestGroupCaption(unittest.TestCase):
                 bad_msg,
                 app=app,
                 client=ad_client,
-                chat_id=-1002533442302,
-                chat_title="西瓜短剧",
+                chat_id=-1001234567890,
+                chat_title="示例频道",
                 current_name="12月5日 (1)(19).mp4",
             )
         )
@@ -323,8 +323,8 @@ class TestGroupCaption(unittest.TestCase):
                 bad_msg2,
                 app=app,
                 client=date_client,
-                chat_id=-1002533442302,
-                chat_title="西瓜短剧",
+                chat_id=-1001234567890,
+                chat_title="示例频道",
                 current_name="12月5日 (1)(19).mp4",
             )
         )
@@ -336,7 +336,7 @@ class TestGroupCaption(unittest.TestCase):
                 bad_msg,
                 app=app,
                 client=client,
-                chat_id=-1002533442302,
+                chat_id=-1001234567890,
                 current_name="12月5日.jpg",
                 media_type="photo",
             )
@@ -346,15 +346,15 @@ class TestGroupCaption(unittest.TestCase):
 
         # 5. per_chat disabled respects config
         app_disabled = _FakeApp(
-            naming=NamingConfig(enabled=True, per_chat=[{"match": "西瓜短剧", "enabled": False}])
+            naming=NamingConfig(enabled=True, per_chat=[{"match": "示例频道", "enabled": False}])
         )
         dis_res = asyncio.run(
             gc.resolve_bad_name_with_group_caption(
                 bad_msg,
                 app=app_disabled,
                 client=client,
-                chat_id=-1002533442302,
-                chat_title="西瓜短剧|AI短剧",
+                chat_id=-1001234567890,
+                chat_title="示例频道|短剧合集",
                 current_name="12月5日 (1)(19).mp4",
             )
         )
@@ -377,7 +377,7 @@ class TestGroupCaption(unittest.TestCase):
         app = _FakeApp()
         msg3771 = _make_video_msg(msg_id=3771, mgid=14374568641450021, file_name="12月5日 (1)(19).mp4")
         client = _FakeClient(
-            ["😀   #《我获得催眠系统后我把全家都睡了》 EP1\n说明", ""],
+            ["😀   #《示例剧名》 EP1\n说明", ""],
             messages_by_id={3771: msg3771},
         )
         node = types.SimpleNamespace(current_file_name="12月5日 (1)(19).mp4")
@@ -404,10 +404,10 @@ class TestGroupCaption(unittest.TestCase):
                 gc.fix_task_bad_name_once(
                     app=app,
                     client=client,
-                    chat_id=-1002533442302,
+                    chat_id=-1001234567890,
                     message_id=3771,
                     current_name="12月5日 (1)(19).mp4",
-                    chat_title="西瓜短剧|AI短剧|AI漫剧",
+                    chat_title="示例频道|短剧合集",
                     message=None,
                     node=node,
                     storage=fake_storage,
@@ -417,7 +417,7 @@ class TestGroupCaption(unittest.TestCase):
                     on_renamed=_on_renamed,
                 )
             )
-            expected = "《我获得催眠系统后我把全家都睡了》 EP1.mp4"
+            expected = "《示例剧名》 EP1.mp4"
             self.assertEqual(fixed1, expected)
             self.assertEqual(node.current_file_name, expected)
             self.assertEqual(storage_updates, [(8225, {"filename": expected, "needs_name_fix": False})])
@@ -433,10 +433,10 @@ class TestGroupCaption(unittest.TestCase):
                 gc.fix_task_bad_name_once(
                     app=app,
                     client=client,
-                    chat_id=-1002533442302,
+                    chat_id=-1001234567890,
                     message_id=3771,
                     current_name="12月5日 (1)(19).mp4",
-                    chat_title="西瓜短剧|AI短剧|AI漫剧",
+                    chat_title="示例频道|短剧合集",
                     message=None,
                     node=node,
                     storage=fake_storage,
@@ -467,17 +467,17 @@ class TestGroupCaption(unittest.TestCase):
             # 1) client=None and runtime.main_client=None -> does NOT crash, keeps original bad name
             runtime.set_main_client(None)
             fn1, _, _ = asyncio.run(
-                md._get_media_meta(-1002533442302, msg3771, msg3771.video, "video", client=None)
+                md._get_media_meta(-1001234567890, msg3771, msg3771.video, "video", client=None)
             )
             self.assertTrue(fn1.endswith("12月5日 (1)(19).mp4"), fn1)
 
             # 2) client=None and runtime.main_client available -> uses user client and names properly
-            user_cli = _FakeClient(["😀   #《我获得催眠系统后我把全家都睡了》 EP1\n剧情", ""])
+            user_cli = _FakeClient(["😀   #《示例剧名》 EP1\n剧情", ""])
             runtime.set_main_client(user_cli)
             fn2, _, _ = asyncio.run(
-                md._get_media_meta(-1002533442302, msg3771, msg3771.video, "video", client=None)
+                md._get_media_meta(-1001234567890, msg3771, msg3771.video, "video", client=None)
             )
-            self.assertTrue(fn2.endswith("《我获得催眠系统后我把全家都睡了》 EP1.mp4"), fn2)
+            self.assertTrue(fn2.endswith("《示例剧名》 EP1.mp4"), fn2)
             self.assertEqual(user_cli.calls, 1)
 
             # 3) Bot client passed while runtime user client is available -> prefers user client
@@ -487,14 +487,14 @@ class TestGroupCaption(unittest.TestCase):
             fake_app2.get_file_name = lambda mid, fname, cap: fname or str(mid)
             fake_app2.get_file_save_path = lambda _t, d, dt: f"/tmp/dl/{d}"
             bot_cli = _FakeClient([], raise_exc=PermissionError("CHANNEL_INVALID"), is_bot=True)
-            user_cli2 = _FakeClient(["😀   #《我获得催眠系统后我把全家都睡了》 EP2\n剧情", ""])
+            user_cli2 = _FakeClient(["😀   #《示例剧名》 EP2\n剧情", ""])
             msg3773 = _make_video_msg(msg_id=3773, mgid=14374579748856397, file_name="12月5日 (1)(20).mp4")
             runtime.set_main_client(user_cli2)
             with mock.patch.object(md, "app", fake_app2):
                 fn3, _, _ = asyncio.run(
-                    md._get_media_meta(-1002533442302, msg3773, msg3773.video, "video", client=bot_cli)
+                    md._get_media_meta(-1001234567890, msg3773, msg3773.video, "video", client=bot_cli)
                 )
-            self.assertTrue(fn3.endswith("《我获得催眠系统后我把全家都睡了》 EP2.mp4"), fn3)
+            self.assertTrue(fn3.endswith("《示例剧名》 EP2.mp4"), fn3)
             self.assertEqual(bot_cli.calls, 0)
             self.assertEqual(user_cli2.calls, 1)
 
@@ -505,11 +505,11 @@ class TestGroupCaption(unittest.TestCase):
         async def _run():
             # Case A: direct_download with client=None (like download_from_link) -> uses download_bot.client
             app = _FakeApp()
-            user_cli = _FakeClient(["😀   #《我获得催眠系统后我把全家都睡了》 EP1\n内容", ""])
+            user_cli = _FakeClient(["😀   #《示例剧名》 EP1\n内容", ""])
             msg3771 = _make_video_msg(msg_id=3771, mgid=14374568641450021, file_name="12月5日 (1)(19).mp4")
             trigger_msg = types.SimpleNamespace(
                 id=101,
-                from_user=types.SimpleNamespace(id=1433424589),
+                from_user=types.SimpleNamespace(id=100000001),
                 forward_from_chat=None,
             )
 
@@ -546,26 +546,26 @@ class TestGroupCaption(unittest.TestCase):
             ):
                 await bot_mod.direct_download(
                     fake_dl_bot,
-                    -1002533442302,
+                    -1001234567890,
                     trigger_msg,
                     msg3771,
                     client=None,
-                    source_chat_id=-1002533442302,
+                    source_chat_id=-1001234567890,
                     source_message_id=3771,
-                    source_chat_title="西瓜短剧|AI短剧|AI漫剧",
+                    source_chat_title="示例频道|短剧合集",
                 )
 
             self.assertEqual(len(saved_calls), 1)
             self.assertEqual(
                 saved_calls[0]["extra_data"]["filename"],
-                "《我获得催眠系统后我把全家都睡了》 EP1.mp4",
+                "《示例剧名》 EP1.mp4",
             )
             self.assertNotIn("needs_name_fix", saved_calls[0]["extra_data"])
 
             # Case B: direct_download short timeout -> enqueues with needs_name_fix=True and spawns one-shot async fix
             gc._attempted.clear()
             app_b = _FakeApp()
-            slow_cli = _FakeClient(["😀   #《我获得催眠系统后我把全家都睡了》 EP2\n内容", ""], delay=0.2)
+            slow_cli = _FakeClient(["😀   #《示例剧名》 EP2\n内容", ""], delay=0.2)
             msg3773 = _make_video_msg(msg_id=3773, mgid=14374579748856397, file_name="12月5日 (1)(20).mp4")
             saved_b = []
             storage_updates_b = []
@@ -599,13 +599,13 @@ class TestGroupCaption(unittest.TestCase):
             ):
                 await bot_mod.direct_download(
                     fake_dl_bot_b,
-                    -1002533442302,
+                    -1001234567890,
                     trigger_msg,
                     msg3773,
                     client=None,
-                    source_chat_id=-1002533442302,
+                    source_chat_id=-1001234567890,
                     source_message_id=3773,
-                    source_chat_title="西瓜短剧|AI短剧|AI漫剧",
+                    source_chat_title="示例频道|短剧合集",
                 )
                 self.assertEqual(len(saved_b), 1)
                 self.assertEqual(saved_b[0]["extra_data"]["filename"], "12月5日 (1)(20).mp4")
@@ -617,11 +617,11 @@ class TestGroupCaption(unittest.TestCase):
 
             self.assertEqual(
                 storage_updates_b,
-                [(9002, {"filename": "《我获得催眠系统后我把全家都睡了》 EP2.mp4", "needs_name_fix": False})],
+                [(9002, {"filename": "《示例剧名》 EP2.mp4", "needs_name_fix": False})],
             )
             self.assertEqual(
                 fake_dl_bot_b.task_node[9002].current_file_name,
-                "《我获得催眠系统后我把全家都睡了》 EP2.mp4",
+                "《示例剧名》 EP2.mp4",
             )
 
         asyncio.run(_run())
@@ -645,10 +645,10 @@ class TestGroupCaption(unittest.TestCase):
             )
             pm_msg = types.SimpleNamespace(
                 id=88001,
-                chat=types.SimpleNamespace(id=1433424589),
-                from_user=types.SimpleNamespace(id=1433424589),
+                chat=types.SimpleNamespace(id=100000001),
+                from_user=types.SimpleNamespace(id=100000001),
                 forward_from_chat=types.SimpleNamespace(
-                    id=-1002533442302, title="西瓜短剧|AI短剧|AI漫剧", username="xgduanju"
+                    id=-1001234567890, title="示例频道|短剧合集", username="example_channel"
                 ),
                 forward_from_message_id=3771,
                 media_group_id=None,
@@ -657,7 +657,7 @@ class TestGroupCaption(unittest.TestCase):
                 media=types.SimpleNamespace(value="video"),
             )
             user_cli = _FakeClient(
-                ["😀   #《我获得催眠系统后我把全家都睡了》 EP1\n剧情简介", ""],
+                ["😀   #《示例剧名》 EP1\n剧情简介", ""],
                 messages_by_id={3771: source_msg},
             )
             bot_cli = _FakeClient([], is_bot=True)
@@ -694,17 +694,17 @@ class TestGroupCaption(unittest.TestCase):
                     client=bot_cli,
                     message=pm_msg,
                     ack_message=types.SimpleNamespace(id=77777),
-                    source_chat_id=-1002533442302,
+                    source_chat_id=-1001234567890,
                     source_message_id=3771,
-                    source_chat_title="西瓜短剧|AI短剧|AI漫剧",
-                    fwd_username="xgduanju",
-                    source_link="https://t.me/xgduanju/3771",
+                    source_chat_title="示例频道|短剧合集",
+                    fwd_username="example_channel",
+                    source_link="https://t.me/example_channel/3771",
                 )
 
             self.assertEqual(len(saved_calls), 1)
             self.assertEqual(
                 saved_calls[0]["extra_data"]["filename"],
-                "《我获得催眠系统后我把全家都睡了》 EP1.mp4",
+                "《示例剧名》 EP1.mp4",
             )
             # Only 1 get_media_group RPC total (cached by _finish_forward_media, hit by direct_download!)
             self.assertEqual(user_cli.calls, 1)

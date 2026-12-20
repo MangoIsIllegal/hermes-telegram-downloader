@@ -15,6 +15,17 @@ RUN apk add --no-cache rclone
 
 FROM python:3.11.9-alpine AS runtime
 
+ARG VERSION=dev
+
+LABEL org.opencontainers.image.title="tgdown (Hermes Telegram Downloader)" \
+      org.opencontainers.image.description="Telegram media downloader, forwarder & listener with task persistence, crash recovery, and Material 3 WebUI" \
+      org.opencontainers.image.source="https://github.com/MangoIsIllegal/hermes-telegram-downloader" \
+      org.opencontainers.image.licenses="MIT" \
+      org.opencontainers.image.version="${VERSION}"
+
+ENV PYTHONUNBUFFERED=1 \
+    PYTHONDONTWRITEBYTECODE=1
+
 WORKDIR /app
 
 # Runtime timezone data (for TZ=Asia/Shanghai) and CA certificates (for rclone HTTPS)
@@ -26,7 +37,19 @@ COPY --from=build /usr/local/lib/python3.11/site-packages /usr/local/lib/python3
 # Copy rclone to the path expected by the app (matches code default: ./rclone/rclone)
 COPY --from=build /usr/bin/rclone /app/rclone/rclone
 
-# Copy app source code
-COPY . /app
+# Whitelist explicit COPY (excludes docs, scripts, tests, markdown, local configs)
+COPY media_downloader.py /app/media_downloader.py
+COPY module/ /app/module/
+COPY utils/ /app/utils/
+COPY config.yaml.example /app/config.yaml.example
+COPY docker-entrypoint.sh /app/docker-entrypoint.sh
 
-CMD ["python", "media_downloader.py"]
+# Normalize line endings (Windows CRLF -> LF) and ensure entrypoint is executable
+RUN sed -i 's/\r$//' /app/docker-entrypoint.sh && chmod +x /app/docker-entrypoint.sh
+
+EXPOSE 5000
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=30s --retries=3 \
+  CMD python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:5000/get_app_version', timeout=3)" || exit 1
+
+ENTRYPOINT ["/app/docker-entrypoint.sh"]

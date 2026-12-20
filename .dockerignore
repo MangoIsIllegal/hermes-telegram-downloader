@@ -1,9 +1,14 @@
+# VCS / IDE / CI / Agent metadata
 .git
 .github
+.hermes
 .venv
 .vscode
 .claude
+
+# Python caches & virtualenvs
 __pycache__
+**/__pycache__
 *.pyc
 *.pyo
 *.pyd
@@ -11,6 +16,31 @@ __pycache__
 env/
 venv/
 ENV/
+
+# Non-runtime docs, scripts, tests, and local dev entrypoints
+docs/
+scripts/
+tests/
+screenshot/
+*.md
+AGENTS.md
+README*
+DEPLOY.md
+VERSIONING.md
+CODE_OF_CONDUCT.md
+CONTRIBUTING.md
+LICENSE
+run_local.py
+gen_filter_cache.py
+dev-requirements.txt
+Makefile
+media_downloader.spec
+mypy.ini
+pylintrc
+.pre-commit-config.yaml
+codecov.yml
+
+# Runtime data & secrets (never bake into image)
 downloads/
 log/
 sessions/
@@ -32,18 +62,8 @@ bot.yaml
 backup_pre_pg_*/
 deploy.local.*
 docker-compose*.yaml
-tests/
-Makefile
-media_downloader.spec
-mypy.ini
-pylintrc
-docker-compose.yaml
 Dockerfile
-.pre-commit-config.yaml
-codecov.yml
-CODE_OF_CONDUCT.md
-CONTRIBUTING.md
-LICENSE
-dev-requirements.txt
-gen_filter_cache.py
-screenshot/
+
+# Explicitly keep template & entrypoint required by Dockerfile
+!config.yaml.example
+!docker-entrypoint.sh

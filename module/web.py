@@ -601,6 +601,14 @@ def web_get_storage_backend():
     return jsonify(backend=get_storage_backend_name())
 
 
+@_flask_app.route("/get_capabilities")
+def web_get_capabilities():
+    """Read-only endpoint reporting optional runtime capabilities (e.g. docker.sock restart)."""
+    docker_bin = shutil.which("docker")
+    can_restart, _ = _probe_docker_restart_permission(_DOCKER_SOCK_PATH, docker_bin)
+    return jsonify({"can_restart": bool(can_restart)})
+
+
 _DOCKER_SOCK_PATH = "/var/run/docker.sock"
 _CONTAINER_HOSTNAME_PATH = "/etc/hostname"
 _RESTART_DELAY_SECONDS = 1.0

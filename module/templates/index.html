@@ -2100,7 +2100,7 @@ a:hover { text-decoration: underline; }
       <span class="mobile-brand-title">TG Down</span>
     </button>
 
-    <button class="icon-btn" id="mobRestartBtn" aria-label="重启容器" title="重启容器">
+    <button class="icon-btn" id="mobRestartBtn" aria-label="重启容器" title="重启容器" hidden>
       <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 11-2.64-6.36"/><path d="M21 3v6h-6"/></svg>
     </button>
     <button class="icon-btn" id="mobThemeBtn" aria-label="切换浅色或深色主题" title="切换主题">
@@ -2327,7 +2327,7 @@ a:hover { text-decoration: underline; }
         </div>
         <div class="ws-header-right">
           <div class="ws-header-actions" id="wsHeaderActions"></div>
-          <button class="icon-btn ws-restart-btn" id="deskRestartBtn" aria-label="重启容器" title="重启容器">
+          <button class="icon-btn ws-restart-btn" id="deskRestartBtn" aria-label="重启容器" title="重启容器" hidden>
             <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 11-2.64-6.36"/><path d="M21 3v6h-6"/></svg>
           </button>
         </div>
@@ -2943,6 +2943,7 @@ const state = {
     deleteFile: false
   },
   clearingCompleted: false,
+  canRestart: false,
   restartingContainer: false
 };
 
@@ -3353,6 +3354,24 @@ async function fetchStorageBackend() {
       ? '<span class="st-badge download" style="padding:1px 8px">PostgreSQL · 已连接</span>'
       : '<span class="st-badge waiting" style="padding:1px 8px">本地 JSON 文件</span>';
   } catch (e) {}
+}
+
+function applyCapabilities() {
+  const canRestart = !!state.canRestart;
+  ['#deskRestartBtn', '#mobRestartBtn'].forEach(sel => {
+    const el = $(sel);
+    if (el) el.hidden = !canRestart;
+  });
+}
+
+async function fetchCapabilities() {
+  try {
+    const d = await apiJson('/get_capabilities');
+    state.canRestart = !!(d && d.can_restart);
+  } catch (e) {
+    state.canRestart = false;
+  }
+  applyCapabilities();
 }
 
 let _statusAbort = null;
@@ -4881,6 +4900,7 @@ function _setRestartButtonsDisabled(disabled) {
 }
 
 function openRestartModal() {
+  if (!state.canRestart) return;
   if (state.restartingContainer) {
     showToast('容器重启中…', 'info', 4000);
     return;
@@ -5309,6 +5329,7 @@ async function init() {
   renderCountsAndHeader();
   await fetchVersion();
   await fetchStorageBackend();
+  await fetchCapabilities();
   await fetchDownloadState();
   await fetchMaxWorkers();
   await fetchActive();

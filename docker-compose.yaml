@@ -1,8 +1,10 @@
 # 模板文件：请按本机修改下载路径、代理（http_proxy/https_proxy）与时区等配置
-# 代码已通过 Dockerfile COPY 打包进镜像，不再逐文件挂载 module/*.py / templates / static / media_downloader.py
+# 默认直接拉取 Docker Hub 预构建镜像；如需源码自建可取消 build: . 注释
 services:
   hermes-telegram-downloader:
-    build: .
+    image: henryshi1109/tgdown:latest
+    # image: henryshi1109/tgdown:2026-1220-1  # 锁版本推荐
+    # build: .  # 源码自建兜底
     container_name: hermes-telegram-downloader
     network_mode: bridge
     stdin_open: true
@@ -11,6 +13,8 @@ services:
       - "5000:5000"
     environment:
       - TZ=Asia/Shanghai
+      # 可选：Flask 会话密钥（未设置时启动随机生成，按需配置随机十六进制串）
+      # - WEB_SECRET_KEY=<your-random-hex-key>
       # 按需取消注释并填写本机代理地址
       # - http_proxy=socks5://your-proxy-host:1080
       # - https_proxy=socks5://your-proxy-host:1080
@@ -28,4 +32,7 @@ services:
       - "./sessions:/app/sessions"
       # 临时文件
       - "./temp:/app/temp"
+      # 可选：启用 WebUI 一键「重启容器」按钮（仅重启自身容器）
+      # 安全提示：挂载 docker.sock 具备较高宿主机权限，仅建议在可信内网按需启用；不挂载时按钮自动隐藏
+      # - "/var/run/docker.sock:/var/run/docker.sock"
     restart: unless-stopped

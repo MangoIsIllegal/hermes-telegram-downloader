@@ -1,0 +1,89 @@
+name: Build and Publish Docker Image
+
+on:
+  push:
+    tags:
+      - "20*"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-publish:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+
+      - name: Install Python dependencies
+        run: pip install --timeout 120 --retries 8 -r requirements.txt
+
+      - name: Run secret & sensitive data scan
+        run: python scripts/check_secrets.py --all
+
+      - name: Verify git tag matches utils/__init__.py __version__
+        id: version
+        shell: bash
+        run: |
+          APP_VER=$(python -c "import utils; print(utils.__version__)")
+          SHORT_SHA="${GITHUB_SHA::7}"
+          echo "app_version=${APP_VER}" >> "$GITHUB_OUTPUT"
+          echo "short_sha=${SHORT_SHA}" >> "$GITHUB_OUTPUT"
+          if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
+            TAG_NAME="${GITHUB_REF_NAME}"
+            if [[ "${TAG_NAME}" != "${APP_VER}" ]]; then
+              echo "::error::Git tag '${TAG_NAME}' does not match utils.__version__ '${APP_VER}'"
+              exit 1
+            fi
+            echo "image_version=${TAG_NAME}" >> "$GITHUB_OUTPUT"
+          else
+            echo "image_version=${APP_VER}" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Run core unit tests
+        run: |
+          python scripts/test_naming.py
+          python scripts/test_group_caption.py
+          python scripts/test_notify_isolation.py
+          python scripts/test_web_notify_contract.py
+          python scripts/test_restart_endpoint.py
+          python scripts/test_forward_hang_fix.py
+          python scripts/test_round6_regressions.py
+          python scripts/test_storage_backends.py
+          python scripts/test_dedupe.py
+          python scripts/test_bot_dedupe_contract.py
+          python scripts/test_rate_limit_v3.py
+          python scripts/test_starvation.py
+          python scripts/test_pin_status.py
+          python scripts/test_speed_option_c.py
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to Docker Hub
+        uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Build and push Docker image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64
+          push: true
+          tags: |
+            henryshi1109/tgdown:${{ steps.version.outputs.image_version }}
+            henryshi1109/tgdown:latest
+            henryshi1109/tgdown:sha-${{ steps.version.outputs.short_sha }}
+          build-args: |
+            VERSION=${{ steps.version.outputs.image_version }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max

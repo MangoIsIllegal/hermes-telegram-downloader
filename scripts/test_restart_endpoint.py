@@ -160,6 +160,15 @@ class TestRestartContainerEndpoint(unittest.TestCase):
     def tearDown(self):
         self._tmpdir.cleanup()
 
+    def _get_capabilities(self):
+        if self.has_real_flask:
+            resp = self.client.get("/get_capabilities")
+            return resp.status_code, resp.get_json()
+        res = self.web_mod.web_get_capabilities()
+        if isinstance(res, tuple):
+            return res[1], res[0]
+        return 200, res
+
     def _post_restart(self, query="", headers=None, json_body=None):
         headers = headers or {}
         if self.has_real_flask:
@@ -318,6 +327,51 @@ class TestRestartContainerEndpoint(unittest.TestCase):
             cmd = mock_run.call_args[0][0]
             self.assertEqual(cmd, ["/usr/bin/docker", "restart", "-t", "5", "deadbeef1234"])
 
+    def test_get_capabilities_reflects_docker_sock_availability(self):
+        # 1) Missing docker.sock -> can_restart=False
+        with (
+            mock.patch.object(self.web_mod.shutil, "which", return_value=None),
+            mock.patch.object(self.web_mod.os.path, "exists", return_value=False),
+        ):
+            status, body = self._get_capabilities()
+        self.assertEqual(status, 200)
+        self.assertEqual(body, {"can_restart": False})
+
+        # 2) PermissionError on AF_UNIX connect -> can_restart=False
+        _FakeUnixSocket.connect_exc = PermissionError(13, "Permission denied")
+        af_unix_val = getattr(socket, "AF_UNIX", 1)
+        with (
+            mock.patch.object(self.web_mod.shutil, "which", return_value=None),
+            mock.patch.object(self.web_mod.os.path, "exists", return_value=True),
+            mock.patch.object(self.web_mod.socket, "AF_UNIX", af_unix_val, create=True),
+            mock.patch.object(self.web_mod.socket, "socket", _FakeUnixSocket),
+        ):
+            status2, body2 = self._get_capabilities()
+        self.assertEqual(status2, 200)
+        self.assertEqual(body2, {"can_restart": False})
+
+        # 3) Accessible AF_UNIX docker.sock -> can_restart=True
+        _FakeUnixSocket.connect_exc = None
+        with (
+            mock.patch.object(self.web_mod.shutil, "which", return_value=None),
+            mock.patch.object(self.web_mod.os.path, "exists", return_value=True),
+            mock.patch.object(self.web_mod.socket, "AF_UNIX", af_unix_val, create=True),
+            mock.patch.object(self.web_mod.socket, "socket", _FakeUnixSocket),
+        ):
+            status3, body3 = self._get_capabilities()
+        self.assertEqual(status3, 200)
+        self.assertEqual(body3, {"can_restart": True})
+
+        # 4) Docker CLI present & sock R/W accessible -> can_restart=True
+        with (
+            mock.patch.object(self.web_mod.shutil, "which", return_value="/usr/bin/docker"),
+            mock.patch.object(self.web_mod.os.path, "exists", return_value=True),
+            mock.patch.object(self.web_mod.os, "access", return_value=True),
+        ):
+            status4, body4 = self._get_capabilities()
+        self.assertEqual(status4, 200)
+        self.assertEqual(body4, {"can_restart": True})
+
     def test_index_html_restart_ui_and_m3_tokens_present(self):
         html = (_REPO_ROOT / "module" / "templates" / "index.html").read_text(encoding="utf-8")
         for needle in (
@@ -325,6 +379,11 @@ class TestRestartContainerEndpoint(unittest.TestCase):
             'id="mobRestartBtn"',
             'id="restartModalScrim"',
             "重启期间下载任务会暂停，约 10-20 秒后自动恢复，断点续传不受影响",
+            "/get_capabilities",
+            "can_restart",
+            "fetchCapabilities",
+            "applyCapabilities",
+            "el.hidden = !canRestart",
             "/restart_container",
             "/get_app_version",
             "容器重启中…",

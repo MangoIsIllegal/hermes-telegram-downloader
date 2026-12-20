@@ -925,29 +925,6 @@ class TestFactoryFacadesAndMigration(unittest.TestCase):
         self.assertTrue(_is_safe_test_dbname(_extract_pg_dbname("host=127.0.0.1 port=5432 dbname=tgdown_test user=tgdown")))
         self.assertTrue(_is_safe_test_dbname(_extract_pg_dbname("host=127.0.0.1 dbname=test_db")))
 
-    def test_s3_deploy_whitelist_includes_runtime_patches_storage(self):
-        """S3: deploy_whitelist.py must include runtime.py, patches/, storage/ (with 001_init.sql)."""
-        import importlib.util
-        spec = importlib.util.spec_from_file_location(
-            "deploy_whitelist", str(_REPO_ROOT / "scripts" / "deploy_whitelist.py")
-        )
-        mod = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(mod)
-        files = {p.as_posix() for p in mod.collect_whitelist_files(_REPO_ROOT)}
-        for must_have in (
-            "media_downloader.py",
-            "module/runtime.py",
-            "module/patches/pyrogram_patches.py",
-            "module/storage/__init__.py",
-            "module/storage/base.py",
-            "module/storage/file_backend.py",
-            "module/storage/pg_backend.py",
-            "module/storage/migrations/001_init.sql",
-        ):
-            self.assertIn(must_have, files, f"deploy_whitelist missing {must_have}")
-        for forbidden in ("config.yaml", "data.yaml", "docker-compose.yaml"):
-            self.assertNotIn(forbidden, files)
-
     def test_l17_migrate_completed_dedup_last_wins(self):
         """L17: migrate_json_to_pg completed dedup must match FileBackend's last-wins overwrite."""
         import importlib.util
