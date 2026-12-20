@@ -4,7 +4,11 @@ import asyncio
 import datetime
 import logging
 import os
+import re
 import secrets
+import shutil
+import socket
+import subprocess
 import threading
 import time
 from urllib.parse import urlparse
@@ -595,6 +599,173 @@ def get_app_version():
 def web_get_storage_backend():
     """Read-only endpoint returning active storage backend ('file' or 'postgres')."""
     return jsonify(backend=get_storage_backend_name())
+
+
+_DOCKER_SOCK_PATH = "/var/run/docker.sock"
+_CONTAINER_HOSTNAME_PATH = "/etc/hostname"
+_RESTART_DELAY_SECONDS = 1.0
+_RESTART_TIMEOUT_SECONDS = 5
+_CONTAINER_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
+_DOCKER_NO_PERM_MSG = "容器无重启权限（docker.sock 未挂载）"
+
+
+def _read_self_container_id() -> str:
+    """Read and validate current container ID from /etc/hostname (never from client input)."""
+    try:
+        with open(_CONTAINER_HOSTNAME_PATH, "r", encoding="utf-8") as fp:
+            cid = fp.read().strip()
+    except OSError:
+        return ""
+    if not cid or not _CONTAINER_ID_RE.match(cid):
+        return ""
+    return cid
+
+
+def _probe_docker_restart_permission(sock_path: str, docker_bin):
+    """Verify /var/run/docker.sock exists and is accessible without raising."""
+    try:
+        if not os.path.exists(sock_path):
+            return False, _DOCKER_NO_PERM_MSG
+    except PermissionError:
+        return False, _DOCKER_NO_PERM_MSG
+    except OSError:
+        return False, _DOCKER_NO_PERM_MSG
+
+    if docker_bin:
+        try:
+            if not os.access(sock_path, os.R_OK | os.W_OK):
+                return False, _DOCKER_NO_PERM_MSG
+        except (PermissionError, OSError):
+            return False, _DOCKER_NO_PERM_MSG
+        return True, ""
+
+    af_unix = getattr(socket, "AF_UNIX", None)
+    if af_unix is None:
+        return False, _DOCKER_NO_PERM_MSG
+
+    sock = None
+    try:
+        sock = socket.socket(af_unix, socket.SOCK_STREAM)
+        sock.settimeout(2.0)
+        sock.connect(sock_path)
+        return True, ""
+    except (FileNotFoundError, PermissionError):
+        return False, _DOCKER_NO_PERM_MSG
+    except OSError as exc:
+        logger.warning(f"Docker socket probe failed ({sock_path}): {exc}")
+        return False, _DOCKER_NO_PERM_MSG
+    finally:
+        if sock is not None:
+            try:
+                sock.close()
+            except OSError:
+                pass
+
+
+def _docker_api_restart_via_unix_socket(
+    container_id: str,
+    sock_path: str = _DOCKER_SOCK_PATH,
+    timeout_sec: int = _RESTART_TIMEOUT_SECONDS,
+) -> int:
+    """Send raw HTTP/1.1 POST /containers/{id}/restart?t=N over AF_UNIX docker.sock."""
+    af_unix = getattr(socket, "AF_UNIX", None)
+    if af_unix is None:
+        raise OSError("AF_UNIX is not supported on this platform")
+    req = (
+        f"POST /containers/{container_id}/restart?t={int(timeout_sec)} HTTP/1.1\r\n"
+        "Host: localhost\r\n"
+        "Content-Length: 0\r\n"
+        "Connection: close\r\n"
+        "\r\n"
+    ).encode("ascii")
+    sock = socket.socket(af_unix, socket.SOCK_STREAM)
+    try:
+        sock.settimeout(15.0)
+        sock.connect(sock_path)
+        sock.sendall(req)
+        try:
+            raw = sock.recv(4096)
+        except OSError:
+            return 0
+    finally:
+        try:
+            sock.close()
+        except OSError:
+            pass
+
+    if not raw:
+        return 0
+    first_line = raw.split(b"\r\n", 1)[0].decode("latin-1", errors="replace")
+    parts = first_line.split()
+    if len(parts) >= 2 and parts[1].isdigit():
+        return int(parts[1])
+    return 0
+
+
+def _perform_container_restart(container_id: str) -> None:
+    """Execute container self-restart (runs in delayed background timer thread)."""
+    try:
+        docker_bin = shutil.which("docker")
+        logger.info(
+            f"Executing container self-restart: container_id={container_id}, "
+            f"timeout={_RESTART_TIMEOUT_SECONDS}s, via={'docker-cli' if docker_bin else 'unix-socket'}"
+        )
+        if docker_bin:
+            proc = subprocess.run(
+                [docker_bin, "restart", "-t", str(_RESTART_TIMEOUT_SECONDS), container_id],
+                capture_output=True,
+                text=True,
+                timeout=30,
+                check=False,
+            )
+            if proc.returncode != 0:
+                logger.error(
+                    f"Docker CLI restart failed (rc={proc.returncode}): "
+                    f"{(proc.stderr or proc.stdout or '').strip()}"
+                )
+        else:
+            status = _docker_api_restart_via_unix_socket(
+                container_id,
+                sock_path=_DOCKER_SOCK_PATH,
+                timeout_sec=_RESTART_TIMEOUT_SECONDS,
+            )
+            if status >= 400:
+                logger.error(f"Docker API restart returned HTTP {status} for container {container_id}")
+    except Exception as exc:
+        logger.error(f"Container self-restart failed for {container_id}: {exc}")
+
+
+@_flask_app.route("/restart_container", methods=["POST"])
+def web_restart_container():
+    """Restart ONLY the current container via Docker CLI or AF_UNIX Docker Engine API.
+
+    Protected by global `_csrf_same_origin_guard` before_request hook.
+    Never accepts any container name/ID parameter from the client.
+    """
+    docker_bin = shutil.which("docker")
+    ok, err_msg = _probe_docker_restart_permission(_DOCKER_SOCK_PATH, docker_bin)
+    if not ok:
+        logger.warning(f"Container self-restart rejected: {err_msg}")
+        return jsonify({"code": "0", "message": err_msg})
+
+    container_id = _read_self_container_id()
+    if not container_id:
+        logger.warning("Container self-restart rejected: unable to read valid container ID from /etc/hostname")
+        return jsonify({"code": "0", "message": "无法获取当前容器 ID"})
+
+    remote = getattr(request, "remote_addr", "") or ""
+    logger.warning(
+        f"WebUI triggered container self-restart: container_id={container_id}, "
+        f"remote_addr={remote}, via={'docker-cli' if docker_bin else 'unix-socket'}"
+    )
+    timer = threading.Timer(
+        _RESTART_DELAY_SECONDS,
+        _perform_container_restart,
+        args=(container_id,),
+    )
+    timer.daemon = True
+    timer.start()
+    return jsonify({"code": "1", "message": "容器重启中…"})
 
 
 @_flask_app.route("/get_max_workers")

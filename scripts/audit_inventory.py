@@ -16,6 +16,7 @@ import os
 import random
 import re
 import sys
+import tempfile
 import unicodedata
 from collections import Counter, defaultdict
 from pathlib import Path
@@ -27,7 +28,7 @@ if str(_REPO_ROOT) not in sys.path:
 
 from module import naming  # noqa: E402
 
-_DEFAULT_INVENTORY = r"C:\Users\admin\AppData\Local\hermes\cache\scratch\video_inventory.tsv"
+_DEFAULT_INVENTORY = str(Path(os.environ.get("TMPDIR") or tempfile.gettempdir()) / "video_inventory.tsv")
 
 # Legacy 8 baseline patterns (verbatim from pre-upgrade module/naming.py)
 _BASELINE_PATTERNS: Tuple[re.Pattern, ...] = tuple(

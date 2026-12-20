@@ -35,24 +35,38 @@
   --md-on-surface-variant: #444746;
   --md-on-surface-muted: #5F6368;
   --md-outline: #747775;
-  --md-outline-variant: #DDE3EA;
+  --md-outline-variant: #D7DFE8;
 
-  /* M3 Brand Primary (Google Blue #4285F4 -> #0B57D0) */
+  /* M3 Primary & Secondary Roles (Google Blue #4285F4 -> #0B57D0) */
   --md-brand-start: #4285F4;
   --md-brand-end: #0B57D0;
+  --md-brand-on-mark: #FFFFFF;
   --md-primary: #0B57D0;
   --md-primary-hover: #0842A0;
   --md-on-primary: #FFFFFF;
   --md-primary-container: #D3E3FD;
   --md-on-primary-container: #041E49;
+  --md-secondary-container: #C2E7FF;
+  --md-on-secondary-container: #001D35;
 
-  /* M3 Semantic Status Tokens */
+  /* M3 Inverse Roles (Snackbar & Floating Batch Bar) */
+  --md-inverse-surface: #202124;
+  --md-inverse-on-surface: #F8F9FA;
+  --md-inverse-primary: #A8C7FA;
+  --md-inverse-success: #81C995;
+  --md-inverse-error: #F28B82;
+  --md-inverse-action-bg: rgba(255, 255, 255, 0.14);
+  --md-inverse-action-hover: rgba(255, 255, 255, 0.24);
+  --md-inverse-action-pressed: rgba(255, 255, 255, 0.30);
+
+  /* M3 Semantic Status Tokens (WCAG AA+ Contrast Verified) */
   --md-success: #146C2E;
   --md-success-container: #D7F5E0;
   --md-on-success-container: #0A3818;
 
   --md-warning: #8A4B00;
-  --md-warning-strong: #D97706;
+  --md-warning-strong: #B45309;
+  --md-on-warning-strong: #FFFFFF;
   --md-warning-container: #FEF3C7;
   --md-on-warning-container: #451A03;
   --md-warning-border: #F5D08A;
@@ -66,22 +80,31 @@
   --md-neutral-container: #E8ECEF;
   --md-on-neutral-container: #3C4043;
 
-  /* State Layers */
-  --state-hover: rgba(11, 87, 208, 0.05);
-  --state-pressed: rgba(11, 87, 208, 0.10);
-  --state-selected: rgba(11, 87, 208, 0.08);
-  --scrim: rgba(15, 23, 42, 0.42);
+  /* M3 State Layers (Hover 8% / Focus 10% / Pressed 12%) */
+  --md-state-hover: rgba(11, 87, 208, 0.08);
+  --md-state-focus: rgba(11, 87, 208, 0.10);
+  --md-state-pressed: rgba(11, 87, 208, 0.12);
+  --md-state-selected: rgba(11, 87, 208, 0.10);
+  --state-hover: var(--md-state-hover);
+  --state-focus: var(--md-state-focus);
+  --state-pressed: var(--md-state-pressed);
+  --state-selected: var(--md-state-selected);
+  --md-scrim: rgba(15, 23, 42, 0.44);
+  --scrim: var(--md-scrim);
 
-  /* M3 Elevation */
-  --elev-1: 0 1px 2px rgba(0, 0, 0, 0.06), 0 1px 3px 1px rgba(0, 0, 0, 0.04);
-  --elev-2: 0 2px 6px 2px rgba(0, 0, 0, 0.08), 0 1px 2px rgba(0, 0, 0, 0.06);
-  --elev-3: 0 8px 24px 4px rgba(15, 23, 42, 0.14), 0 2px 6px rgba(15, 23, 42, 0.08);
+  /* M3 Elevation Levels */
+  --md-elev-1: 0 1px 2px rgba(15, 23, 42, 0.06), 0 1px 3px 1px rgba(15, 23, 42, 0.05);
+  --md-elev-2: 0 2px 6px 2px rgba(15, 23, 42, 0.08), 0 1px 2px rgba(15, 23, 42, 0.06);
+  --md-elev-3: 0 8px 24px 4px rgba(15, 23, 42, 0.14), 0 2px 6px rgba(15, 23, 42, 0.08);
+  --elev-1: var(--md-elev-1);
+  --elev-2: var(--md-elev-2);
+  --elev-3: var(--md-elev-3);
 
-  /* M3 Shape Scale */
+  /* M3 Shape Scale (Buttons/Inputs 8-12px · Cards 12-16px · Dialogs 24px · Chips/Nav Pill) */
   --r-xs: 8px;
   --r-sm: 12px;
   --r-md: 16px;
-  --r-lg: 20px;
+  --r-lg: 16px;
   --r-xl: 24px;
   --r-full: 9999px;
 
@@ -94,9 +117,24 @@
   --sp-6: 24px;
   --sp-8: 32px;
 
-  /* Typography */
-  --font-sans: "Google Sans Text", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei UI", "Segoe UI", -apple-system, BlinkMacSystemFont, Roboto, sans-serif;
-  --font-mono: "JetBrains Mono", "SF Mono", "Cascadia Mono", Consolas, ui-monospace, monospace;
+  /* M3 Type Scale & Pure Local System / CJK Font Stack */
+  --font-sans: -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei UI", "Segoe UI", "Noto Sans CJK SC", Roboto, "Helvetica Neue", Arial, sans-serif;
+  --font-mono: ui-monospace, "SF Mono", "Cascadia Mono", "Segoe UI Mono", Consolas, Menlo, monospace;
+
+  --md-type-headline-sm: 24px;
+  --md-type-headline-sm-lh: 1.3;
+  --md-type-title-lg: 20px;
+  --md-type-title-lg-lh: 1.32;
+  --md-type-title-md: 16px;
+  --md-type-title-md-lh: 1.4;
+  --md-type-title-sm: 14px;
+  --md-type-title-sm-lh: 1.42;
+  --md-type-body-lg: 15px;
+  --md-type-body-md: 14px;
+  --md-type-body-sm: 12.5px;
+  --md-type-label-lg: 14px;
+  --md-type-label-md: 12px;
+  --md-type-label-sm: 11px;
 
   /* M3 Motion (Restrained) */
   --ease-standard: cubic-bezier(0.2, 0, 0, 1);
@@ -122,15 +160,27 @@ html[data-theme="dark"] {
 
   --md-on-surface: #E3E6EC;
   --md-on-surface-variant: #C4C7CE;
-  --md-on-surface-muted: #939AA6;
-  --md-outline: #7D8490;
+  --md-on-surface-muted: #9AA1AE;
+  --md-outline: #858C99;
   --md-outline-variant: #2D3340;
 
+  --md-brand-on-mark: #FFFFFF;
   --md-primary: #A8C7FA;
   --md-primary-hover: #C2D8FC;
   --md-on-primary: #062E6F;
   --md-primary-container: #004A77;
   --md-on-primary-container: #C2E7FF;
+  --md-secondary-container: #004A77;
+  --md-on-secondary-container: #C2E7FF;
+
+  --md-inverse-surface: #E3E6EC;
+  --md-inverse-on-surface: #1A1D24;
+  --md-inverse-primary: #0B57D0;
+  --md-inverse-success: #146C2E;
+  --md-inverse-error: #B3261E;
+  --md-inverse-action-bg: rgba(0, 0, 0, 0.12);
+  --md-inverse-action-hover: rgba(0, 0, 0, 0.20);
+  --md-inverse-action-pressed: rgba(0, 0, 0, 0.26);
 
   --md-success: #81C995;
   --md-success-container: #133A22;
@@ -138,6 +188,7 @@ html[data-theme="dark"] {
 
   --md-warning: #FFCC80;
   --md-warning-strong: #FFB74D;
+  --md-on-warning-strong: #3E1D00;
   --md-warning-container: #38250A;
   --md-on-warning-container: #FFE0B2;
   --md-warning-border: #5C3D11;
@@ -151,14 +202,15 @@ html[data-theme="dark"] {
   --md-neutral-container: #2A303E;
   --md-on-neutral-container: #C4C7CE;
 
-  --state-hover: rgba(168, 199, 250, 0.06);
-  --state-pressed: rgba(168, 199, 250, 0.12);
-  --state-selected: rgba(168, 199, 250, 0.11);
-  --scrim: rgba(0, 0, 0, 0.65);
+  --md-state-hover: rgba(168, 199, 250, 0.08);
+  --md-state-focus: rgba(168, 199, 250, 0.10);
+  --md-state-pressed: rgba(168, 199, 250, 0.12);
+  --md-state-selected: rgba(168, 199, 250, 0.12);
+  --md-scrim: rgba(0, 0, 0, 0.65);
 
-  --elev-1: 0 1px 3px rgba(0, 0, 0, 0.34);
-  --elev-2: 0 3px 10px rgba(0, 0, 0, 0.44);
-  --elev-3: 0 12px 32px rgba(0, 0, 0, 0.58);
+  --md-elev-1: 0 1px 3px rgba(0, 0, 0, 0.36);
+  --md-elev-2: 0 3px 10px rgba(0, 0, 0, 0.46);
+  --md-elev-3: 0 12px 32px rgba(0, 0, 0, 0.60);
 }
 
 /* ================= Reset & Base ================= */
@@ -191,16 +243,16 @@ a:hover { text-decoration: underline; }
 .brand-mark {
   width: 36px;
   height: 36px;
-  border-radius: 11px;
+  border-radius: var(--r-sm);
   background: linear-gradient(180deg, var(--md-brand-start) 0%, var(--md-brand-end) 100%);
-  color: #FFFFFF;
+  color: var(--md-brand-on-mark);
   display: grid;
   place-items: center;
-  box-shadow: var(--elev-1);
+  box-shadow: var(--md-elev-1);
   flex-shrink: 0;
 }
 
-/* M3 Icon Button — Strict 48x48dp touch area */
+/* M3 Icon Button — Strict 48x48dp touch area + State Layer */
 .icon-btn {
   width: 48px;
   height: 48px;
@@ -212,27 +264,34 @@ a:hover { text-decoration: underline; }
   flex-shrink: 0;
   position: relative;
 }
-.icon-btn:hover { background: var(--state-hover); color: var(--md-on-surface); }
-.icon-btn:active { background: var(--state-pressed); }
+.icon-btn:hover:not(:disabled) { background: var(--md-state-hover); color: var(--md-on-surface); }
+.icon-btn:focus-visible { background: var(--md-state-focus); color: var(--md-on-surface); }
+.icon-btn:active:not(:disabled) { background: var(--md-state-pressed); }
+.icon-btn:disabled { opacity: 0.38; cursor: not-allowed; }
 .icon-btn.primary-tint { color: var(--md-primary); }
-.icon-btn.primary-tint:hover { background: var(--md-primary-container); color: var(--md-on-primary-container); }
-.icon-btn.danger:hover { background: var(--md-error-container); color: var(--md-error); }
+.icon-btn.primary-tint:hover:not(:disabled) { background: var(--md-primary-container); color: var(--md-on-primary-container); }
+.icon-btn.danger:hover:not(:disabled) { background: var(--md-error-container); color: var(--md-error); }
+.icon-btn.danger:active:not(:disabled) {
+  background: var(--md-error-container);
+  background-image: linear-gradient(color-mix(in srgb, var(--md-error) 12%, transparent), color-mix(in srgb, var(--md-error) 12%, transparent));
+  color: var(--md-error);
+}
 
-/* M3 Pill Button — visual 40px, 48dp hit target via ::after */
+/* M3 Button Variants (Filled / Tonal / Outlined / Text) — 12px shape, 48dp hit target, M3 State Layers */
 .md-btn {
   min-height: 40px;
-  padding: 0 16px;
-  border-radius: var(--r-full);
+  padding: 0 18px;
+  border-radius: var(--r-sm);
   display: inline-flex;
   align-items: center;
   justify-content: center;
   gap: 8px;
-  font-size: 13.5px;
+  font-size: var(--md-type-label-lg);
   font-weight: 500;
   letter-spacing: 0.01em;
   white-space: nowrap;
   position: relative;
-  transition: background-color var(--dur-fast) var(--ease-standard), border-color var(--dur-fast), color var(--dur-fast), box-shadow var(--dur-fast);
+  transition: background-color var(--dur-fast) var(--ease-standard), background-image var(--dur-fast), border-color var(--dur-fast), color var(--dur-fast), box-shadow var(--dur-fast);
 }
 .md-btn::after {
   content: "";
@@ -240,20 +299,51 @@ a:hover { text-decoration: underline; }
   inset: -4px 0;
 }
 .md-btn.filled { background: var(--md-primary); color: var(--md-on-primary); }
-.md-btn.filled:hover:not(:disabled) { background: var(--md-primary-hover); box-shadow: var(--elev-1); }
-.md-btn.tonal { background: var(--md-primary-container); color: var(--md-on-primary-container); }
-.md-btn.tonal:hover:not(:disabled) { filter: brightness(0.96); }
-.md-btn.outlined { border: 1px solid var(--md-outline-variant); color: var(--md-on-surface); background: var(--md-surface); }
-.md-btn.outlined:hover:not(:disabled) { background: var(--state-hover); border-color: var(--md-outline); }
+.md-btn.filled:hover:not(:disabled) {
+  background-image: linear-gradient(color-mix(in srgb, var(--md-on-primary) 8%, transparent), color-mix(in srgb, var(--md-on-primary) 8%, transparent));
+  box-shadow: var(--md-elev-1);
+}
+.md-btn.filled:focus-visible {
+  background-image: linear-gradient(color-mix(in srgb, var(--md-on-primary) 10%, transparent), color-mix(in srgb, var(--md-on-primary) 10%, transparent));
+}
+.md-btn.filled:active:not(:disabled) {
+  background-image: linear-gradient(color-mix(in srgb, var(--md-on-primary) 12%, transparent), color-mix(in srgb, var(--md-on-primary) 12%, transparent));
+  box-shadow: none;
+}
+.md-btn.tonal { background: var(--md-secondary-container); color: var(--md-on-secondary-container); }
+.md-btn.tonal:hover:not(:disabled) {
+  background-image: linear-gradient(color-mix(in srgb, var(--md-on-secondary-container) 8%, transparent), color-mix(in srgb, var(--md-on-secondary-container) 8%, transparent));
+  box-shadow: var(--md-elev-1);
+}
+.md-btn.tonal:active:not(:disabled) {
+  background-image: linear-gradient(color-mix(in srgb, var(--md-on-secondary-container) 12%, transparent), color-mix(in srgb, var(--md-on-secondary-container) 12%, transparent));
+}
+.md-btn.outlined { border: 1px solid var(--md-outline); color: var(--md-primary); background: var(--md-surface); }
+.md-btn.outlined:hover:not(:disabled) { background: var(--md-state-hover); border-color: var(--md-primary); }
+.md-btn.outlined:focus-visible { background: var(--md-state-focus); border-color: var(--md-primary); }
+.md-btn.outlined:active:not(:disabled) { background: var(--md-state-pressed); }
 .md-btn.text { color: var(--md-primary); padding: 0 12px; }
-.md-btn.text:hover:not(:disabled) { background: var(--state-hover); }
+.md-btn.text:hover:not(:disabled) { background: var(--md-state-hover); }
+.md-btn.text:focus-visible { background: var(--md-state-focus); }
+.md-btn.text:active:not(:disabled) { background: var(--md-state-pressed); }
 .md-btn.danger { background: var(--md-error); color: var(--md-on-error); }
-.md-btn.danger:hover:not(:disabled) { filter: brightness(1.06); }
+.md-btn.danger:hover:not(:disabled) {
+  background-image: linear-gradient(color-mix(in srgb, var(--md-on-error) 8%, transparent), color-mix(in srgb, var(--md-on-error) 8%, transparent));
+  box-shadow: var(--md-elev-1);
+}
+.md-btn.danger:active:not(:disabled) {
+  background-image: linear-gradient(color-mix(in srgb, var(--md-on-error) 12%, transparent), color-mix(in srgb, var(--md-on-error) 12%, transparent));
+}
 .md-btn.danger-tonal { background: var(--md-error-container); color: var(--md-on-error-container); }
-.md-btn.danger-tonal:hover:not(:disabled) { filter: brightness(0.96); }
-.md-btn:disabled { opacity: 0.42; cursor: not-allowed; }
+.md-btn.danger-tonal:hover:not(:disabled) {
+  background-image: linear-gradient(color-mix(in srgb, var(--md-on-error-container) 8%, transparent), color-mix(in srgb, var(--md-on-error-container) 8%, transparent));
+}
+.md-btn.danger-tonal:active:not(:disabled) {
+  background-image: linear-gradient(color-mix(in srgb, var(--md-on-error-container) 12%, transparent), color-mix(in srgb, var(--md-on-error-container) 12%, transparent));
+}
+.md-btn:disabled { opacity: 0.38; cursor: not-allowed; }
 
-/* Accessible Checkbox — Strict 48x48dp touch area */
+/* Accessible M3 Checkbox — Strict 48x48dp touch area + State Layer */
 .check-hit {
   min-width: 48px;
   min-height: 48px;
@@ -263,17 +353,19 @@ a:hover { text-decoration: underline; }
   cursor: pointer;
   border-radius: var(--r-full);
   margin: -10px -8px -10px -12px;
-  transition: background-color var(--dur-fast);
+  transition: background-color var(--dur-fast) var(--ease-standard);
   user-select: none;
   flex-shrink: 0;
 }
-.check-hit:hover { background: var(--state-hover); }
+.check-hit:hover { background: var(--md-state-hover); }
+.check-hit:active { background: var(--md-state-pressed); }
 .check-hit.with-label {
   padding: 0 14px 0 12px;
   gap: 10px;
-  font-size: 13.5px;
+  font-size: var(--md-type-label-lg);
   font-weight: 500;
   color: var(--md-on-surface-variant);
+  border-radius: var(--r-sm);
 }
 .md-check {
   appearance: none;
@@ -286,8 +378,9 @@ a:hover { text-decoration: underline; }
   place-items: center;
   flex-shrink: 0;
   cursor: pointer;
-  transition: background-color var(--dur-fast), border-color var(--dur-fast);
+  transition: background-color var(--dur-fast) var(--ease-standard), border-color var(--dur-fast) var(--ease-standard), transform var(--dur-fast) var(--ease-standard);
 }
+.md-check:hover { border-color: var(--md-on-surface); }
 .md-check:checked, .md-check:indeterminate {
   background: var(--md-primary);
   border-color: var(--md-primary);
@@ -388,29 +481,42 @@ a:hover { text-decoration: underline; }
 /* M3 Extended FAB (Global Pause / Resume) */
 .global-fab {
   width: 100%;
-  min-height: 48px;
+  min-height: 52px;
   padding: 0 20px;
   border-radius: var(--r-md);
   display: flex;
   align-items: center;
   justify-content: center;
   gap: 10px;
-  font-size: 14px;
+  font-size: var(--md-type-label-lg);
   font-weight: 600;
   background: var(--md-primary-container);
   color: var(--md-on-primary-container);
-  box-shadow: var(--elev-1);
-  transition: background-color var(--dur-fast) var(--ease-standard), box-shadow var(--dur-fast), transform var(--dur-fast);
+  box-shadow: var(--md-elev-1);
+  transition: background-color var(--dur-fast) var(--ease-standard), background-image var(--dur-fast), box-shadow var(--dur-fast), transform var(--dur-fast);
 }
-.global-fab:hover { box-shadow: var(--elev-2); filter: brightness(0.97); }
-.global-fab:active { transform: scale(0.99); }
+.global-fab:hover {
+  box-shadow: var(--md-elev-2);
+  background-image: linear-gradient(color-mix(in srgb, var(--md-on-primary-container) 8%, transparent), color-mix(in srgb, var(--md-on-primary-container) 8%, transparent));
+}
+.global-fab:active {
+  transform: scale(0.99);
+  background-image: linear-gradient(color-mix(in srgb, var(--md-on-primary-container) 12%, transparent), color-mix(in srgb, var(--md-on-primary-container) 12%, transparent));
+}
 .global-fab.is-paused {
   background: var(--md-primary);
   color: var(--md-on-primary);
 }
-.global-fab.is-paused:hover { background: var(--md-primary-hover); filter: none; }
+.global-fab.is-paused:hover {
+  background: var(--md-primary);
+  background-image: linear-gradient(color-mix(in srgb, var(--md-on-primary) 8%, transparent), color-mix(in srgb, var(--md-on-primary) 8%, transparent));
+  box-shadow: var(--md-elev-2);
+}
+.global-fab.is-paused:active {
+  background-image: linear-gradient(color-mix(in srgb, var(--md-on-primary) 12%, transparent), color-mix(in srgb, var(--md-on-primary) 12%, transparent));
+}
 
-/* 4 Primary Navigation Destinations */
+/* 4 Primary Navigation Destinations (M3 Active Indicator Pill) */
 .nav-list {
   display: flex;
   flex-direction: column;
@@ -425,22 +531,28 @@ a:hover { text-decoration: underline; }
   display: flex;
   align-items: center;
   gap: 12px;
-  font-size: 14px;
+  font-size: var(--md-type-label-lg);
   font-weight: 500;
   color: var(--md-on-surface-variant);
   transition: background-color var(--dur-fast) var(--ease-standard), color var(--dur-fast);
 }
-.nav-item:hover { background: var(--state-hover); color: var(--md-on-surface); }
+.nav-item:hover { background: var(--md-state-hover); color: var(--md-on-surface); }
+.nav-item:focus-visible { background: var(--md-state-focus); color: var(--md-on-surface); }
+.nav-item:active { background: var(--md-state-pressed); }
 .nav-item.active {
-  background: var(--md-primary-container);
-  color: var(--md-on-primary-container);
+  background: var(--md-secondary-container);
+  color: var(--md-on-secondary-container);
   font-weight: 600;
+}
+.nav-item.active:hover {
+  background: var(--md-secondary-container);
+  background-image: linear-gradient(color-mix(in srgb, var(--md-on-secondary-container) 8%, transparent), color-mix(in srgb, var(--md-on-secondary-container) 8%, transparent));
 }
 .nav-item .nav-label { flex: 1; text-align: left; }
 .nav-badge {
   font-family: var(--font-mono);
   font-variant-numeric: tabular-nums;
-  font-size: 11.5px;
+  font-size: var(--md-type-label-sm);
   font-weight: 600;
   min-width: 24px;
   height: 22px;
@@ -459,12 +571,13 @@ a:hover { text-decoration: underline; }
 .nav-badge.warn { background: var(--md-warning-container); color: var(--md-warning); }
 .nav-badge.err { background: var(--md-error-container); color: var(--md-error); }
 
-/* Desktop Telemetry Card */
+/* Desktop Telemetry Card (M3 Elevated Card · 16px shape · Level 1) */
 .telemetry-card {
   margin-top: auto;
   background: var(--md-surface);
   border: 1px solid var(--md-outline-variant);
-  border-radius: var(--r-lg);
+  border-radius: var(--r-md);
+  box-shadow: var(--md-elev-1);
   padding: var(--sp-4);
   display: flex;
   flex-direction: column;
@@ -761,23 +874,32 @@ a:hover { text-decoration: underline; }
 .cockpit-pause-btn {
   min-height: 40px;
   padding: 0 12px;
-  border-radius: var(--r-full);
+  border-radius: var(--r-sm);
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  font-size: 12.5px;
+  font-size: var(--md-type-label-md);
   font-weight: 600;
   white-space: nowrap;
   background: var(--md-primary-container);
   color: var(--md-on-primary-container);
   flex-shrink: 0;
   position: relative;
-  transition: background-color var(--dur-fast), color var(--dur-fast);
+  transition: background-color var(--dur-fast) var(--ease-standard), background-image var(--dur-fast), color var(--dur-fast);
 }
 .cockpit-pause-btn::after { content: ""; position: absolute; inset: -4px 0; }
+.cockpit-pause-btn:hover {
+  background-image: linear-gradient(color-mix(in srgb, var(--md-on-primary-container) 8%, transparent), color-mix(in srgb, var(--md-on-primary-container) 8%, transparent));
+}
+.cockpit-pause-btn:active {
+  background-image: linear-gradient(color-mix(in srgb, var(--md-on-primary-container) 12%, transparent), color-mix(in srgb, var(--md-on-primary-container) 12%, transparent));
+}
 .cockpit-pause-btn.is-paused {
   background: var(--md-primary);
   color: var(--md-on-primary);
+}
+.cockpit-pause-btn.is-paused:hover {
+  background-image: linear-gradient(color-mix(in srgb, var(--md-on-primary) 8%, transparent), color-mix(in srgb, var(--md-on-primary) 8%, transparent));
 }
 
 /* Collapsible Drawer inside Cockpit */
@@ -845,7 +967,8 @@ a:hover { text-decoration: underline; }
   flex: 1;
   background: var(--md-surface);
   border: 1px solid var(--md-outline-variant);
-  border-radius: var(--r-xl);
+  border-radius: var(--r-md);
+  box-shadow: var(--md-elev-1);
   display: flex;
   flex-direction: column;
   overflow: hidden;
@@ -860,7 +983,7 @@ a:hover { text-decoration: underline; }
   padding: 10px 20px;
   background: var(--md-surface-container-low);
   border-bottom: 1px solid var(--md-outline-variant);
-  font-size: 13px;
+  font-size: var(--md-type-body-sm);
 }
 
 /* Workspace Header */
@@ -874,16 +997,22 @@ a:hover { text-decoration: underline; }
 }
 .ws-title-group { min-width: 0; }
 .ws-title {
-  font-size: 22px;
+  font-size: var(--md-type-headline-sm);
   font-weight: 600;
   letter-spacing: -0.02em;
-  line-height: 1.25;
+  line-height: var(--md-type-headline-sm-lh);
   color: var(--md-on-surface);
 }
 .ws-subtitle {
   margin-top: 3px;
-  font-size: 13px;
+  font-size: var(--md-type-body-sm);
   color: var(--md-on-surface-muted);
+}
+.ws-header-right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-left: auto;
 }
 .ws-header-actions {
   display: flex;
@@ -974,10 +1103,10 @@ a:hover { text-decoration: underline; }
 .m3-segmented {
   display: inline-grid;
   grid-template-columns: 1fr 1fr;
-  border: 1px solid var(--md-outline-variant);
-  border-radius: var(--r-full);
+  border: 1px solid var(--md-outline);
+  border-radius: var(--r-sm);
   overflow: hidden;
-  background: var(--md-surface-container-low);
+  background: var(--md-surface);
 }
 .m3-seg-btn {
   min-height: 40px;
@@ -986,18 +1115,24 @@ a:hover { text-decoration: underline; }
   align-items: center;
   justify-content: center;
   gap: 8px;
-  font-size: 13.5px;
+  font-size: var(--md-type-label-lg);
   font-weight: 500;
   color: var(--md-on-surface-variant);
-  transition: background-color var(--dur-fast), color var(--dur-fast);
+  transition: background-color var(--dur-fast) var(--ease-standard), background-image var(--dur-fast), color var(--dur-fast);
   position: relative;
 }
 .m3-seg-btn::after { content: ""; position: absolute; inset: -4px 0; }
-.m3-seg-btn + .m3-seg-btn { border-left: 1px solid var(--md-outline-variant); }
+.m3-seg-btn:hover { background: var(--md-state-hover); color: var(--md-on-surface); }
+.m3-seg-btn:active { background: var(--md-state-pressed); }
+.m3-seg-btn + .m3-seg-btn { border-left: 1px solid var(--md-outline); }
 .m3-seg-btn.active {
-  background: var(--md-primary-container);
-  color: var(--md-on-primary-container);
+  background: var(--md-secondary-container);
+  color: var(--md-on-secondary-container);
   font-weight: 600;
+}
+.m3-seg-btn.active:hover {
+  background: var(--md-secondary-container);
+  background-image: linear-gradient(color-mix(in srgb, var(--md-on-secondary-container) 8%, transparent), color-mix(in srgb, var(--md-on-secondary-container) 8%, transparent));
 }
 .seg-count {
   font-family: var(--font-mono);
@@ -1030,34 +1165,39 @@ a:hover { text-decoration: underline; }
   min-width: 220px;
   max-width: 420px;
   height: 44px;
-  border-radius: var(--r-full);
+  border-radius: var(--r-sm);
   background: var(--md-surface-container-low);
-  border: 1px solid transparent;
+  border: 1px solid var(--md-outline-variant);
   display: flex;
   align-items: center;
-  padding: 0 4px 0 16px;
+  padding: 0 4px 0 14px;
   gap: 10px;
   color: var(--md-on-surface-muted);
-  transition: background-color var(--dur-fast), border-color var(--dur-fast), box-shadow var(--dur-fast);
+  transition: background-color var(--dur-fast) var(--ease-standard), border-color var(--dur-fast), box-shadow var(--dur-fast);
+}
+.search-field:hover {
+  border-color: var(--md-outline);
 }
 .search-field:focus-within {
   background: var(--md-surface);
   border-color: var(--md-primary);
-  box-shadow: 0 0 0 3px color-mix(in srgb, var(--md-primary) 14%, transparent);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--md-primary) 16%, transparent);
 }
 .search-field input {
   flex: 1; min-width: 0; border: 0; outline: 0; background: transparent;
-  font-size: 13.5px; color: var(--md-on-surface);
+  font-size: var(--md-type-body-md); color: var(--md-on-surface);
 }
 .search-field input::placeholder { color: var(--md-on-surface-muted); }
 .search-clear {
-  width: 40px; height: 40px; border-radius: var(--r-full);
+  width: 36px; height: 36px; border-radius: var(--r-full);
   display: grid; place-items: center; color: var(--md-on-surface-muted);
   flex-shrink: 0;
+  transition: background-color var(--dur-fast), color var(--dur-fast);
 }
-.search-clear:hover { background: var(--md-surface-container-high); color: var(--md-on-surface); }
+.search-clear:hover { background: var(--md-state-hover); color: var(--md-on-surface); }
+.search-clear:active { background: var(--md-state-pressed); }
 
-/* M3 Filter Chips Row (Skipped Reasons) */
+/* M3 Capsule Filter Chips Row (Skipped Reasons) */
 .chip-row {
   padding: 10px var(--sp-6);
   display: flex;
@@ -1071,11 +1211,11 @@ a:hover { text-decoration: underline; }
 .md-chip {
   min-height: 34px;
   padding: 0 14px;
-  border-radius: var(--r-xs);
+  border-radius: var(--r-full);
   border: 1px solid var(--md-outline-variant);
   background: var(--md-surface);
   color: var(--md-on-surface-variant);
-  font-size: 12.5px;
+  font-size: var(--md-type-label-md);
   font-weight: 500;
   white-space: nowrap;
   display: inline-flex;
@@ -1083,15 +1223,20 @@ a:hover { text-decoration: underline; }
   gap: 6px;
   position: relative;
   flex-shrink: 0;
-  transition: background-color var(--dur-fast), border-color var(--dur-fast), color var(--dur-fast);
+  transition: background-color var(--dur-fast) var(--ease-standard), background-image var(--dur-fast), border-color var(--dur-fast), color var(--dur-fast);
 }
 .md-chip::after { content: ""; position: absolute; inset: -7px 0; }
-.md-chip:hover { background: var(--state-hover); }
+.md-chip:hover { background: var(--md-state-hover); border-color: var(--md-outline); color: var(--md-on-surface); }
+.md-chip:active { background: var(--md-state-pressed); }
 .md-chip.selected {
-  background: var(--md-primary-container);
+  background: var(--md-secondary-container);
   border-color: transparent;
-  color: var(--md-on-primary-container);
+  color: var(--md-on-secondary-container);
   font-weight: 600;
+}
+.md-chip.selected:hover {
+  background: var(--md-secondary-container);
+  background-image: linear-gradient(color-mix(in srgb, var(--md-on-secondary-container) 8%, transparent), color-mix(in srgb, var(--md-on-secondary-container) 8%, transparent));
 }
 
 /* ================= Task Lists & Rows ================= */
@@ -1192,8 +1337,8 @@ a:hover { text-decoration: underline; }
 .prog-wrap { margin-top: 10px; display: flex; flex-direction: column; gap: 5px; min-width: 0; max-width: 100%; }
 .prog-bar-row { display: flex; align-items: center; gap: 10px; min-width: 0; }
 .prog-track {
-  flex: 1; height: 5px; border-radius: var(--r-full);
-  background: var(--md-surface-container); overflow: hidden;
+  flex: 1; height: 6px; border-radius: var(--r-full);
+  background: var(--md-surface-container-high); overflow: hidden;
   position: relative;
 }
 .prog-track.is-shimmer {
@@ -1417,22 +1562,28 @@ a:hover { text-decoration: underline; }
 
 .force-dl-btn {
   min-height: 36px;
-  padding: 0 12px;
-  border-radius: var(--r-full);
+  padding: 0 14px;
+  border-radius: var(--r-sm);
   background: var(--md-primary-container);
   color: var(--md-on-primary-container);
-  font-size: 12.5px;
+  font-size: var(--md-type-label-md);
   font-weight: 600;
   display: inline-flex;
   align-items: center;
   gap: 6px;
   white-space: nowrap;
   position: relative;
-  transition: filter var(--dur-fast);
+  transition: background-image var(--dur-fast), box-shadow var(--dur-fast);
 }
 .force-dl-btn::after { content: ""; position: absolute; inset: -6px 0; }
-.force-dl-btn:hover { filter: brightness(0.95); }
-.force-dl-btn:disabled { opacity: 0.5; cursor: not-allowed; }
+.force-dl-btn:hover:not(:disabled) {
+  background-image: linear-gradient(color-mix(in srgb, var(--md-on-primary-container) 8%, transparent), color-mix(in srgb, var(--md-on-primary-container) 8%, transparent));
+  box-shadow: var(--md-elev-1);
+}
+.force-dl-btn:active:not(:disabled) {
+  background-image: linear-gradient(color-mix(in srgb, var(--md-on-primary-container) 12%, transparent), color-mix(in srgb, var(--md-on-primary-container) 12%, transparent));
+}
+.force-dl-btn:disabled { opacity: 0.38; cursor: not-allowed; }
 
 /* ================= Load More Footer (Progress-Aware) ================= */
 .list-footer {
@@ -1476,7 +1627,7 @@ a:hover { text-decoration: underline; }
 .empty-state h3 { font-size: 15px; font-weight: 600; color: var(--md-on-surface); }
 .empty-state p { font-size: 13px; color: var(--md-on-surface-muted); max-width: 300px; }
 
-/* ================= Floating Batch Action Bar ================= */
+/* ================= Floating Batch Action Bar (M3 Inverse Surface · Level 3) ================= */
 .batch-bar {
   position: fixed;
   left: 50%;
@@ -1487,41 +1638,47 @@ a:hover { text-decoration: underline; }
   align-items: center;
   gap: 8px;
   padding: 8px 10px 8px 18px;
-  border-radius: var(--r-full);
-  background: #202124;
-  color: #F8F9FA;
-  box-shadow: var(--elev-3);
+  border-radius: var(--r-md);
+  background: var(--md-inverse-surface);
+  color: var(--md-inverse-on-surface);
+  box-shadow: var(--md-elev-3);
   opacity: 0;
   pointer-events: none;
   transition: opacity var(--dur-fast) var(--ease-standard), transform var(--dur-med) var(--ease-decel);
   max-width: calc(100vw - 24px);
   flex-wrap: wrap;
 }
-html[data-theme="dark"] .batch-bar { background: #E3E6EC; color: #1A1D24; }
 .batch-bar.show { opacity: 1; pointer-events: auto; transform: translate(-50%, 0); }
-.batch-count { font-size: 13px; font-weight: 600; white-space: nowrap; margin-right: 4px; }
-.batch-count .num { color: #A8C7FA; font-weight: 700; }
-html[data-theme="dark"] .batch-count .num { color: #0B57D0; }
+.batch-count { font-size: var(--md-type-body-sm); font-weight: 600; white-space: nowrap; margin-right: 4px; }
+.batch-count .num { color: var(--md-inverse-primary); font-weight: 700; }
 .batch-btn {
   min-height: 38px;
   padding: 0 14px;
-  border-radius: var(--r-full);
+  border-radius: var(--r-sm);
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  font-size: 12.5px;
+  font-size: var(--md-type-label-md);
   font-weight: 600;
   color: inherit;
-  background: rgba(255, 255, 255, 0.14);
+  background: var(--md-inverse-action-bg);
   white-space: nowrap;
+  transition: background-color var(--dur-fast) var(--ease-standard), background-image var(--dur-fast);
 }
-html[data-theme="dark"] .batch-btn { background: rgba(0, 0, 0, 0.12); }
-.batch-btn:hover { background: rgba(255, 255, 255, 0.24); }
-html[data-theme="dark"] .batch-btn:hover { background: rgba(0, 0, 0, 0.2); }
+.batch-btn:hover { background: var(--md-inverse-action-hover); }
+.batch-btn:active { background: var(--md-inverse-action-pressed); }
 .batch-btn.primary { background: var(--md-primary); color: var(--md-on-primary); }
+.batch-btn.primary:hover {
+  background: var(--md-primary);
+  background-image: linear-gradient(color-mix(in srgb, var(--md-on-primary) 8%, transparent), color-mix(in srgb, var(--md-on-primary) 8%, transparent));
+}
 .batch-btn.danger { background: var(--md-error); color: var(--md-on-error); }
+.batch-btn.danger:hover {
+  background: var(--md-error);
+  background-image: linear-gradient(color-mix(in srgb, var(--md-on-error) 8%, transparent), color-mix(in srgb, var(--md-on-error) 8%, transparent));
+}
 
-/* ================= Mobile Bottom Navigation Bar (4 Balanced Destinations) ================= */
+/* ================= Mobile Bottom Navigation Bar (M3 NavigationBar · Capsule Active Indicator) ================= */
 .bottom-nav {
   display: none;
   position: fixed;
@@ -1544,7 +1701,7 @@ html[data-theme="dark"] .batch-btn:hover { background: rgba(0, 0, 0, 0.2); }
   justify-content: center;
   gap: 4px;
   color: var(--md-on-surface-variant);
-  font-size: 11.5px;
+  font-size: var(--md-type-label-sm);
   font-weight: 500;
   position: relative;
 }
@@ -1555,10 +1712,12 @@ html[data-theme="dark"] .batch-btn:hover { background: rgba(0, 0, 0, 0.2); }
   display: grid;
   place-items: center;
   position: relative;
-  transition: background-color var(--dur-fast) var(--ease-standard), color var(--dur-fast);
+  transition: background-color var(--dur-fast) var(--ease-standard), color var(--dur-fast), transform var(--dur-fast) var(--ease-decel);
 }
+.bn-item:hover .bn-pill { background: var(--md-state-hover); }
+.bn-item:active .bn-pill { background: var(--md-state-pressed); transform: scale(0.96); }
 .bn-item.active { color: var(--md-on-surface); font-weight: 600; }
-.bn-item.active .bn-pill { background: var(--md-primary-container); color: var(--md-on-primary-container); }
+.bn-item.active .bn-pill { background: var(--md-secondary-container); color: var(--md-on-secondary-container); }
 .bn-badge {
   position: absolute;
   top: -1px;
@@ -1574,16 +1733,18 @@ html[data-theme="dark"] .batch-btn:hover { background: rgba(0, 0, 0, 0.2); }
   color: var(--md-on-primary);
   box-shadow: 0 0 0 2px var(--md-surface-container-low);
 }
-.bn-badge.warn { background: var(--md-warning-strong); color: #FFFFFF; }
+.bn-badge.warn { background: var(--md-warning-strong); color: var(--md-on-warning-strong); }
 .bn-badge.err { background: var(--md-error); color: var(--md-on-error); }
 .bn-badge:empty { display: none; }
 
-/* ================= Modals & System/About Bottom Sheet ================= */
+/* ================= M3 Dialogs (24px Radius · Scrim) & System/About Sheet ================= */
 .modal-scrim, .sheet-scrim {
   position: fixed;
   inset: 0;
   z-index: 90;
-  background: var(--scrim);
+  background: var(--md-scrim);
+  backdrop-filter: blur(2px);
+  -webkit-backdrop-filter: blur(2px);
   display: none;
   align-items: center;
   justify-content: center;
@@ -1599,7 +1760,7 @@ html[data-theme="dark"] .batch-btn:hover { background: rgba(0, 0, 0, 0.2); }
   background: var(--md-surface);
   border: 1px solid var(--md-outline-variant);
   border-radius: var(--r-xl);
-  box-shadow: var(--elev-3);
+  box-shadow: var(--md-elev-3);
   padding: var(--sp-6);
   animation: pop-in var(--dur-fast) var(--ease-decel);
 }
@@ -1607,8 +1768,22 @@ html[data-theme="dark"] .batch-btn:hover { background: rgba(0, 0, 0, 0.2); }
   from { opacity: 0; transform: translateY(8px) scale(0.98); }
   to { opacity: 1; transform: none; }
 }
-.dialog-title { font-size: 18px; font-weight: 600; color: var(--md-on-surface); }
-.dialog-sub { font-size: 13px; color: var(--md-on-surface-muted); margin-top: 4px; }
+.dialog-head-icon {
+  width: 44px;
+  height: 44px;
+  border-radius: var(--r-sm);
+  display: grid;
+  place-items: center;
+  margin-bottom: 14px;
+  background: var(--md-primary-container);
+  color: var(--md-on-primary-container);
+}
+.dialog-head-icon.warn {
+  background: var(--md-warning-container);
+  color: var(--md-warning);
+}
+.dialog-title { font-size: var(--md-type-title-lg); font-weight: 600; line-height: var(--md-type-title-lg-lh); color: var(--md-on-surface); }
+.dialog-sub { font-size: var(--md-type-body-md); color: var(--md-on-surface-variant); margin-top: 6px; line-height: 1.55; }
 .dialog-file-box {
   margin-top: 14px; padding: 12px 14px; border-radius: var(--r-md);
   background: var(--md-surface-container-low); border: 1px solid var(--md-outline-variant);
@@ -1715,37 +1890,33 @@ html[data-theme="dark"] .batch-btn:hover { background: rgba(0, 0, 0, 0.2); }
   box-shadow: var(--elev-1);
 }
 
-/* ================= M3 Snackbar ================= */
+/* ================= M3 Snackbar (Inverse Surface · Level 3) ================= */
 .snackbar {
   position: fixed;
   right: 24px;
   bottom: 24px;
   z-index: 100;
   min-height: 48px;
-  max-width: min(92vw, 400px);
-  padding: 10px 16px;
+  max-width: min(92vw, 420px);
+  padding: 12px 16px;
   border-radius: var(--r-sm);
-  background: #202124;
-  color: #F8F9FA;
-  box-shadow: var(--elev-3);
+  background: var(--md-inverse-surface);
+  color: var(--md-inverse-on-surface);
+  box-shadow: var(--md-elev-3);
   display: flex;
   align-items: center;
   gap: 10px;
-  font-size: 13px;
+  font-size: var(--md-type-body-sm);
   font-weight: 500;
   opacity: 0;
   pointer-events: none;
   transform: translateY(10px);
   transition: opacity var(--dur-fast), transform var(--dur-med) var(--ease-decel);
 }
-html[data-theme="dark"] .snackbar { background: #E3E6EC; color: #1A1D24; }
 .snackbar.show { opacity: 1; pointer-events: auto; transform: none; }
-.snackbar .sn-ico { color: #81C995; }
-.snackbar.err .sn-ico { color: #F28B82; }
-.snackbar.info .sn-ico { color: #8AB4F8; }
-html[data-theme="dark"] .snackbar .sn-ico { color: #146C2E; }
-html[data-theme="dark"] .snackbar.err .sn-ico { color: #B3261E; }
-html[data-theme="dark"] .snackbar.info .sn-ico { color: #0B57D0; }
+.snackbar .sn-ico { color: var(--md-inverse-success); }
+.snackbar.err .sn-ico { color: var(--md-inverse-error); }
+.snackbar.info .sn-ico { color: var(--md-inverse-primary); }
 
 /* ================= Spinner ================= */
 .spin-row { display: inline-flex; align-items: center; gap: 8px; font-size: 13px; color: var(--md-on-surface-muted); }
@@ -1806,8 +1977,9 @@ html[data-theme="dark"] .snackbar.info .sn-ico { color: #0B57D0; }
     padding: 14px calc(16px + env(safe-area-inset-right)) 6px calc(16px + env(safe-area-inset-left));
     gap: 8px;
   }
-  .ws-title { font-size: 18px; }
-  .ws-subtitle { font-size: 12px; }
+  .ws-restart-btn { display: none; }
+  .ws-title { font-size: var(--md-type-title-lg); }
+  .ws-subtitle { font-size: var(--md-type-label-md); }
   .banners-stack {
     padding: 4px calc(16px + env(safe-area-inset-right)) 10px calc(16px + env(safe-area-inset-left));
   }
@@ -1928,6 +2100,9 @@ html[data-theme="dark"] .snackbar.info .sn-ico { color: #0B57D0; }
       <span class="mobile-brand-title">TG Down</span>
     </button>
 
+    <button class="icon-btn" id="mobRestartBtn" aria-label="重启容器" title="重启容器">
+      <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 11-2.64-6.36"/><path d="M21 3v6h-6"/></svg>
+    </button>
     <button class="icon-btn" id="mobThemeBtn" aria-label="切换浅色或深色主题" title="切换主题">
       <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path class="theme-icon-path" d="M21 12.8A9 9 0 1111.2 3 7 7 0 0021 12.8z"/></svg>
     </button>
@@ -2150,7 +2325,12 @@ html[data-theme="dark"] .snackbar.info .sn-ico { color: #0B57D0; }
           <h1 class="ws-title" id="wsTitle">下载中</h1>
           <p class="ws-subtitle" id="wsSubtitle">正在同步队列状态…</p>
         </div>
-        <div class="ws-header-actions" id="wsHeaderActions"></div>
+        <div class="ws-header-right">
+          <div class="ws-header-actions" id="wsHeaderActions"></div>
+          <button class="icon-btn ws-restart-btn" id="deskRestartBtn" aria-label="重启容器" title="重启容器">
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 11-2.64-6.36"/><path d="M21 3v6h-6"/></svg>
+          </button>
+        </div>
       </div>
 
       <!-- Global Telegram Rate-Limit Banners (FloodWait > Silent Throttle) -->
@@ -2432,6 +2612,25 @@ html[data-theme="dark"] .snackbar.info .sn-ico { color: #0B57D0; }
     <div class="dialog-actions">
       <button class="md-btn text" id="clearSkippedCancel">取消</button>
       <button class="md-btn danger" id="clearSkippedConfirm">确认清空</button>
+    </div>
+  </div>
+</div>
+
+<!-- ================= Restart Container Confirmation Dialog (M3 Dialog) ================= -->
+<div class="modal-scrim" id="restartModalScrim" role="presentation">
+  <div class="md-dialog" role="dialog" aria-modal="true" aria-labelledby="restartModalTitle" aria-describedby="restartModalDesc">
+    <div class="dialog-head-icon warn" aria-hidden="true">
+      <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 11-2.64-6.36"/><path d="M21 3v6h-6"/></svg>
+    </div>
+    <h2 class="dialog-title" id="restartModalTitle">重启容器</h2>
+    <p class="dialog-sub" id="restartModalDesc">重启期间下载任务会暂停，约 10-20 秒后自动恢复，断点续传不受影响</p>
+    <div class="dialog-callout info">
+      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="margin-top:2px"><circle cx="12" cy="12" r="9"/><path d="M12 16v-4m0-4h.01"/></svg>
+      <span>容器恢复响应后页面将自动刷新；若 60 秒内未恢复，请手动刷新页面。</span>
+    </div>
+    <div class="dialog-actions">
+      <button class="md-btn text" id="restartModalCancel">取消</button>
+      <button class="md-btn filled" id="restartModalConfirm">确认重启</button>
     </div>
   </div>
 </div>
@@ -2743,7 +2942,8 @@ const state = {
     filePath: '',
     deleteFile: false
   },
-  clearingCompleted: false
+  clearingCompleted: false,
+  restartingContainer: false
 };
 
 const inFlight = {
@@ -2764,7 +2964,7 @@ function activeScopeKey() {
    Toast / M3 Snackbar
    ========================================================================== */
 let toastTimer = null;
-function showToast(msg, type = 'success') {
+function showToast(msg, type = 'success', duration = 2600) {
   const bar = $('#snackbar');
   const ico = $('#snIconPath');
   bar.classList.remove('err', 'info');
@@ -2780,7 +2980,9 @@ function showToast(msg, type = 'success') {
   $('#snMsg').textContent = msg;
   bar.classList.add('show');
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => bar.classList.remove('show'), 2600);
+  if (duration > 0) {
+    toastTimer = setTimeout(() => bar.classList.remove('show'), duration);
+  }
 }
 
 /* ==========================================================================
@@ -4667,6 +4869,112 @@ async function executeClearCompleted() {
 }
 
 /* ==========================================================================
+   Container Self-Restart Modal & Recovery Polling (POST /restart_container)
+   ========================================================================== */
+let _restartPollTimer = null;
+
+function _setRestartButtonsDisabled(disabled) {
+  ['#deskRestartBtn', '#mobRestartBtn', '#restartModalConfirm'].forEach(sel => {
+    const el = $(sel);
+    if (el) el.disabled = !!disabled;
+  });
+}
+
+function openRestartModal() {
+  if (state.restartingContainer) {
+    showToast('容器重启中…', 'info', 4000);
+    return;
+  }
+  const confirmBtn = $('#restartModalConfirm');
+  if (confirmBtn) confirmBtn.disabled = false;
+  $('#restartModalScrim').classList.add('open');
+}
+
+function closeRestartModal() {
+  $('#restartModalScrim').classList.remove('open');
+}
+
+function _startRestartRecoveryPolling() {
+  if (_restartPollTimer) {
+    clearInterval(_restartPollTimer);
+    _restartPollTimer = null;
+  }
+  const startedAt = Date.now();
+  const TIMEOUT_MS = 60000;
+  const MIN_WAIT_MS = 4000;
+  let sawDisconnect = false;
+  let probing = false;
+
+  _restartPollTimer = setInterval(async () => {
+    const elapsed = Date.now() - startedAt;
+    if (elapsed >= TIMEOUT_MS) {
+      clearInterval(_restartPollTimer);
+      _restartPollTimer = null;
+      state.restartingContainer = false;
+      _setRestartButtonsDisabled(false);
+      showToast('重启等待超时，请手动刷新页面', 'error', 10000);
+      return;
+    }
+    if (probing) return;
+    probing = true;
+    const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    const abortTimer = ctrl ? setTimeout(() => { try { ctrl.abort(); } catch (e) {} }, 1800) : null;
+    try {
+      const resp = await fetch('/get_app_version?_t=' + Date.now(), {
+        cache: 'no-store',
+        signal: ctrl ? ctrl.signal : undefined
+      });
+      if (resp.ok) {
+        const ver = (await resp.text()).trim();
+        if (ver && (sawDisconnect || elapsed >= MIN_WAIT_MS)) {
+          clearInterval(_restartPollTimer);
+          _restartPollTimer = null;
+          showToast('容器已恢复，正在刷新页面…', 'success', 2000);
+          window.location.reload();
+          return;
+        }
+      } else {
+        sawDisconnect = true;
+      }
+    } catch (e) {
+      sawDisconnect = true;
+    } finally {
+      if (abortTimer) clearTimeout(abortTimer);
+      probing = false;
+    }
+  }, 2000);
+}
+
+async function executeRestartContainer() {
+  if (state.restartingContainer) return;
+  state.restartingContainer = true;
+  _setRestartButtonsDisabled(true);
+  try {
+    const resp = await api('/restart_container', { method: 'POST' });
+    let d = null;
+    try {
+      d = await resp.json();
+    } catch (e) {
+      d = null;
+    }
+    if (resp.ok && d && String(d.code) === '1') {
+      closeRestartModal();
+      showToast('容器重启中…', 'info', 65000);
+      _startRestartRecoveryPolling();
+      return;
+    }
+    closeRestartModal();
+    const errMsg = (d && d.message) ? d.message : ('容器重启失败 (HTTP ' + resp.status + ')');
+    showToast(errMsg, 'error', 5000);
+  } catch (e) {
+    closeRestartModal();
+    showToast('网络错误: ' + (e && e.message || '未知错误'), 'error', 5000);
+  }
+  state.restartingContainer = false;
+  _setRestartButtonsDisabled(false);
+}
+
+/* ==========================================================================
    Event Wiring
    ========================================================================== */
 // Primary 4 Tabs (Desktop drawer + Mobile bottom nav)
@@ -4898,6 +5206,17 @@ $('#clearCompletedModalScrim').addEventListener('click', e => {
   if (e.target === $('#clearCompletedModalScrim')) closeClearCompletedModal();
 });
 
+// Restart Container Modal controls
+['#deskRestartBtn', '#mobRestartBtn'].forEach(sel => {
+  const el = $(sel);
+  if (el) el.addEventListener('click', openRestartModal);
+});
+$('#restartModalCancel').addEventListener('click', closeRestartModal);
+$('#restartModalConfirm').addEventListener('click', executeRestartContainer);
+$('#restartModalScrim').addEventListener('click', e => {
+  if (e.target === $('#restartModalScrim')) closeRestartModal();
+});
+
 // Clear Skipped Modal & Filter Chips controls
 $('#clearSkippedBtn').addEventListener('click', openClearSkippedModal);
 $('#clearSkippedCancel').addEventListener('click', closeClearSkippedModal);
@@ -4977,6 +5296,7 @@ document.addEventListener('keydown', e => {
     closeDeleteModal();
     closeClearCompletedModal();
     closeClearSkippedModal();
+    closeRestartModal();
     closeSheet();
   }
 });

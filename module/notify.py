@@ -2699,21 +2699,43 @@ class TaskNotifier:
     ) -> Any:
         """发送初始任务卡并记录 reply_message_id / reply_chat_id / 状态签名。
 
-        若传入 existing_message（如转发 Ack 占位卡），优先原地 edit_html 复用原卡以保证一任务一卡；
-        若编辑闸门关闭或触发 FloodWait 420，则保留原占位卡静默跳过编辑（不阻断任务入队）；
-        仅当原卡被用户删除/不可编辑时降级 send_html 补发。
+        永不抛异常的通知函数：
+        - 若传入 existing_message（如转发 Ack 占位卡），优先原地 edit_html 复用原卡以保证一任务一卡；
+        - 若编辑闸门关闭、触发 FloodWait 420 或发生其它非删除类异常，保留原占位卡静默跳过编辑（不阻断任务入队）；
+        - 仅当原卡被用户删除/不可编辑时降级 send_html 补发；补发或首次发送失败时返回 None 并记 warning。
         """
         now = self._clock()
         eff_stats = stats if stats is not None else TaskStats()
-        text = render_task_card(node, phase, eff_stats, lang=lang, now=now)
-        markup = build_task_keyboard(node, phase, lang=lang)
 
         existing_msg_id = getattr(existing_message, "id", 0) if existing_message is not None else 0
         existing_chat_obj = getattr(existing_message, "chat", None) if existing_message is not None else None
         existing_chat_id = getattr(existing_chat_obj, "id", None) or chat_id
 
         edit_skipped = False
-        if existing_msg_id:
+        render_failed = False
+        text = ""
+        markup = None
+        try:
+            text = render_task_card(node, phase, eff_stats, lang=lang, now=now)
+            markup = build_task_keyboard(node, phase, lang=lang)
+        except Exception as render_exc:
+            render_failed = True
+            logger.warning(
+                f"TaskNotifier send_initial_card render failed for {_display_id(node)}: {render_exc}; "
+                + (
+                    f"keeping existing card {existing_msg_id}"
+                    if existing_msg_id
+                    else "continuing without card"
+                )
+            )
+
+        if render_failed:
+            if existing_msg_id:
+                sent = existing_message
+                edit_skipped = True
+            else:
+                sent = None
+        elif existing_msg_id:
             if self._edit_gate is not None and not self._edit_gate.try_acquire(existing_chat_id, now=now):
                 logger.info(
                     f"send_initial_card: edit skipped by GlobalEditGate for existing card {existing_msg_id} "
@@ -2762,10 +2784,13 @@ class TaskNotifier:
                                     f"TaskNotifier send_initial_card fallback send FloodWait {fw_send}s "
                                     f"for {_display_id(node)}; continuing without card"
                                 )
-                                node.card_deleted = True
-                                sent = None
                             else:
-                                raise
+                                logger.warning(
+                                    f"TaskNotifier send_initial_card fallback send failed for {_display_id(node)}: "
+                                    f"{send_exc}; continuing without card"
+                                )
+                            node.card_deleted = True
+                            sent = None
                     else:
                         fw_sec = _extract_flood_wait_seconds(exc)
                         if fw_sec is not None:
@@ -2780,10 +2805,13 @@ class TaskNotifier:
                                 f"TaskNotifier send_initial_card edit FloodWait {fw_sec}s for {_display_id(node)}; "
                                 f"keeping existing card {existing_msg_id}"
                             )
-                            sent = existing_message
-                            edit_skipped = True
                         else:
-                            raise
+                            logger.warning(
+                                f"TaskNotifier send_initial_card edit failed for {_display_id(node)}: {exc}; "
+                                f"keeping existing card {existing_msg_id}"
+                            )
+                        sent = existing_message
+                        edit_skipped = True
         else:
             try:
                 sent = await send_html(
@@ -2807,39 +2835,47 @@ class TaskNotifier:
                         f"TaskNotifier send_initial_card send FloodWait {fw_send}s "
                         f"for {_display_id(node)}; continuing without card"
                     )
-                    sent = None
                 else:
-                    raise
+                    logger.warning(
+                        f"TaskNotifier send_initial_card send failed for {_display_id(node)}: {send_exc}; "
+                        f"continuing without card"
+                    )
+                sent = None
 
-        if sent is None:
-            if not getattr(node, "reply_chat_id", 0):
-                node.reply_chat_id = chat_id
-            node.phase = phase.value
-        else:
-            node.reply_message_id = getattr(sent, "id", 0) or 0
-            sent_chat = getattr(sent, "chat", None)
-            node.reply_chat_id = getattr(sent_chat, "id", None) or existing_chat_id or chat_id
-            node.phase = phase.value
-            node.card_deleted = False
-            node.final_notified = False
-            if edit_skipped:
-                # 卡片尚未更新为最新文本：保留空签名，待闸门恢复后允许刷新覆盖旧 Ack 文案
-                node.last_edit_msg = ""
-                node.last_keyboard_sig = ""
-                node.last_card_edit_time = 0.0
-                node.last_reply_time = now
-                node.last_progress_key = None
-                node.last_progress_pct = -1
-                node.next_edit_pct = self.progress_step_pct
+        try:
+            if sent is None:
+                if not getattr(node, "reply_chat_id", 0):
+                    node.reply_chat_id = chat_id
+                node.phase = phase.value
             else:
-                init_pct = self._tracked_progress_pct(node, phase, eff_stats)
-                node.last_edit_msg = text
-                node.last_keyboard_sig = keyboard_signature(markup)
-                node.last_card_edit_time = self._clock()
-                node.last_reply_time = node.last_card_edit_time
-                node.last_progress_key = self.compute_progress_key(node, phase, eff_stats)
-                node.last_progress_pct = init_pct
-                node.next_edit_pct = self._next_edit_threshold(init_pct)
+                node.reply_message_id = getattr(sent, "id", 0) or 0
+                sent_chat = getattr(sent, "chat", None)
+                node.reply_chat_id = getattr(sent_chat, "id", None) or existing_chat_id or chat_id
+                node.phase = phase.value
+                node.card_deleted = False
+                node.final_notified = False
+                if edit_skipped:
+                    # 卡片尚未更新为最新文本：保留空签名，待闸门恢复后允许刷新覆盖旧 Ack 文案
+                    node.last_edit_msg = ""
+                    node.last_keyboard_sig = ""
+                    node.last_card_edit_time = 0.0
+                    node.last_reply_time = now
+                    node.last_progress_key = None
+                    node.last_progress_pct = -1
+                    node.next_edit_pct = self.progress_step_pct
+                else:
+                    init_pct = self._tracked_progress_pct(node, phase, eff_stats)
+                    node.last_edit_msg = text
+                    node.last_keyboard_sig = keyboard_signature(markup)
+                    node.last_card_edit_time = self._clock()
+                    node.last_reply_time = node.last_card_edit_time
+                    node.last_progress_key = self.compute_progress_key(node, phase, eff_stats)
+                    node.last_progress_pct = init_pct
+                    node.next_edit_pct = self._next_edit_threshold(init_pct)
+        except Exception as state_exc:
+            logger.warning(
+                f"TaskNotifier send_initial_card state update failed for {_display_id(node)}: {state_exc}"
+            )
         return sent
 
     async def on_progress(

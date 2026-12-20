@@ -1499,15 +1499,21 @@ async def direct_download(
             done=1,
             completed_file_name=node.current_file_name,
         )
-        await task_notifier.send_initial_card(
-            download_bot.bot,
-            message.from_user.id,
-            node,
-            TaskPhase.SKIPPED,
-            reply_to_message_id=message.id,
-            stats=skip_stats,
-            existing_message=existing_reply_message,
-        )
+        try:
+            await task_notifier.send_initial_card(
+                download_bot.bot,
+                message.from_user.id,
+                node,
+                TaskPhase.SKIPPED,
+                reply_to_message_id=message.id,
+                stats=skip_stats,
+                existing_message=existing_reply_message,
+            )
+        except Exception as notify_err:
+            logger.warning(
+                f"direct_download: send_initial_card (skipped) failed for chat={chat_id} "
+                f"msg={eff_msg_id} task={node.task_id}: {notify_err}; continuing mark_skipped"
+            )
         node.final_notified = True
         src_username = (
             getattr(getattr(message, "forward_from_chat", None), "username", "")
@@ -1544,14 +1550,22 @@ async def direct_download(
         node.dedupe_meta = dedupe_res.to_meta_dict()
         node.dedupe_upgrade_of = dedupe_res.upgrade_of
 
-    last_reply_message = await task_notifier.send_initial_card(
-        download_bot.bot,
-        message.from_user.id,
-        node,
-        TaskPhase.QUEUED,
-        reply_to_message_id=message.id,
-        existing_message=existing_reply_message,
-    )
+    last_reply_message = None
+    try:
+        last_reply_message = await task_notifier.send_initial_card(
+            download_bot.bot,
+            message.from_user.id,
+            node,
+            TaskPhase.QUEUED,
+            reply_to_message_id=message.id,
+            existing_message=existing_reply_message,
+        )
+    except Exception as notify_err:
+        logger.warning(
+            f"direct_download: send_initial_card failed for chat={chat_id} "
+            f"msg={eff_msg_id} task={node.task_id}: {notify_err}; continuing enqueue"
+        )
+        last_reply_message = None
 
     _bot.add_task_node(node)
 
